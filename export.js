@@ -1,7 +1,11 @@
 // 数据页脚本 - 扩展页面有完整 DOM 生命周期，导出在这里做才不会像 Service Worker 那样静默失败
 
 const STORAGE_KEY = 'jobs';
-const PREVIEW_LIMIT = 200;
+
+// 前端分页：0 表示「全部」，一次性把整份数据铺出来（配合浏览器 Ctrl+F 检索）
+const PAGE_SIZE_OPTIONS = [50, 100, 200, 0];
+const PAGE_SIZE_KEY = 'bossJobFetch.pageSize';
+
 const CSV_COLUMNS = [
   ['id', '岗位ID'],
   ['title', '职位名称'],
@@ -43,6 +47,22 @@ let jobs = [];
 // sortKey 为空 = 保持存储顺序（先采集在前）；点一次升序，再点降序，第三次取消排序
 let sortKey = '';
 let sortDir = '';
+
+// ---- 分页状态 ----
+let pageSize = readPageSize();
+let page = 1;
+
+function readPageSize() {
+  try {
+    // 注意不能直接 Number(getItem())：没存过时是 null，Number(null) === 0 会误命中「全部」
+    const raw = localStorage.getItem(PAGE_SIZE_KEY);
+    const saved = raw === null ? NaN : Number(raw);
+    if (PAGE_SIZE_OPTIONS.includes(saved)) return saved;
+  } catch (error) {
+    // localStorage 不可用（极少见）时退回默认值
+  }
+  return 50;
+}
 
 const SOURCE_RANK = { 'detail-page': 3, 'click-panel': 2, api: 1, failed: 0 };
 
@@ -96,6 +116,72 @@ function sortedJobs() {
 function sortLabel() {
   const column = COLUMNS.find(([key]) => key === sortKey);
   return column ? `按${column[1]}${sortDir === 'desc' ? '降序' : '升序'}` : '';
+}
+
+// ---- 分页 ----
+
+function perPage() {
+  return pageSize === 0 ? Math.max(jobs.length, 1) : pageSize;
+}
+
+function pageCount() {
+  return Math.max(1, Math.ceil(jobs.length / perPage()));
+}
+
+// 页码列表最多 7 个：首页 + 当前前后各一页 + 末页，中间断开处渲染省略号
+function pageNumbers(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
+  const picked = [1, current - 1, current, current + 1, total];
+  return [...new Set(picked)]
+    .filter((value) => value >= 1 && value <= total)
+    .sort((a, b) => a - b);
+}
+
+function pagerHtml(total, start, count, totalPages) {
+  const numbers = pageNumbers(page, totalPages)
+    .map((value, index, list) => {
+      const ellipsis = index > 0 && value - list[index - 1] > 1 ? '<span class="gap">…</span>' : '';
+      return `${ellipsis}<button data-page="${value}" class="${value === page ? 'on' : ''}">${value}</button>`;
+    })
+    .join('');
+
+  const options = PAGE_SIZE_OPTIONS.map(
+    (size) =>
+      `<option value="${size}"${size === pageSize ? ' selected' : ''}>${
+        size === 0 ? '全部' : size + ' 条/页'
+      }</option>`
+  ).join('');
+
+  return `<div class="pager">
+    <div class="meta">第 <b>${start + 1}–${start + count}</b> 条，共 <b>${total}</b> 条</div>
+    <div class="ctrl">
+      <select id="pageSize" title="每页显示条数">${options}</select>
+      <button data-page="prev"${page <= 1 ? ' disabled' : ''}>上一页</button>
+      ${numbers}
+      <button data-page="next"${page >= totalPages ? ' disabled' : ''}>下一页</button>
+    </div>
+  </div>`;
+}
+
+function goPage(target) {
+  const totalPages = pageCount();
+  let next;
+  if (target === 'prev') next = page - 1;
+  else if (target === 'next') next = page + 1;
+  else next = Number(target);
+  if (!Number.isFinite(next)) return;
+  next = Math.min(Math.max(1, next), totalPages);
+  if (next === page) return;
+  page = next;
+  render();
+  scrollToTable();
+}
+
+// 翻页后如果表格已经在视口上方，把它拉回来，否则用户看到的还是页脚
+function scrollToTable() {
+  const wrap = $('tableWrap');
+  if (!wrap) return;
+  if (wrap.getBoundingClientRect().top < 0) wrap.scrollIntoView({ block: 'start' });
 }
 
 function $(id) {
@@ -192,15 +278,19 @@ function render() {
   const wrap = $('tableWrap');
   if (total === 0) {
     wrap.innerHTML =
-      '<div class="empty">暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到弹窗点击「补全岗位详情」。</div>';
+      '<div class="empty">暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。</div>';
     $('previewNote').textContent = '';
     return;
   }
 
-  const rows = sortedJobs().slice(0, PREVIEW_LIMIT);
+  // 分页基于排序后的完整列表切片，排序改变的是顺序而不是当前可见范围
+  const totalPages = pageCount();
+  if (page > totalPages) page = totalPages;
+  if (page < 1) page = 1;
+  const start = (page - 1) * perPage();
+  const rows = sortedJobs().slice(start, start + perPage());
   const sortedNote = sortKey ? ` · ${sortLabel()}` : '';
-  $('previewNote').textContent =
-    (total > PREVIEW_LIMIT ? `共 ${total} 条，预览前 ${PREVIEW_LIMIT} 条` : `共 ${total} 条`) + sortedNote;
+  $('previewNote').textContent = `共 ${total} 条 · 第 ${page}/${totalPages} 页${sortedNote}`;
 
   const body = rows
     .map((job) => {
@@ -249,7 +339,7 @@ function render() {
   wrap.innerHTML = `<table>
     <thead><tr>${head}</tr></thead>
     <tbody>${body}</tbody>
-  </table>`;
+  </table>${pagerHtml(total, start, rows.length, totalPages)}`;
 }
 
 function escapeHtml(value) {
@@ -400,20 +490,40 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 表头排序：升序 → 降序 → 取消
+  // 表头排序：升序 → 降序 → 取消；换排序回到第 1 页
   $('tableWrap').addEventListener('click', (event) => {
     const th = event.target.closest('th[data-key]');
-    if (!th) return;
-    const key = th.dataset.key;
-    if (sortKey !== key) {
-      sortKey = key;
-      sortDir = DESC_FIRST.has(key) ? 'desc' : 'asc';
-    } else if (sortDir === (DESC_FIRST.has(key) ? 'desc' : 'asc')) {
-      sortDir = DESC_FIRST.has(key) ? 'asc' : 'desc';
-    } else {
-      sortKey = '';
-      sortDir = '';
+    if (th) {
+      const key = th.dataset.key;
+      if (sortKey !== key) {
+        sortKey = key;
+        sortDir = DESC_FIRST.has(key) ? 'desc' : 'asc';
+      } else if (sortDir === (DESC_FIRST.has(key) ? 'desc' : 'asc')) {
+        sortDir = DESC_FIRST.has(key) ? 'asc' : 'desc';
+      } else {
+        sortKey = '';
+        sortDir = '';
+      }
+      page = 1;
+      render();
+      scrollToTable();
+      return;
     }
+
+    const pagerButton = event.target.closest('button[data-page]');
+    if (pagerButton && !pagerButton.disabled) goPage(pagerButton.dataset.page);
+  });
+
+  // 每页条数：存到 localStorage，下次打开还是这个设置
+  $('tableWrap').addEventListener('change', (event) => {
+    if (event.target.id !== 'pageSize') return;
+    pageSize = Number(event.target.value);
+    try {
+      localStorage.setItem(PAGE_SIZE_KEY, pageSize);
+    } catch (error) {
+      // 存不了就用本次生效
+    }
+    page = 1;
     render();
   });
 

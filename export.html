@@ -47,7 +47,8 @@
       background: #fff;
       border-radius: 10px;
       box-shadow: 0 1px 3px rgba(0,0,0,.05);
-      overflow: hidden;
+      /* 用 clip 而不是 hidden：hidden 会成为滚动容器，表头和分页条的 sticky 就失效了 */
+      overflow: clip;
     }
     .panel-head {
       padding: 12px 18px;
@@ -75,6 +76,54 @@
     .tag.api { background: #e6f4ff; color: #0958d9; }
     .tag.detail { background: #f6ffed; color: #237804; }
     .tag.warn { background: #fff1f0; color: #cf1322; }
+
+    /* ---------- 分页条 ---------- */
+    .pager {
+      position: sticky;
+      bottom: 0;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-top: 1px solid #f0f0f0;
+      background: #fff;
+      font-size: 12.5px;
+      color: #8c8c8c;
+    }
+    .pager b { color: #1a1a1a; font-weight: 600; }
+    .pager .ctrl { display: flex; align-items: center; gap: 5px; }
+    .pager button {
+      padding: 5px 10px;
+      border: 1px solid #e0e0e0;
+      border-radius: 6px;
+      background: #fff;
+      color: #333;
+      font-size: 12.5px;
+      line-height: 1.4;
+      min-width: 30px;
+    }
+    .pager button:hover:not(:disabled) { border-color: #00b38a; color: #00786f; }
+    .pager button.on {
+      background: #00b38a;
+      border-color: #00b38a;
+      color: #fff;
+      cursor: default;
+    }
+    .pager button:disabled { opacity: .4; }
+    .pager .gap { padding: 0 1px; color: #bfbfbf; }
+    .pager select {
+      padding: 5px 8px;
+      border: 1px solid #e0e0e0;
+      border-radius: 6px;
+      background: #fff;
+      color: #333;
+      font-family: inherit;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
     .toast {
       position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
       background: #1f1f1f; color: #fff; padding: 10px 20px; border-radius: 8px;
