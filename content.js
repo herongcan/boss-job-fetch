@@ -49,6 +49,33 @@
     });
   }
 
+  // 失败原因的中文文案：进度日志要给人看，不留在面板里再翻译一遍
+  const REASON_TEXT = {
+    security: '被安全验证拦截',
+    'rate-limit': '请求过快被限流',
+    login: '需要登录',
+    closed: '岗位已关闭或下架',
+    empty: '页面里找不到 JD 正文',
+    short: '返回内容为空',
+    network: '网络异常',
+    'iframe-timeout': '详情页加载超时'
+  };
+  const reasonLabel = (code) => REASON_TEXT[code] || code;
+
+  /**
+   * 进度与日志都交给后台落 storage：侧边栏（含切标签页、关面板）读的就是这份，
+   * 不依赖某个标签页的上下文活着。
+   */
+  function reportProgress(patch, note) {
+    try {
+      chrome.runtime.sendMessage({ action: 'progress', patch: patch, note: note || '' }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (error) {
+      // 后台暂时不可用不影响采集
+    }
+  }
+
   function forward(jobs, source) {
     if (!Array.isArray(jobs) || jobs.length === 0) return;
 
@@ -404,12 +431,28 @@
     state.viaIframe = 0;
     state.startedAt = Date.now();
 
+    reportProgress(
+      {
+        status: 'running',
+        total: state.total,
+        done: 0,
+        failed: 0,
+        viaIframe: 0,
+        reasons: {},
+        aborted: '',
+        startedAt: state.startedAt
+      },
+      `开始补全，共 ${state.total} 条`
+    );
+
     let streak = 0;
     let processed = 0;
+    let seq = 0;
 
     for (const task of tasks) {
       if (!task || !task.id) continue;
       state.lastId = task.id;
+      seq += 1;
 
       const result = await resolveOne(task.id);
 
@@ -419,10 +462,28 @@
         if (result.viaIframe) state.viaIframe += 1;
         forward([result.job], 'manual');
         state.done += 1;
+
+        const finished = state.done + state.failed;
+        // 每条都写日志会淹没控制台，只报里程碑
+        const milestone = finished % 10 === 0 || finished === state.total;
+        reportProgress(
+          { status: 'running', done: state.done, failed: state.failed, viaIframe: state.viaIframe },
+          milestone ? `进度 ${finished}/${state.total}${result.viaIframe ? '（iframe 兜底）' : ''}` : ''
+        );
       } else {
         streak += 1;
         state.failed += 1;
         bumpReason(result.reason);
+        reportProgress(
+          {
+            status: 'running',
+            done: state.done,
+            failed: state.failed,
+            viaIframe: state.viaIframe,
+            reasons: state.reasons
+          },
+          `#${seq} 失败 · ${task.title || task.id} · ${reasonLabel(result.reason)}`
+        );
 
         // 只有岗位本身的问题才消耗重试次数；被风控拦下来的不算，
         // 否则环境一抖就把整批记录烧成"失败 3 次"永久出局。
@@ -444,6 +505,17 @@
         if (streak >= BREAKER_THRESHOLD) {
           state.aborted = result.reason;
           state.running = false;
+          reportProgress(
+            {
+              status: 'aborted',
+              done: state.done,
+              failed: state.failed,
+              viaIframe: state.viaIframe,
+              reasons: state.reasons,
+              aborted: state.aborted
+            },
+            `已自动中断：连续 ${BREAKER_THRESHOLD} 次「${reasonLabel(state.aborted)}」，剩余记录保留待补`
+          );
           return {
             started: true,
             total: state.total,
@@ -462,6 +534,19 @@
     }
 
     state.running = false;
+    const distribution = Object.keys(state.reasons)
+      .map((code) => `${reasonLabel(code)}×${state.reasons[code]}`)
+      .join('、');
+    reportProgress(
+      {
+        status: 'done',
+        done: state.done,
+        failed: state.failed,
+        viaIframe: state.viaIframe,
+        reasons: state.reasons
+      },
+      `补全结束：成功 ${state.done} 条，失败 ${state.failed} 条${distribution ? '（' + distribution + '）' : ''}`
+    );
     return { started: true, total: state.total, done: state.done, failed: state.failed, aborted: '' };
   }
 

@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>boss-job-fetch</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      display: flex;
+      flex-direction: column;
+      margin: 0;
+      min-width: 300px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.6;
+      color: #222;
+      background: #fff;
+    }
+
+    /* ---------- 顶部 ---------- */
+    .hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 14px;
+      border-bottom: 1px solid #f0f0f0;
+      flex: none;
+    }
+    .brand { font-size: 15px; font-weight: 600; }
+    .ver { font-size: 11px; font-weight: 400; color: #8c8c8c; margin-left: 3px; }
+    .pill {
+      display: inline-block;
+      padding: 1px 8px;
+      border-radius: 10px;
+      font-size: 11.5px;
+      background: #e6f7ff;
+      color: #0958d9;
+      white-space: nowrap;
+    }
+    .pill.ok { background: #e8f8f0; color: #00794f; }
+    .pill.warn { background: #fff4e6; color: #d46b08; }
+
+    /* ---------- 主区（可滚动，但不会挤压控制台） ---------- */
+    .main {
+      flex: 0 1 auto;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 12px 14px 8px;
+      min-height: 0;
+      /* 内容超出时给一点滚动提示，避免半截按钮看着像被遮住 */
+      box-shadow: inset 0 -14px 12px -14px rgba(0, 0, 0, .18);
+    }
+    .stats {
+      background: #f6f7f8;
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+      line-height: 1.9;
+    }
+    .stats .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 2px 10px;
+    }
+    .stats .cell { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
+    .stats .k { color: #8c8c8c; font-size: 12px; }
+    .stats b { color: #00786f; font-size: 16px; }
+    .stats .warn-line,
+    .stats .bad-line { margin-top: 4px; font-size: 12px; line-height: 1.6; }
+    .warn-line { color: #ad6800; }
+    .bad-line { color: #cf1322; }
+
+    button {
+      padding: 10px;
+      margin: 4px 0;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13.5px;
+      font-family: inherit;
+      width: 100%;
+      transition: background-color .15s, border-color .15s, color .15s;
+    }
+    button:disabled { opacity: .5; cursor: default; }
+    .row { display: flex; gap: 8px; }
+    .row > button { flex: 1 1 0; min-width: 0; }
+
+    /* 主操作：品牌色实心 */
+    .btn-full { background: #00bebd; color: #fff; font-weight: 600; }
+    .btn-full:hover:not(:disabled) { background: #00a9a8; }
+    /* 次操作：白底描边 */
+    .btn-primary { background: #fff; color: #00786f; border: 1px solid #00bebd; font-weight: 500; }
+    .btn-primary:hover:not(:disabled) { background: #f0fbfb; }
+    .btn-extract { background: #fff; color: #595959; border: 1px solid #d9d9d9; }
+    .btn-extract:hover:not(:disabled) { border-color: #00bebd; color: #00786f; }
+    .btn-retry { background: #fff; color: #ad6800; border: 1px solid #ffd591; }
+    .btn-retry:hover:not(:disabled) { background: #fffaf0; }
+    .btn-purge { background: #fff; color: #8c8c8c; border: 1px dashed #d9d9d9; }
+    .btn-purge.confirming { background: #fff1f0; color: #cf1322; border: 1px solid #ffa39e; }
+    /* 危险操作：红字红边，不做实心红 */
+    .btn-danger { background: #fff; color: #cf1322; border: 1px solid #ffccc7; }
+    .btn-danger:hover:not(:disabled) { background: #fff1f0; }
+    .btn-danger.confirming { background: #fff1f0; border-color: #ff7875; font-weight: 600; }
+
+    .switch-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 6px 0 4px;
+      padding: 8px 10px;
+      background: #fafafa;
+      border: 1px solid #f0f0f0;
+      border-radius: 6px;
+      font-size: 12px;
+      color: #595959;
+      cursor: pointer;
+      line-height: 1.5;
+    }
+    .switch-row input { margin: 0; width: 14px; height: 14px; flex: none; }
+
+    /* ---------- 控制台（长驻，占满剩余高度） ---------- */
+    .console {
+      flex: 1 1 auto;
+      min-height: 150px;
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid #ebedf0;
+      background: #161a1d;
+    }
+    .console-hd {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      background: #1c2126;
+      border-bottom: 1px solid #262d33;
+      font-size: 11.5px;
+      color: #8b949e;
+      letter-spacing: .3px;
+    }
+    .console-hd .dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: #4ade80; flex: none;
+    }
+    .console-hd .dot.busy { background: #ffb454; animation: pulse 1.2s infinite; }
+    .console-hd .dot.err { background: #ff7b72; }
+    @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .25 } }
+    .console-hd .spacer { flex: 1 1 auto; }
+    .mini {
+      width: auto;
+      margin: 0;
+      padding: 2px 8px;
+      font-size: 11px;
+      border-radius: 4px;
+      background: transparent;
+      color: #8b949e;
+      border: 1px solid #30363d;
+    }
+    .mini:hover:not(:disabled) { color: #d0d7de; border-color: #484f58; }
+
+    .console-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px 12px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.7;
+      color: #c9d1d9;
+    }
+    .console-body .line { display: flex; gap: 6px; }
+    .console-body .t { color: #5c6773; flex: none; }
+    .console-body .m { word-break: break-all; white-space: pre-wrap; }
+    .console-body .line.warn .m { color: #ffb454; }
+    .console-body .line.err .m { color: #ff7b72; }
+    .console-body .line.ok .m { color: #7ee787; }
+    .console-body .empty { color: #5c6773; }
+
+    /* 进度条贴在控制台顶部，切换标签页也不会消失 */
+    .progress {
+      flex: none;
+      padding: 8px 12px 9px;
+      background: #1c2126;
+      border-bottom: 1px solid #262d33;
+      color: #c9d1d9;
+      font-size: 11.5px;
+    }
+    .progress .track { height: 4px; border-radius: 3px; background: #30363d; overflow: hidden; }
+    .progress .fill { height: 100%; width: 0; background: #00bebd; transition: width .3s; }
+    .progress.stale .fill { background: #8b949e; }
+    .progress .meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 5px; }
+    .progress .meta .pct { color: #00bebd; font-weight: 600; flex: none; }
+    .progress.stale .meta .pct { color: #8b949e; }
+    .progress .sub { color: #8b949e; margin-top: 1px; }
+    .progress .stale-note { color: #ffb454; margin-top: 3px; }
+    .progress button { width: auto; margin: 6px 0 0; padding: 3px 10px; font-size: 11px; background: transparent; color: #8b949e; border: 1px solid #30363d; }
+    .progress button:hover:not(:disabled) { color: #d0d7de; }
+  </style>
+</head>
+<body>
+  <header class="hd">
+    <div class="brand">boss-job-fetch<span class="ver" id="ver"></span></div>
+    <span class="pill" id="autoStatus">检测中…</span>
+  </header>
+
+  <div class="main">
+    <div class="stats">
+      <div class="grid">
+        <div class="cell"><span class="k">已收集</span><b id="total">0</b><span class="k">个</span></div>
+        <div class="cell"><span class="k">含 JD</span><b id="withDesc">0</b><span class="k">个</span></div>
+      </div>
+      <div id="salaryWarn" class="bad-line" hidden>薪资异常 <b id="badSalary">0</b> 条，可在数据页做体检</div>
+      <div id="failWarn" class="warn-line" hidden>抓取失败 <b id="failedNum">0</b> 条<span id="closedNote"></span></div>
+    </div>
+
+    <button class="btn-full" id="fullBtn">补全全部 JD 正文</button>
+    <div class="row">
+      <button class="btn-retry" id="retryBtn" hidden>重试失败记录</button>
+      <button class="btn-purge" id="purgeClosedBtn" hidden>清理已关闭岗位</button>
+    </div>
+
+    <label class="switch-row" for="autoDetail">
+      <input type="checkbox" id="autoDetail">
+      <span>打开 BOSS 页面时自动补全（最多 20 条）</span>
+    </label>
+
+    <div class="row">
+      <button class="btn-extract" id="quickBtn" title="接口失效时从当前页面 DOM 兜底抓取">快速提取</button>
+      <button class="btn-primary" id="exportBtn" title="导出 JSON / CSV，也可复制到剪贴板">打开数据页</button>
+    </div>
+
+    <button class="btn-danger" id="clearBtn">清空全部数据</button>
+  </div>
+
+  <section class="console">
+    <div class="progress" id="progressWrap" hidden>
+      <div class="track"><div class="fill" id="progressFill"></div></div>
+      <div class="meta">
+        <span id="progressText">补全进度 0 / 0</span>
+        <span class="pct" id="progressPct">0%</span>
+      </div>
+      <div class="sub" id="progressExtra"></div>
+      <div class="stale-note" id="staleNote" hidden>
+        任务已中断（页面被刷新或关闭），进度已停止更新
+      </div>
+      <button id="resetProgressBtn" hidden>复位进度</button>
+    </div>
+
+    <div class="console-hd">
+      <span class="dot" id="consoleDot"></span>
+      <span>控制台</span>
+      <span class="spacer"></span>
+      <span id="logCount"></span>
+      <button class="mini" id="clearLogBtn" title="清空控制台记录">清空</button>
+    </div>
+    <div class="console-body" id="logBody"><div class="empty">等待任务…</div></div>
+  </section>
+
+  <script src="panel.js"></script>
+</body>
+</html>

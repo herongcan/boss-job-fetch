@@ -17,7 +17,7 @@
 - 采集状态：数据来源、抓取失败次数、失败原因码、首次采集与最后更新时间
 - 一项本地设置：是否开启「打开 BOSS 页面时自动补全」
 
-这些数据只用于在扩展弹窗与数据页中展示、导出，以及后续增量补全。
+这些数据只用于在扩展侧边栏与数据页中展示、导出，以及后续增量补全。补全进度与运行日志同样只写在这份本地存储里，不发送到任何地方。
 
 ### 三、数据会离开你的设备吗
 
@@ -29,11 +29,12 @@
 |---|---|
 | `storage` | 在本机保存采集到的岗位数据与设置 |
 | `scripting` | 仅在你点击「快速提取」时，向当前 zhipin.com 页面注入一段只读脚本，用于兜底读取页面已渲染的岗位卡片 |
+| `sidePanel` | 在浏览器侧边栏显示扩展面板（进度与日志），面板关闭后不保留任何后台进程 |
 | 主机权限 `https://www.zhipin.com/*` | 在该站点读取岗位列表数据、请求岗位详情页以补全岗位描述 |
 
 ### 五、删除数据
 
-在扩展弹窗点击「清空全部数据」，或在数据页点击「清空」，即可删除全部本地记录。卸载扩展也会一并清除。
+在扩展侧边栏点击「清空全部数据」，或在数据页点击「清空」，即可删除全部本地记录。卸载扩展也会一并清除。
 
 ### 六、联系方式
 
@@ -66,12 +67,14 @@ code. Exported JSON/CSV files are saved wherever the user chooses.
 - `storage` — save collected job records and the setting on the local device.
 - `scripting` — only after the user clicks "Quick extract", inject a small read-only function into the
   current zhipin.com page to read job cards already rendered there.
+- `sidePanel` — show the extension panel (progress and log) in the browser side panel. No background
+  process is kept alive when the panel is closed.
 - Host permission `https://www.zhipin.com/*` — read job list data on that site and request job detail
   pages to fill in the full job description.
 
 ### 5. Deleting data
 
-Use "Clear all data" in the popup or "Clear" on the data page; uninstalling the extension also removes
+Use "Clear all data" in the side panel or "Clear" on the data page; uninstalling the extension also removes
 all of it.
 
 ### 6. Contact

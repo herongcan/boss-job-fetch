@@ -3,6 +3,18 @@
 // 因此导出统一交给扩展页面 export.html 处理，这里只负责数据聚合。
 
 const STORAGE_KEY = 'jobs';
+// 侧边栏是长驻页面，但内容脚本活在标签页里：进度与日志都落到 storage，
+// 切标签页 / 关面板 / 面板重开都能接着看到，不会因为"当前活动标签变了"而消失。
+const PROGRESS_KEY = 'progress';
+const LOG_KEY = 'logs';
+const LOG_LIMIT = 200;
+
+// 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
+if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
+    // 旧版本 Chrome 没有这个 API，忽略
+  });
+}
 
 // 数据来源优先级：详情页 > 接口 > 点击面板 > DOM 快速提取
 // 详情页排在接口之前，是因为它的薪资来自 JSON-LD（纯数字），比列表接口更权威；
@@ -238,7 +250,58 @@ function pendingTasks(jobs, limit, includeFailed) {
   };
 }
 
-async function handle(message) {
+// ---------------- 进度与日志（侧边栏消费） ----------------
+
+const LOG_TEXT_LIMIT = 300;
+
+function appendLog(list, text) {
+  const items = Array.isArray(list) ? list.slice() : [];
+  const line = typeof text === 'string' ? text.trim() : '';
+  if (line) items.push({ t: Date.now(), m: line.slice(0, LOG_TEXT_LIMIT) });
+  return items.slice(-LOG_LIMIT);
+}
+
+/**
+ * 内容脚本上报进度：patch 里只放变化的字段，这里做浅合并。
+ * 带上一条 note 就顺手写一行日志，省一次 storage 往返。
+ */
+async function saveProgress(patch, note, tabId) {
+  const stored = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY]);
+  const previous = stored[PROGRESS_KEY] || {};
+  const next = { ...previous, ...(patch || {}), updatedAt: Date.now() };
+  if (tabId != null) next.tabId = tabId;
+  const payload = { [PROGRESS_KEY]: next };
+  if (note) payload[LOG_KEY] = appendLog(stored[LOG_KEY], note);
+  await chrome.storage.local.set(payload);
+  return next;
+}
+
+// 找一个能跑内容脚本的 BOSS 标签页：优先当前活动页，其次上次跑任务的页，最后取最近访问的
+async function pickCollectorTab() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch (error) {
+    return null;
+  }
+  // 没有 tabs 权限时，只有 host_permissions 命中的站点才读得到 url，正好用来筛 BOSS 页
+  const candidates = tabs.filter(
+    (tab) => tab && tab.id != null && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0
+  );
+  if (candidates.length === 0) return null;
+
+  const stored = await chrome.storage.local.get(PROGRESS_KEY);
+  const runningTabId = stored[PROGRESS_KEY] && stored[PROGRESS_KEY].tabId;
+  const same = candidates.find((tab) => tab.id === runningTabId);
+  if (same) return same;
+
+  const active = candidates.find((tab) => tab.active);
+  if (active) return active;
+
+  return candidates.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+}
+
+async function handle(message, sender) {
   const action = message && message.action;
 
   if (action === 'saveJobs') {
@@ -278,6 +341,72 @@ async function handle(message) {
     const limit = Number(message.limit) > 0 ? Math.min(Number(message.limit), 500) : 50;
     const jobs = await readJobs();
     return { success: true, ...pendingTasks(jobs, limit, !!message.includeFailed) };
+  }
+
+  // 侧边栏下发补全任务：这里替它选标签页，避免"面板看着是 A 页，实际发给了 B 页"
+  if (action === 'startBackfill') {
+    const limit = Number(message.limit) > 0 ? Math.min(Number(message.limit), 500) : 200;
+    const jobs = await readJobs();
+    const tasks = pendingTasks(jobs, limit, !!message.includeFailed);
+    if (tasks.tasks.length === 0) {
+      return { success: true, started: false, reason: tasks.remaining === 0 ? '没有待补记录，全部条目都已抓到正文' : '没有可处理的记录' };
+    }
+
+    // 同一个进度槽只能有一个任务，避免两个标签页同时跑、进度互相覆盖
+    const running = (await chrome.storage.local.get(PROGRESS_KEY))[PROGRESS_KEY];
+    if (running && running.status === 'running' && Date.now() - (running.updatedAt || 0) < 12000) {
+      return { success: false, started: false, reason: '已有补全任务在进行中' };
+    }
+
+    const tab = await pickCollectorTab();
+    if (!tab) return { success: false, started: false, reason: '没有可用的 BOSS 页面' };
+
+    let reply = null;
+    try {
+      reply = await chrome.tabs.sendMessage(tab.id, { action: 'backfill', tasks: tasks.tasks });
+    } catch (error) {
+      return { success: false, started: false, reason: '页面未就绪，请刷新 BOSS 页面' };
+    }
+    if (!reply || !reply.started) {
+      return { success: false, started: false, reason: (reply && reply.reason) || '未能启动' };
+    }
+    return { success: true, started: true, total: tasks.tasks.length, remaining: tasks.remaining, tabId: tab.id };
+  }
+
+  // 内容脚本上报进度（每条一次），带 note 时同时写日志
+  if (action === 'progress') {
+    return withLock(async () => {
+      const tabId = sender && sender.tab ? sender.tab.id : undefined;
+      await saveProgress(message.patch, message.note, tabId);
+      return { success: true };
+    });
+  }
+
+  if (action === 'log') {
+    return withLock(async () => {
+      const stored = await chrome.storage.local.get(LOG_KEY);
+      await chrome.storage.local.set({ [LOG_KEY]: appendLog(stored[LOG_KEY], message.text) });
+      return { success: true };
+    });
+  }
+
+  if (action === 'clearLogs') {
+    return withLock(async () => {
+      await chrome.storage.local.set({ [LOG_KEY]: [] });
+      return { success: true };
+    });
+  }
+
+  // 页面被刷新/关闭后进度会停在 running，这里允许手动收掉
+  if (action === 'resetProgress') {
+    return withLock(async () => {
+      const stored = await chrome.storage.local.get(PROGRESS_KEY);
+      const previous = stored[PROGRESS_KEY] || {};
+      await chrome.storage.local.set({
+        [PROGRESS_KEY]: { tabId: previous.tabId, total: 0, done: 0, failed: 0, status: 'idle', updatedAt: Date.now() }
+      });
+      return { success: true };
+    });
   }
 
   // 把失败记录重新放回待补队列：清掉失败计数与失败标记
@@ -322,8 +451,15 @@ async function handle(message) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  handle(message)
+  handle(message, sender)
     .then(sendResponse)
     .catch((error) => sendResponse({ success: false, error: String((error && error.message) || error) }));
   return true;
+});
+
+// Service Worker 每次冷启动都重新挂一次，确保"点图标开侧边栏"在重启后依然生效
+chrome.runtime.onInstalled.addListener(() => {
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
 });
