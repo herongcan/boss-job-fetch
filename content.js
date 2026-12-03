@@ -123,28 +123,53 @@
 
   // 详情页常带 schema.org JobPosting 结构化数据，薪资是纯数字，不受页面字符混淆影响
   function structuredSalary(doc) {
+    for (const item of ldItems(doc)) {
+      if (!item || item['@type'] !== 'JobPosting' || !item.baseSalary) continue;
+      const value = item.baseSalary.value || item.baseSalary;
+      let min = Number(value.minValue !== undefined ? value.minValue : value.value);
+      let max = Number(value.maxValue !== undefined ? value.maxValue : value.value);
+      if (!min || !max) continue;
+      if (value.unitText && /YEAR/i.test(value.unitText)) {
+        min = min / 12;
+        max = max / 12;
+      }
+      const minK = Math.round(min / 1000);
+      const maxK = Math.round(max / 1000);
+      if (minK <= 0 || maxK <= 0) continue;
+      return minK + '-' + maxK + 'K';
+    }
+    return '';
+  }
+
+  // JSON-LD 可能直接给对象，也可能用 @graph 包一层
+  function ldItems(doc) {
+    const out = [];
     for (const node of doc.querySelectorAll('script[type="application/ld+json"]')) {
       try {
         const parsed = JSON.parse(node.textContent || '{}');
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        for (const item of items) {
-          if (!item || item['@type'] !== 'JobPosting' || !item.baseSalary) continue;
-          const value = item.baseSalary.value || item.baseSalary;
-          let min = Number(value.minValue !== undefined ? value.minValue : value.value);
-          let max = Number(value.maxValue !== undefined ? value.maxValue : value.value);
-          if (!min || !max) continue;
-          if (value.unitText && /YEAR/i.test(value.unitText)) {
-            min = min / 12;
-            max = max / 12;
-          }
-          const minK = Math.round(min / 1000);
-          const maxK = Math.round(max / 1000);
-          if (minK <= 0 || maxK <= 0) continue;
-          return minK + '-' + maxK + 'K';
-        }
+        const push = (value) => {
+          if (Array.isArray(value)) value.forEach(push);
+          else if (value && typeof value === 'object') out.push(value);
+        };
+        push(parsed);
+        if (parsed && Array.isArray(parsed['@graph'])) parsed['@graph'].forEach(push);
       } catch (error) {
-        // 单个节点解析失败不影响其他
+        // ignore
       }
+    }
+    return out;
+  }
+
+  /**
+   * 公司名优先取 structured data 的 hiringOrganization。
+   * 详情页上的 .company-name 可能命中「推荐公司 / 最近浏览」这类与岗位无关的模块，
+   * 而 JSON-LD 里的招聘主体只描述本页这一条岗位，不会串页。
+   */
+  function structuredCompany(doc) {
+    for (const item of ldItems(doc)) {
+      const org = item && item.hiringOrganization;
+      const name = typeof org === 'string' ? org : org && org.name;
+      if (typeof name === 'string' && name.trim()) return name.trim();
     }
     return '';
   }
@@ -192,15 +217,23 @@
 
     const visibleSalary = pickText(doc, ['.job-banner .salary', '.job-primary .salary', '.info-primary .salary', '.salary']);
 
-    const tags = Array.from(doc.querySelectorAll('.job-keyword-list li, .job-tags span, .tag-list li'))
-      .map((el) => el.textContent.trim())
-      .filter(Boolean);
+    // 三个选择器会互相命中同一批节点，不去重会出现"薪资福利"重复好几遍
+    const tags = Array.from(
+      new Set(
+        Array.from(doc.querySelectorAll('.job-keyword-list li, .job-tags span, .tag-list li'))
+          .map((el) => el.textContent.trim())
+          .filter(Boolean)
+      )
+    );
 
     return {
       id: id,
       title: pickText(doc, ['.job-banner .name h1', '.job-primary .name h1', 'h1', '.job-name']),
       salary: structuredSalary(doc) || (SALARY_OK.test(visibleSalary) ? visibleSalary : ''),
-      company: pickText(doc, ['.company-info .company-name', '.sider-company .company-name', '.company-name']),
+      // 结构化数据优先；退回选择器时只认公司信息区块，不再用裸 .company-name 兜底
+      company:
+        structuredCompany(doc) ||
+        pickText(doc, ['.sider-company .company-name', '.company-info .company-name']),
       location: pickText(doc, ['.job-banner .text-city', '.job-primary .job-area', '.job-area', '.location-address']),
       experience: pickText(doc, ['.job-banner .text-experiece', '.job-primary .job-experience', '.job-experience']),
       education: pickText(doc, ['.job-banner .text-degree', '.job-primary .job-degree', '.job-degree']),
