@@ -106,6 +106,28 @@
     return '';
   }
 
+  // 地点候选可能有多个：.text-city 常只有城市，工作地址区块才带区/街道。
+  // 取「层级最深」的那个，别让只有城市的候选顶掉更细的值。
+  const LOCATION_SELECTORS = ['.job-banner .text-city', '.job-primary .job-area', '.job-area', '.location-address'];
+  const LOCATION_SEP = /[·•・>›\/\\|,，、;；\s]+/;
+  const LOCATION_NOISE = /查看|导航|地图|更多|收藏|举报/;
+
+  function pickLocation(root) {
+    let best = '';
+    let bestDepth = 0;
+    for (const selector of LOCATION_SELECTORS) {
+      const el = root.querySelector(selector);
+      const value = el && el.textContent ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+      if (!value || value.length > 40 || LOCATION_NOISE.test(value)) continue;
+      const depth = value.split(LOCATION_SEP).filter(Boolean).length;
+      if (depth > bestDepth) {
+        best = value;
+        bestDepth = depth;
+      }
+    }
+    return best;
+  }
+
   // 选择器全失效时的兜底：取"子元素不多的块"里文本最长的一个。
   // 必须命中 JD 特征词，否则挑战页/错误页里的长文本会被误当成正文。
   const JD_HINTS = /岗位职责|职位描述|工作职责|任职要求|职位要求|工作内容|岗位要求|职责描述|你将负责|我们希望你|职位详情/;
@@ -234,7 +256,7 @@
       company:
         structuredCompany(doc) ||
         pickText(doc, ['.sider-company .company-name', '.company-info .company-name']),
-      location: pickText(doc, ['.job-banner .text-city', '.job-primary .job-area', '.job-area', '.location-address']),
+      location: pickLocation(doc),
       experience: pickText(doc, ['.job-banner .text-experiece', '.job-primary .job-experience', '.job-experience']),
       education: pickText(doc, ['.job-banner .text-degree', '.job-primary .job-degree', '.job-degree']),
       skills: tags,

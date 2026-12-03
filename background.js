@@ -25,6 +25,7 @@ const VALIDATORS = {
   salary: isValidSalary,
   title: (value) => typeof value === 'string' && value.trim().length >= 2 && value.trim().length <= 60,
   url: (value) => typeof value === 'string' && value.indexOf('/job_detail/') !== -1,
+  location: (value) => typeof value === 'string' && value.trim().length >= 2 && value.trim().length <= 40,
   // 关键：已经拿到详情页内容的记录，不能被后续一次抓取失败退回成 failed
   detailSource: (value, previous) => {
     if (value === 'failed' && previous === 'detail-page') return false;
@@ -33,10 +34,33 @@ const VALIDATORS = {
 };
 
 /**
+ * 地点是分层字段：列表接口给「深圳·宝安·西乡」，详情页只给「深圳」。
+ * 用分隔符切出的段数就是信息量；段数相同时再看包含关系（「深圳」是「深圳南山区科技园」的子串）。
+ * 返回 1 表示新值更细，-1 表示新值更粗，0 表示粒度相当、交给来源优先级决定。
+ */
+const LOCATION_SEP = /[·•・>›\/\\|,，、;；\s]+/;
+function locationDepth(value) {
+  return String(value).split(LOCATION_SEP).filter(Boolean).length;
+}
+
+function compareLocation(incoming, previous) {
+  const a = locationDepth(incoming);
+  const b = locationDepth(previous);
+  if (a !== b) return a > b ? 1 : -1;
+  const next = String(incoming).replace(/\s+/g, '');
+  const prev = String(previous).replace(/\s+/g, '');
+  if (next === prev) return 0;
+  if (prev.indexOf(next) !== -1) return -1;
+  if (next.indexOf(prev) !== -1) return 1;
+  return 0;
+}
+
+/**
  * 判断新值能否覆盖旧值。
  * 1. 旧值不合法 → 接受新值（哪怕新值也不合法，也不比原来更差）
  * 2. 旧值合法、新值不合法 → 拒收（-K 不能覆盖 30-50K）
- * 3. 都合法 → 按来源优先级，同级或更高才覆盖
+ * 3. 地点特殊：粒度优先于来源优先级，粗的不能覆盖细的（深圳 ≠ 深圳·宝安·西乡）
+ * 4. 其余按来源优先级，同级或更高才覆盖
  */
 function shouldAccept(field, incoming, previous, incomingRank, previousRank) {
   const validator = VALIDATORS[field];
@@ -45,6 +69,10 @@ function shouldAccept(field, incoming, previous, incomingRank, previousRank) {
   const okPrevious = validator(previous);
   if (!okPrevious) return true;
   if (!okIncoming) return false;
+  if (field === 'location') {
+    const compared = compareLocation(incoming, previous);
+    if (compared !== 0) return compared > 0;
+  }
   return incomingRank >= previousRank;
 }
 
