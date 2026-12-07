@@ -3,30 +3,173 @@
 <head>
   <meta charset="UTF-8">
   <title>岗位数据 · boss-job-fetch</title>
+  <script>
+    // 首屏渲染前同步定主题，否则深色模式下会先闪一下白底；没手动选过就默认深色
+    (function () {
+      var theme = null;
+      try { theme = localStorage.getItem('bossJobFetch.theme'); } catch (error) { theme = null; }
+      document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+    })();
+  </script>
   <style>
     * { box-sizing: border-box; }
+
+    :root {
+      --bg: #f7f8fa;
+      --fg: #1a1a1a;
+      --sub: #8c8c8c;
+      --muted: #595959;
+      --faint: #bfbfbf;
+      --card: #ffffff;
+      --card-shadow: 0 1px 3px rgba(0, 0, 0, .05);
+      --line: #f0f0f0;
+      --line-soft: #f5f5f5;
+      --border-strong: #e0e0e0;
+      --th-bg: #fafafa;
+      --th-hover: #f2f2f2;
+      --row-hover: #fafcff;
+      --diag-bg: #fafafa;
+      --brand: #00b38a;
+      --brand-hover: #009975;
+      --brand-fg: #00786f;
+      --brand-tint: #eef8f8;
+      --brand-tint-hover: #f0fbfb;
+      --salary: #ff6b35;
+      --link: #1677ff;
+      --danger: #cf1322;
+      --danger-bg: #fff1f0;
+      --danger-border: #ffccc7;
+      --danger-soft: #ffd6d2;
+      --warn-bg: #fff7e6;
+      --warn-fg: #ad6800;
+      --warn-border: #fa8c16;
+      --tag-bg: #f0f0f0;
+      --tag-fg: #595959;
+      --tag-api-bg: #e6f4ff;
+      --tag-api-fg: #0958d9;
+      --tag-detail-bg: #f6ffed;
+      --tag-detail-fg: #237804;
+      --tag-warn-bg: #fff1f0;
+      --tag-warn-fg: #cf1322;
+      --toast-bg: #1f1f1f;
+      --toast-fg: #ffffff;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #14171a;
+      --fg: #e6edf3;
+      --sub: #8b949e;
+      --muted: #b0bcc6;
+      --faint: #68737d;
+      --card: #1c2126;
+      --card-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+      --line: #262d33;
+      --line-soft: #22282d;
+      --border-strong: #30363d;
+      --th-bg: #1f252a;
+      --th-hover: #262d33;
+      --row-hover: #20262b;
+      --diag-bg: #22282d;
+      --brand: #00b38a;
+      --brand-hover: #00d0a0;
+      --brand-fg: #2ed8b6;
+      --brand-tint: #17332f;
+      --brand-tint-hover: #1d3d38;
+      --salary: #ff8f5e;
+      --link: #6cb2ff;
+      --danger: #ff7b72;
+      --danger-bg: #2e1d1f;
+      --danger-border: #5c302f;
+      --danger-soft: #6d3835;
+      --warn-bg: #2e2418;
+      --warn-fg: #ffb454;
+      --warn-border: #d48a2a;
+      --tag-bg: #262d33;
+      --tag-fg: #b0bcc6;
+      --tag-api-bg: #17304d;
+      --tag-api-fg: #6cb2ff;
+      --tag-detail-bg: #17341f;
+      --tag-detail-fg: #7ee787;
+      --tag-warn-bg: #3a1f1e;
+      --tag-warn-fg: #ff8f85;
+      --toast-bg: #e6edf3;
+      --toast-fg: #14171a;
+      color-scheme: dark;
+    }
+
+    /* html 一起上色，滚到尽头时不会露出白边 */
+    html { background: var(--bg); }
     body {
       margin: 0;
       padding: 28px 32px 60px;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      color: #1a1a1a;
-      background: #f7f8fa;
+      color: var(--fg);
+      background: var(--bg);
     }
     .wrap { max-width: 1180px; margin: 0 auto; }
-    header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 6px; }
     h1 { font-size: 20px; margin: 0; font-weight: 600; }
-    .sub { font-size: 12px; color: #8c8c8c; }
+    .hd-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .sub { font-size: 12px; color: var(--sub); }
+    .theme-btn {
+      flex: none;
+      width: 30px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      background: var(--card);
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      transition: border-color .15s, color .15s;
+    }
+    .theme-btn:hover { border-color: var(--brand); color: var(--brand-fg); }
+
     .cards { display: flex; gap: 12px; margin: 18px 0; flex-wrap: wrap; }
     .card {
-      background: #fff;
+      background: var(--card);
       border-radius: 10px;
       padding: 14px 18px;
       min-width: 132px;
-      box-shadow: 0 1px 3px rgba(0,0,0,.05);
+      box-shadow: var(--card-shadow);
     }
-    .card .label { font-size: 12px; color: #8c8c8c; margin-bottom: 6px; }
-    .card .value { font-size: 22px; font-weight: 600; color: #00b38a; line-height: 1; }
-    .card .value.muted { color: #595959; font-size: 15px; font-weight: 500; }
+    .card .label { font-size: 12px; color: var(--sub); margin-bottom: 6px; }
+    .card .value { font-size: 22px; font-weight: 600; color: var(--brand); line-height: 1; }
+    .card .value.muted { color: var(--muted); font-size: 15px; font-weight: 500; }
+
+    /* 筛选栏：搜索 + 地区下拉，跟页面共用同一套主题变量 */
+    .filters {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 0 0 16px;
+    }
+    .filters input,
+    .filters select {
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      background: var(--card);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      transition: border-color .15s;
+    }
+    .filters input { flex: 1 1 240px; min-width: 160px; max-width: 380px; }
+    .filters select { flex: 0 0 auto; min-width: 132px; cursor: pointer; }
+    .filters input::placeholder { color: var(--faint); }
+    .filters input:focus,
+    .filters select:focus { border-color: var(--brand); }
+    .filter-note { font-size: 12px; color: var(--sub); }
+    .filter-reset { height: 32px; padding: 0 12px; font-size: 12.5px; }
+    .filter-reset[hidden] { display: none; }
+
     .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
     button {
       padding: 9px 18px;
@@ -35,98 +178,130 @@
       font-size: 13px;
       font-family: inherit;
       cursor: pointer;
-      transition: opacity .15s;
+      transition: opacity .15s, background-color .15s, border-color .15s, color .15s;
     }
     button:disabled { opacity: .45; cursor: not-allowed; }
-    .primary { background: #00b38a; color: #fff; }
-    .primary:hover:not(:disabled) { background: #009975; }
-    .ghost { background: #fff; color: #333; border-color: #e0e0e0; }
-    .ghost:hover:not(:disabled) { border-color: #bfbfbf; }
-    .danger { background: #fff1f0; color: #cf1322; border-color: #ffccc7; }
+    .primary { background: var(--brand); color: #fff; }
+    .primary:hover:not(:disabled) { background: var(--brand-hover); }
+    .ghost { background: var(--card); color: var(--fg); border-color: var(--border-strong); }
+    .ghost:hover:not(:disabled) { border-color: var(--brand); color: var(--brand-fg); }
+    .danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
+    .danger:hover:not(:disabled) { border-color: var(--danger); }
+    /* 原生 confirm 在深色主题下是白底弹窗，确认动作改成按钮自身变色 + toast */
+    .danger.confirming,
+    .danger.confirming:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+    .ghost.confirming,
+    .ghost.confirming:hover { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
+
     .panel {
-      background: #fff;
+      background: var(--card);
       border-radius: 10px;
-      box-shadow: 0 1px 3px rgba(0,0,0,.05);
-      /* 用 clip 而不是 hidden：hidden 会成为滚动容器，表头和分页条的 sticky 就失效了 */
+      box-shadow: var(--card-shadow);
+      /* 用 clip 而不是 hidden：hidden 会成为滚动容器，表头的 sticky 就失效了 */
       overflow: clip;
     }
     .panel-head {
       padding: 12px 18px;
-      border-bottom: 1px solid #f0f0f0;
+      border-bottom: 1px solid var(--line);
       font-size: 13px;
-      color: #595959;
+      color: var(--muted);
       display: flex;
       justify-content: space-between;
+      gap: 12px;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid #f5f5f5; vertical-align: top; }
-    th { background: #fafafa; font-weight: 500; color: #595959; position: sticky; top: 0; }
-    th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-    th.sortable:hover { background: #f2f2f2; color: #1a1a1a; }
-    th.sortable.active { color: #00786f; background: #eef8f8; }
-    th .arrow { margin-left: 3px; font-size: 11px; }
-    tr:hover td { background: #fafcff; }
-    td.title { font-weight: 500; max-width: 260px; }
-    td.salary { color: #ff6b35; white-space: nowrap; }
-    td.dim { color: #8c8c8c; }
-    a { color: #1677ff; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .empty { padding: 60px 20px; text-align: center; color: #8c8c8c; font-size: 14px; line-height: 2; }
-    .tag { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px; background: #f0f0f0; color: #595959; }
-    .tag.api { background: #e6f4ff; color: #0958d9; }
-    .tag.detail { background: #f6ffed; color: #237804; }
-    .tag.warn { background: #fff1f0; color: #cf1322; }
 
-    /* ---------- 分页条 ---------- */
-    .pager {
-      position: sticky;
-      bottom: 0;
-      z-index: 2;
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+    th { background: var(--th-bg); font-weight: 500; color: var(--muted); position: sticky; top: 0; }
+    th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+    th.sortable:hover { background: var(--th-hover); color: var(--fg); }
+    th.sortable.active { color: var(--brand-fg); background: var(--brand-tint); }
+    th .arrow { margin-left: 3px; font-size: 11px; }
+    tr:hover td { background: var(--row-hover); }
+    /* 整行可点：在侧边栏看详情；图标按钮自己处理，不会冒泡到行 */
+    tbody tr[data-row] { cursor: pointer; }
+    td.title { font-weight: 500; max-width: 260px; }
+    td.salary { color: var(--salary); white-space: nowrap; }
+    td.dim { color: var(--sub); }
+    td.len { white-space: nowrap; }
+    td.act { white-space: nowrap; }
+
+    /* 行内操作改成图标，省出宽度给内容；悬停由 title 与 aria-label 补说明 */
+    .icon-act {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      vertical-align: middle;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--card);
+      color: var(--muted);
+      font-size: 12px;
+      font-family: inherit;
+      line-height: 1;
+      cursor: pointer;
+      transition: border-color .15s, color .15s, background-color .15s;
+    }
+    .icon-act svg {
+      width: 14px;
+      height: 14px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .icon-act + .icon-act { margin-left: 8px; }
+    .icon-act:hover { border-color: var(--brand); color: var(--brand-fg); background: var(--brand-tint-hover); }
+    .icon-act.del:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
+    /* 二次确认只换配色不换尺寸：一旦展开成文字会把整列撑宽，表格会抖一下 */
+    .icon-act.confirming,
+    .icon-act.confirming:hover {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+    }
+
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .empty { padding: 60px 20px; text-align: center; color: var(--sub); font-size: 14px; line-height: 2; }
+    .tag { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px; background: var(--tag-bg); color: var(--tag-fg); }
+    .tag.api { background: var(--tag-api-bg); color: var(--tag-api-fg); }
+    .tag.detail { background: var(--tag-detail-bg); color: var(--tag-detail-fg); }
+    .tag.warn { background: var(--tag-warn-bg); color: var(--tag-warn-fg); }
+
+    /* ---------- 瀑布流底部状态条 ---------- */
+    .loader {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px 14px;
-      flex-wrap: wrap;
-      padding: 10px 14px;
-      border-top: 1px solid #f0f0f0;
-      background: #fff;
+      justify-content: center;
+      gap: 12px;
+      padding: 16px 14px;
+      border-top: 1px solid var(--line);
+      background: var(--card);
       font-size: 12.5px;
-      color: #8c8c8c;
+      color: var(--sub);
     }
-    .pager b { color: #1a1a1a; font-weight: 600; }
-    .pager .ctrl { display: flex; align-items: center; gap: 5px; }
-    .pager button {
-      padding: 5px 10px;
-      border: 1px solid #e0e0e0;
+    .loader b { color: var(--fg); font-weight: 600; }
+    .loader.done { color: var(--faint); padding: 18px 14px; }
+    .loader button {
+      padding: 6px 14px;
+      border: 1px solid var(--brand);
       border-radius: 6px;
-      background: #fff;
-      color: #333;
+      background: var(--card);
+      color: var(--brand-fg);
       font-size: 12.5px;
-      line-height: 1.4;
-      min-width: 30px;
-    }
-    .pager button:hover:not(:disabled) { border-color: #00b38a; color: #00786f; }
-    .pager button.on {
-      background: #00b38a;
-      border-color: #00b38a;
-      color: #fff;
-      cursor: default;
-    }
-    .pager button:disabled { opacity: .4; }
-    .pager .gap { padding: 0 1px; color: #bfbfbf; }
-    .pager select {
-      padding: 5px 8px;
-      border: 1px solid #e0e0e0;
-      border-radius: 6px;
-      background: #fff;
-      color: #333;
       font-family: inherit;
-      font-size: 12.5px;
       cursor: pointer;
     }
+    .loader button:hover { background: var(--brand-tint-hover); }
+
     .toast {
       position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
-      background: #1f1f1f; color: #fff; padding: 10px 20px; border-radius: 8px;
+      background: var(--toast-bg); color: var(--toast-fg); padding: 10px 20px; border-radius: 8px;
       font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s;
     }
     .toast.show { opacity: 1; }
@@ -136,7 +311,10 @@
   <div class="wrap">
     <header>
       <h1>岗位数据</h1>
-      <span class="sub">数据存于浏览器本地（chrome.storage.local），不上传任何服务器</span>
+      <div class="hd-right">
+        <span class="sub">数据存于浏览器本地（chrome.storage.local），不上传任何服务器</span>
+        <button class="theme-btn" id="themeBtn" type="button" title="切换到浅色主题">☀</button>
+      </div>
     </header>
 
     <div class="cards">
@@ -146,11 +324,19 @@
       <div class="card"><div class="label">最近更新</div><div class="value muted" id="statUpdated">—</div></div>
     </div>
 
+    <div class="filters">
+      <input id="filterSearch" type="search" placeholder="搜索职位 / 公司 / 地区 / 技能 / JD…" autocomplete="off" aria-label="搜索岗位">
+      <select id="filterArea" aria-label="按地区筛选"><option value="">全部地区</option></select>
+      <span class="filter-note" id="filterNote"></span>
+      <button class="ghost filter-reset" id="filterReset" type="button" hidden>清除筛选</button>
+    </div>
+
     <div class="actions">
       <button class="primary" id="btnJson">下载 JSON</button>
       <button class="primary" id="btnCsv">下载 CSV（Excel）</button>
       <button class="ghost" id="btnCopy">复制 JSON 到剪贴板</button>
       <button class="ghost" id="btnDiag">数据体检</button>
+      <button class="ghost" id="btnPurge">清理已关闭</button>
       <button class="ghost" id="btnReload">刷新</button>
       <button class="danger" id="btnClear">清空数据</button>
     </div>
@@ -165,7 +351,7 @@
 
     <div class="panel">
       <div class="panel-head">
-        <span>数据预览</span>
+        <span>数据预览 · 点击任意行在侧边栏查看详情</span>
         <span id="previewNote"></span>
       </div>
       <div id="tableWrap"></div>

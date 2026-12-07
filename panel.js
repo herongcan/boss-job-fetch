@@ -6,13 +6,51 @@ const $ = (id) => document.getElementById(id);
 
 const PROGRESS_KEY = 'progress';
 const LOG_KEY = 'logs';
+// 数据页点「详情」写这个键，面板据此切到详情层
+const DETAIL_KEY = 'detailJob';
 // 内容脚本每秒至少上报一次；超过这个时长没动静说明页面已刷新/关闭
 const STALE_MS = 12000;
 
+// ---- 主题 ----
+// 与数据页共用同一个 localStorage 键（同一扩展 origin），首屏同步读，不会闪白
+const THEME_KEY = 'bossJobFetch.theme';
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  const btn = $('themeBtn');
+  if (!btn) return;
+  btn.textContent = next === 'dark' ? '☀' : '☾';
+  btn.title = next === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+}
+
+function setTheme(theme) {
+  applyTheme(theme);
+  try {
+    localStorage.setItem(THEME_KEY, currentTheme());
+  } catch (error) {
+    // 存不了就只在本次生效
+  }
+}
+
 let progress = null;
 let logs = [];
+let detailJob = null;
 let statsTimer = null;
 let tickTimer = null;
+
+// 详情来源的中文标签，与 content.js / background.js 写入的 detailSource 对应
+const SOURCE_LABEL = {
+  'detail-page': '详情页直连',
+  'click-panel': '点击面板',
+  api: '列表接口',
+  dom: '页面 DOM',
+  failed: '抓取失败'
+};
 
 // 失败原因的中文说明，与 content.js 里的 classifyPage 返回码对应
 const REASON_LABEL = {
@@ -212,15 +250,259 @@ function renderLogs() {
 }
 
 function escapeHtml(text) {
-  return text.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// ---------------- 岗位详情层 ----------------
+
+const timeText = (ts) => {
+  if (!ts) return '';
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });
+};
+
+// ---------------- 岗位描述排版 ----------------
+// 实测已抓到的 537 条 JD：0 条带 \n，86% 含小节标题、89% 含编号。
+// 所以不能只按换行分行——「岗位职责：1、…；2、…；任职要求：…」是一整串，
+// 要先按标题 / 编号 / 句末标点切开，再交给原来的标题、列表、段落样式。
+
+const JD_ITEM_PREFIX_RE = /^(?:\d{1,2}\s*[、．)）]|\d{1,2}\.(?!\d)|[（(]\d{1,2}[)）]|[\u2460-\u2473]|[-•·*※▪◦])\s*/;
+const JD_HEAD_BRACKET_RE = /^[【\[][^】\]]{2,14}[】\]]\s*[:：]?$/;
+const JD_HEAD_CN_RE = /^[一二三四五六七八九十]{1,3}[、.．]\s*\S/;
+const JD_HEAD_COLON_RE = /^[^：:。，,；;0-9]{2,16}[：:]\s*$/;
+const JD_HEAD_WORDS = '岗位职责|岗位要求|任职要求|职位要求|工作要求|工作内容|岗位描述|任职资格|应聘条件|加分项|优先条件|福利待遇|薪资福利|技能要求|专业要求|Role|Summary|Requirements|Responsibilities|Qualifications|Benefits';
+const JD_HEAD_INLINE_RE = new RegExp('^(?:【[^】]{1,14}】[:：]?|(?:' + JD_HEAD_WORDS + ')[:：]?)');
+const JD_SENT_END_RE = /[。！？!?；;：:…」』）)】]$/;
+const JD_SENT_SPLIT_RE = /[。！？!?；;]/;
+const JD_HEAD_ONLY_RE = new RegExp('^(?:' + JD_HEAD_WORDS + ')[:：]?$');
+
+// 站点把常用汉字换成康熙部首/兼容字（⽬→目、⾦→金），逐字 NFKC 只修这类字，不动中文标点
+function normalizeJd(text) {
+  return Array.from(text)
+    .map((ch) => {
+      const cp = ch.codePointAt(0);
+      if ((cp >= 0x2f00 && cp <= 0x2fdf) || (cp >= 0xf900 && cp <= 0xfaff)) {
+        const n = ch.normalize('NFKC');
+        if (Array.from(n).length === 1) return n;
+      }
+      return ch;
+    })
+    .join('')
+    // 零宽字符和私用区图标字体（如 \uf06c）留着既占宽度又没法换行
+    .replace(/[\u200b-\u200f\ufeff\ue000-\uf8ff]/g, '');
+}
+
+function isJdHead(line) {
+  return JD_HEAD_BRACKET_RE.test(line) || JD_HEAD_CN_RE.test(line) ||
+    JD_HEAD_COLON_RE.test(line) || JD_HEAD_ONLY_RE.test(line);
+}
+
+// 把一整行 JD 切成语义片段：标题、编号条目、句子
+function tokenizeJdLine(line) {
+  const out = [];
+  let buf = '';
+  const flush = () => {
+    let s = buf.trim();
+    buf = '';
+    // 既没编号也没句号的整段（英文 JD / 一句话流）按长度硬切，否则还是密密麻麻一坨
+    while (s.length > 90 && !JD_SENT_END_RE.test(s)) {
+      let cut = s.slice(0, 48);
+      const space = cut.lastIndexOf(' ');
+      if (space > 24) cut = cut.slice(0, space);
+      let piece = cut.trim();
+      let rest = s.slice(cut.length).trim();
+      // 别把冒号孤零零留在下一段开头（「任职要求」+「：」会被切成两段）
+      if (/^[:：]/.test(rest)) {
+        piece += rest[0];
+        rest = rest.slice(1).trim();
+      }
+      // hard 片段不再参与软合并，否则一合并又变成一整坨
+      out.push({ text: piece, hard: true });
+      s = rest;
+    }
+    if (s) out.push({ text: s, hard: false });
+  };
+
+  for (let i = 0; i < line.length; i++) {
+    const rest = line.slice(i);
+    const prev = buf.slice(-1);
+    const atBoundary = !buf || JD_SENT_END_RE.test(buf) || prev === ' ';
+
+    const head = rest.match(JD_HEAD_INLINE_RE);
+    // 带冒号的小节标题即使紧贴前一段（「…合规要求任职要求：」）也要切开
+    const headInline = head && /[:：]$/.test(head[0]) && !/[A-Za-z0-9]/.test(prev);
+    if (head && (atBoundary || headInline)) {
+      flush();
+      out.push({ text: head[0].trim(), hard: true });
+      i += head[0].length - 1;
+      continue;
+    }
+
+    // 编号可以紧跟在前一条末尾（「…及全英⽂。任职要求：1、…」「本科及以上1. 扎实…」）
+    const item = rest.match(JD_ITEM_PREFIX_RE);
+    if (item && (atBoundary || /[\u4e00-\u9fa5]/.test(prev))) {
+      flush();
+      buf = item[0].trim() + ' ';
+      i += item[0].length - 1;
+      continue;
+    }
+
+    buf += line[i];
+    if (JD_SENT_SPLIT_RE.test(line[i])) flush();
+  }
+  flush();
+  return out;
+}
+
+function formatJd(text) {
+  const tokens = [];
+  for (const line of normalizeJd(String(text)).split('\n')) {
+    const trimmed = line.replace(/[ \t\u00a0\u3000]+/g, ' ').trim();
+    if (trimmed) tokens.push(...tokenizeJdLine(trimmed));
+  }
+
+  // 从网页复制来的 JD 常按 30–40 字硬换行，把被切断的两半接回去；
+  // 标题和编号是硬边界，不参与合并
+  const merged = [];
+  for (const token of tokens) {
+    const prev = merged.length ? merged[merged.length - 1] : null;
+    const last = prev ? prev.text : '';
+    const soft = prev && !prev.hard && !token.hard &&
+      !isJdHead(token.text) && !JD_ITEM_PREFIX_RE.test(token.text) &&
+      !isJdHead(last) && !JD_ITEM_PREFIX_RE.test(last) &&
+      last.length >= 20 && !JD_SENT_END_RE.test(last) && (last + token.text).length <= 150;
+    if (soft) {
+      const glue = /[A-Za-z0-9]$/.test(last) && /^[A-Za-z0-9]/.test(token.text) ? ' ' : '';
+      merged[merged.length - 1] = { text: last + glue + token.text, hard: false };
+    } else {
+      merged.push(token);
+    }
+  }
+
+  const html = [];
+  let items = [];
+  const flushList = () => {
+    if (!items.length) return;
+    html.push(`<ul class="jd-list">${items.map(
+      ({ marker, body }) =>
+        `<li>${marker ? `<span class="n">${escapeHtml(marker)}</span>` : ''}${escapeHtml(body)}</li>`
+    ).join('')}</ul>`);
+    items = [];
+  };
+
+  for (const { text: token } of merged) {
+    if (isJdHead(token)) {
+      flushList();
+      html.push(`<h4>${escapeHtml(token)}</h4>`);
+      continue;
+    }
+    const matched = token.match(JD_ITEM_PREFIX_RE);
+    if (matched) {
+      const body = token.slice(matched[0].length).trim();
+      if (body) items.push({ marker: matched[0].trim(), body });
+      continue;
+    }
+    flushList();
+    html.push(`<p>${escapeHtml(token)}</p>`);
+  }
+  flushList();
+  return html.join('');
+}
+
+// 列表里没展示的字段（行业、规模、解析后的薪资、来源、失败原因、时间戳）都在这里补齐
+function renderDetail(job) {
+  detailJob = job;
+  $('detailLayer').hidden = false;
+  $('detailCrumb').textContent = job.company || '岗位详情';
+
+  const salaryTag = job.salaryStatus === 'invalid'
+    ? '<span class="chip warn">薪资字段异常</span>'
+    : job.salaryStatus === 'negotiable'
+    ? '<span class="chip">面议</span>'
+    : !job.salary
+    ? '<span class="chip warn">未采集到薪资</span>'
+    : '';
+
+  const parsedSalary =
+    job.salaryStatus === 'ok' && typeof job.salaryMin === 'number' && typeof job.salaryMax === 'number'
+      ? `${job.salaryMin}K - ${job.salaryMax}K${job.salaryMonths ? ` · ${job.salaryMonths} 薪` : ''}`
+      : '';
+
+  const rows = [
+    ['公司', job.company],
+    ['行业', job.industry],
+    ['规模', job.scale],
+    ['地点', job.location],
+    ['经验', job.experience],
+    ['学历', job.education],
+    ['解析薪资', parsedSalary],
+    ['抓取来源', SOURCE_LABEL[job.detailSource] || (job.detailSource ? job.detailSource : '')],
+    ['失败原因', job.detailError ? reasonText(job.detailError) : ''],
+    ['失败次数', job.detailAttempts ? job.detailAttempts + ' 次' : ''],
+    ['岗位 ID', job.id],
+    ['采集时间', timeText(job.crawlTime)],
+    ['更新时间', timeText(job.updateTime)]
+  ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+
+  const kv = rows
+    .map(([key, value]) => `<dt>${key}</dt><dd>${escapeHtml(value)}</dd>`)
+    .join('');
+
+  const skills = Array.isArray(job.skills) && job.skills.length
+    ? `<div class="chips">${job.skills.map((item) => `<span class="chip">${escapeHtml(item)}</span>`).join('')}</div>`
+    : '';
+
+  const openLink = job.url
+    ? `<dt>原页</dt><dd><a href="${escapeHtml(job.url)}" target="_blank" rel="noreferrer">在 BOSS 打开该岗位</a></dd>`
+    : '';
+
+  const hasJd = typeof job.description === 'string' && job.description.trim().length > 0;
+  const jdBlock = hasJd
+    ? `<div class="jd">${formatJd(job.description)}</div>`
+    : `<div class="jd empty">没有抓到 JD 正文${job.detailError ? `：${escapeHtml(reasonText(job.detailError))}` : ''}</div>`;
+
+  const retryNote = !hasJd
+    ? `<div class="detail-note">回到面板点「补全全部 JD 正文」可重抓这条；若岗位已关闭，正文不会再有了。</div>`
+    : '';
+
+  $('detailBody').innerHTML = `
+    <h2>${escapeHtml(job.title || '(无标题)')}</h2>
+    <div class="salary">${escapeHtml(job.salary || '薪资未提供')}${salaryTag}</div>
+    <div class="company">${escapeHtml(job.company || '公司未采集')}</div>
+    ${skills}
+    <dl class="kv">${kv}${openLink}</dl>
+    <div class="sec">
+      <div class="sec-hd">
+        <h3>岗位描述</h3>
+        <span class="len">${hasJd ? job.description.length + ' 字' : ''}</span>
+      </div>
+      ${jdBlock}
+      ${retryNote}
+    </div>`;
+
+  $('detailBody').scrollTop = 0;
+  $('detailCopy').disabled = !hasJd;
+  $('detailCopy').textContent = '复制 JD';
+}
+
+function hideDetail() {
+  detailJob = null;
+  $('detailLayer').hidden = true;
+}
+
+function closeDetail() {
+  hideDetail();
+  chrome.storage.local.remove(DETAIL_KEY);
 }
 
 // ---------------- 状态同步 ----------------
 
 async function loadState() {
-  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY]);
+  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY]);
   progress = data[PROGRESS_KEY] || null;
   logs = Array.isArray(data[LOG_KEY]) ? data[LOG_KEY] : [];
+  const picked = data[DETAIL_KEY];
+  if (picked && picked.job) renderDetail(picked.job);
   renderProgress();
   renderLogs();
 }
@@ -236,6 +518,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes[LOG_KEY]) {
     logs = changes[LOG_KEY].newValue || [];
     renderLogs();
+  }
+  if (changes[DETAIL_KEY]) {
+    const picked = changes[DETAIL_KEY].newValue;
+    if (picked && picked.job) renderDetail(picked.job);
+    else hideDetail();
   }
 });
 
@@ -381,6 +668,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   const manifest = chrome.runtime.getManifest();
   $('ver').textContent = ' v' + manifest.version;
 
+  // 首屏主题由 head 内联脚本定好，这里只补按钮文案和交互
+  applyTheme(currentTheme());
+  $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
+
+  // 数据页里切换主题，侧边栏跟着变
+  window.addEventListener('storage', (event) => {
+    if (event.key === THEME_KEY && event.newValue) applyTheme(event.newValue);
+  });
+
   await loadState();
   await refreshStats();
   detectAuto();
@@ -390,6 +686,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('autoDetail').addEventListener('change', async (event) => {
     await chrome.storage.local.set({ autoDetail: event.target.checked });
     log(event.target.checked ? '已开启自动补全（每次打开 BOSS 页面补最多 20 条）' : '已关闭自动补全');
+  });
+
+  // 补全跑完顺手清掉已关闭岗位，省得列表里堆一堆补不到 JD 的记录
+  const purgeConfig = await chrome.storage.local.get('autoPurgeClosed');
+  $('autoPurge').checked = !!(purgeConfig && purgeConfig.autoPurgeClosed);
+  $('autoPurge').addEventListener('change', async (event) => {
+    await chrome.storage.local.set({ autoPurgeClosed: event.target.checked });
+    log(event.target.checked ? '已开启：每次补全结束后自动删除已关闭岗位' : '已关闭自动清理');
   });
 
   $('fullBtn').addEventListener('click', () => startBackfill(false));
@@ -461,6 +765,26 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   $('resetProgressBtn').addEventListener('click', async () => {
     await send({ action: 'resetProgress' });
+  });
+
+  $('detailBack').addEventListener('click', closeDetail);
+
+  $('detailCopy').addEventListener('click', async () => {
+    if (!detailJob || !detailJob.description) return;
+    const btn = $('detailCopy');
+    try {
+      await navigator.clipboard.writeText(detailJob.description);
+      btn.textContent = '已复制';
+    } catch (error) {
+      btn.textContent = '复制失败';
+    }
+    setTimeout(() => {
+      btn.textContent = '复制 JD';
+    }, 1200);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('detailLayer').hidden) closeDetail();
   });
 
   // 统计低频刷新即可，进度/日志走 storage 变更

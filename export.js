@@ -1,10 +1,38 @@
 // 数据页脚本 - 扩展页面有完整 DOM 生命周期，导出在这里做才不会像 Service Worker 那样静默失败
 
 const STORAGE_KEY = 'jobs';
+// 数据页 ⇄ 侧边栏的交接点：点整行把整条记录写进去，面板监听这个键切到详情视图
+const DETAIL_KEY = 'detailJob';
 
-// 前端分页：0 表示「全部」，一次性把整份数据铺出来（配合浏览器 Ctrl+F 检索）
-const PAGE_SIZE_OPTIONS = [50, 100, 200, 0];
-const PAGE_SIZE_KEY = 'bossJobFetch.pageSize';
+// 瀑布流：首屏铺一屏多一点，滚到底再追加一批
+const LOAD_STEP = 60;
+
+// ---- 主题 ----
+// 用 localStorage 而不是 chrome.storage：同一扩展 origin 下读写是同步的，
+// 首屏不会闪白；侧边栏与数据页在同一 origin，靠 storage 事件互相同步。
+const THEME_KEY = 'bossJobFetch.theme';
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  const btn = $('themeBtn');
+  if (!btn) return;
+  btn.textContent = next === 'dark' ? '☀' : '☾';
+  btn.title = next === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+}
+
+function setTheme(theme) {
+  applyTheme(theme);
+  try {
+    localStorage.setItem(THEME_KEY, currentTheme());
+  } catch (error) {
+    // 存不了就只在本次生效
+  }
+}
 
 const CSV_COLUMNS = [
   ['id', '岗位ID'],
@@ -43,26 +71,93 @@ const FAIL_REASON = {
 
 let jobs = [];
 
-// ---- 表格排序 ----
-// sortKey 为空 = 保持存储顺序（先采集在前）；点一次升序，再点降序，第三次取消排序
-let sortKey = '';
-let sortDir = '';
+// ---- 筛选：地区下拉 + 关键词搜索 ----
+// 地区从 location 的第 2 段自动提取（「深圳·宝安·西乡」→「宝安区」），
+// 不写死城市/区县名单，换城市也能用；数据里没有区县的记录不参与地区筛选。
+let searchTerm = '';
+let areaFilter = '';
+const filtered = [];
 
-// ---- 分页状态 ----
-let pageSize = readPageSize();
-let page = 1;
+const AREA_SEP = /[·•・>›\/\\|,，、;；\s]+/;
+const CITY_WORDS = new Set([
+  '北京', '上海', '天津', '重庆', '深圳', '广州', '杭州', '成都', '武汉', '南京', '苏州',
+  '西安', '长沙', '郑州', '青岛', '宁波', '东莞', '佛山', '珠海', '厦门', '福州', '合肥',
+  '济南', '昆明', '南昌', '南宁', '贵阳', '太原', '石家庄', '哈尔滨', '沈阳', '大连',
+  '长春', '无锡', '常州', '温州', '嘉兴', '绍兴', '金华', '泉州', '中山', '惠州',
+  '全国', '远程', '其他', '不限'
+]);
+const AREA_ALIAS = { 浦东: '浦东新区', 宝安: '宝安区', 南山: '南山区' };
 
-function readPageSize() {
-  try {
-    // 注意不能直接 Number(getItem())：没存过时是 null，Number(null) === 0 会误命中「全部」
-    const raw = localStorage.getItem(PAGE_SIZE_KEY);
-    const saved = raw === null ? NaN : Number(raw);
-    if (PAGE_SIZE_OPTIONS.includes(saved)) return saved;
-  } catch (error) {
-    // localStorage 不可用（极少见）时退回默认值
+// 跳过第 1 段（城市），取第 1 个像区县的分段
+function areaOf(location) {
+  const parts = String(location || '').split(AREA_SEP).filter(Boolean);
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (!part || CITY_WORDS.has(part)) continue;
+    if (/[区县]$/.test(part)) return part;
+    if (/^[\u4e00-\u9fa5]{2,6}$/.test(part)) return AREA_ALIAS[part] || part + '区';
+    return part;
   }
-  return 50;
+  return '';
 }
+
+// JD 也可能很长，但 500 多条一次性拼接只在防抖后跑一次，实测没有卡顿
+function searchBlob(job) {
+  return [
+    job.title, job.company, job.location, job.experience, job.education,
+    Array.isArray(job.skills) ? job.skills.join(' ') : '', job.industry, job.description
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function applyFilters() {
+  filtered.length = 0;
+  for (const job of jobs) {
+    if (areaFilter && areaOf(job.location) !== areaFilter) continue;
+    if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
+    filtered.push(job);
+  }
+  if (sortKey) filtered.sort(compareBySort);
+  return filtered;
+}
+
+function filterLabel() {
+  const bits = [];
+  if (areaFilter) bits.push(areaFilter);
+  if (searchTerm) bits.push(`搜索「${searchTerm}」`);
+  return bits.join(' · ');
+}
+
+// 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
+function renderAreaOptions() {
+  const select = $('filterArea');
+  if (!select) return;
+  const counts = new Map();
+  for (const job of jobs) {
+    const area = areaOf(job.location);
+    if (area) counts.set(area, (counts.get(area) || 0) + 1);
+  }
+  const areas = Array.from(counts.entries()).sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
+  );
+  const current = select.value || areaFilter;
+  select.innerHTML =
+    '<option value="">全部地区</option>' +
+    areas.map(([area, count]) => `<option value="${escapeAttr(area)}">${escapeHtml(area)}（${count}）</option>`).join('');
+  areaFilter = counts.has(current) ? current : '';
+  select.value = areaFilter;
+  $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个区县` : '';
+  $('filterReset').hidden = !(areaFilter || searchTerm);
+}
+
+// ---- 表格排序 ----
+// 默认按薪资降序；点表头切升序，再点恢复采集顺序，第三次回到降序
+// sortKey 为空 = 保持存储顺序（先采集在前）
+let sortKey = 'salary';
+let sortDir = 'desc';
+
+// ---- 瀑布流状态 ----
+// loaded 是「已经铺到第几条」，滚动到底继续加，排序/刷新时回到首屏数量
+let loaded = LOAD_STEP;
 
 const SOURCE_RANK = { 'detail-page': 3, 'click-panel': 2, api: 1, failed: 0 };
 
@@ -108,9 +203,9 @@ function compareBySort(a, b) {
   return sortDir === 'desc' ? -result : result;
 }
 
+// 导出、瀑布流、渲染都走这里：先筛选再排序，跟表格看到的一致
 function sortedJobs() {
-  if (!sortKey) return jobs;
-  return jobs.slice().sort(compareBySort);
+  return applyFilters();
 }
 
 function sortLabel() {
@@ -118,66 +213,39 @@ function sortLabel() {
   return column ? `按${column[1]}${sortDir === 'desc' ? '降序' : '升序'}` : '';
 }
 
-// ---- 分页 ----
+// ---- 瀑布流 ----
 
-function perPage() {
-  return pageSize === 0 ? Math.max(jobs.length, 1) : pageSize;
-}
-
-function pageCount() {
-  return Math.max(1, Math.ceil(jobs.length / perPage()));
-}
-
-// 页码列表最多 7 个：首页 + 当前前后各一页 + 末页，中间断开处渲染省略号
-function pageNumbers(current, total) {
-  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
-  const picked = [1, current - 1, current, current + 1, total];
-  return [...new Set(picked)]
-    .filter((value) => value >= 1 && value <= total)
-    .sort((a, b) => a - b);
-}
-
-function pagerHtml(total, start, count, totalPages) {
-  const numbers = pageNumbers(page, totalPages)
-    .map((value, index, list) => {
-      const ellipsis = index > 0 && value - list[index - 1] > 1 ? '<span class="gap">…</span>' : '';
-      return `${ellipsis}<button data-page="${value}" class="${value === page ? 'on' : ''}">${value}</button>`;
-    })
-    .join('');
-
-  const options = PAGE_SIZE_OPTIONS.map(
-    (size) =>
-      `<option value="${size}"${size === pageSize ? ' selected' : ''}>${
-        size === 0 ? '全部' : size + ' 条/页'
-      }</option>`
-  ).join('');
-
-  return `<div class="pager">
-    <div class="meta">第 <b>${start + 1}–${start + count}</b> 条，共 <b>${total}</b> 条</div>
-    <div class="ctrl">
-      <select id="pageSize" title="每页显示条数">${options}</select>
-      <button data-page="prev"${page <= 1 ? ' disabled' : ''}>上一页</button>
-      ${numbers}
-      <button data-page="next"${page >= totalPages ? ' disabled' : ''}>下一页</button>
-    </div>
+function loaderHtml(total, shown) {
+  if (shown >= total) return `<div class="loader done">已加载全部 ${total} 条</div>`;
+  return `<div class="loader">
+    <span>已加载 <b>${shown}</b> / ${total} 条</span>
+    <button id="loadMoreBtn">加载更多</button>
   </div>`;
 }
 
-function goPage(target) {
-  const totalPages = pageCount();
-  let next;
-  if (target === 'prev') next = page - 1;
-  else if (target === 'next') next = page + 1;
-  else next = Number(target);
-  if (!Number.isFinite(next)) return;
-  next = Math.min(Math.max(1, next), totalPages);
-  if (next === page) return;
-  page = next;
-  render();
-  scrollToTable();
+// 追加一批行，不重建整个表格，滚动位置和已加载的行都不会跳
+function loadMore() {
+  const ordered = sortedJobs();
+  const total = ordered.length;
+  if (loaded >= total) return;
+  const tbody = document.querySelector('#tableWrap tbody');
+  if (!tbody) return render();
+  const from = loaded;
+  const to = Math.min(total, loaded + LOAD_STEP);
+  tbody.insertAdjacentHTML('beforeend', ordered.slice(from, to).map(rowHtml).join(''));
+  loaded = to;
+  const bar = document.querySelector('.loader');
+  if (bar) bar.outerHTML = loaderHtml(total, loaded);
+  fillViewport();
 }
 
-// 翻页后如果表格已经在视口上方，把它拉回来，否则用户看到的还是页脚
+// 首屏几十条填不满大屏时继续追加，否则用户看不到「加载更多」在哪
+function fillViewport() {
+  if (loaded >= filtered.length) return;
+  if (document.documentElement.scrollHeight <= window.innerHeight + 160) loadMore();
+}
+
+// 排序后把表格拉回视口，别让用户还停在页脚
 function scrollToTable() {
   const wrap = $('tableWrap');
   if (!wrap) return;
@@ -196,10 +264,145 @@ function toast(message) {
   node.__timer = setTimeout(() => node.classList.remove('show'), 2000);
 }
 
+// 优先走 Clipboard API；扩展页没给剪贴板权限或页面失焦时退回 execCommand
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (error) {
+    // 落进下面的兜底
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (error) {
+    ok = false;
+  }
+  area.remove();
+  return ok;
+}
+
 function stamp() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+}
+
+// 先把侧边栏打开（点一下就走，保住用户手势），再写数据让面板自己渲染
+async function openDetail(job) {
+  let opening = null;
+  try {
+    if (chrome.sidePanel && chrome.sidePanel.open) {
+      let windowId = null;
+      try {
+        const win = await chrome.windows.getCurrent();
+        windowId = win && win.id;
+      } catch (error) {
+        // 拿不到窗口 id 就让 Chrome 用当前窗口
+      }
+      opening = chrome.sidePanel.open(windowId ? { windowId } : {});
+    }
+  } catch (error) {
+    opening = null;
+  }
+
+  try {
+    await chrome.storage.local.set({ [DETAIL_KEY]: { job: job, at: Date.now() } });
+  } catch (error) {
+    return toast('写入详情失败：' + ((error && error.message) || error));
+  }
+
+  if (!opening) return toast('已定位到该岗位，请点工具栏图标打开侧边栏');
+  try {
+    await opening;
+    toast('已在侧边栏打开详情');
+  } catch (error) {
+    toast('已定位到该岗位，请点工具栏图标打开侧边栏');
+  }
+}
+
+// ---- 删除单条：两击确认，避免手滑 ----
+
+let pendingDelete = { id: '', btn: null, timer: null };
+
+function resetDeleteButton() {
+  const { btn, timer } = pendingDelete;
+  if (timer) clearTimeout(timer);
+  if (btn && btn.isConnected) {
+    btn.classList.remove('confirming');
+    btn.innerHTML = ICON_TRASH;
+    btn.title = '从本地删除这条记录';
+    btn.setAttribute('aria-label', '删除这条记录');
+  }
+  pendingDelete = { id: '', btn: null, timer: null };
+}
+
+function armDelete(btn) {
+  const id = btn.dataset.del;
+  if (!id) return;
+  if (pendingDelete.id === id) {
+    resetDeleteButton();
+    deleteJob(id);
+    return;
+  }
+  resetDeleteButton();
+  btn.classList.add('confirming');
+  // 图标按钮说不清「再点一次」，靠红色实心 + toast 补一句；不展开成文字是为了不让列宽跳动
+  btn.title = '再点一次删除，3.5 秒后自动取消';
+  btn.setAttribute('aria-label', '再点一次确认删除');
+  toast('再点一次删除这条记录');
+  pendingDelete = { id: id, btn: btn, timer: setTimeout(resetDeleteButton, 3500) };
+}
+
+async function deleteJob(id) {
+  const target = jobs.find((item) => String(item.id) === id);
+  try {
+    const result = await chrome.runtime.sendMessage({ action: 'deleteJobs', ids: [id] });
+    if (!result || !result.success) throw new Error((result && result.error) || '后台无响应');
+    jobs = jobs.filter((item) => String(item.id) !== String(id));
+    render();
+    toast(`已删除「${(target && target.title) || id}」，剩 ${jobs.length} 条`);
+  } catch (error) {
+    resetDeleteButton();
+    toast('删除失败：' + ((error && error.message) || error));
+  }
+}
+
+// ---- 危险操作：两击确认 ----
+// 原生 confirm 在深色主题下是白底弹窗，跟页面不搭；和侧边栏一样改成按钮内确认
+const confirmTimers = new WeakMap();
+
+function resetTwoClick(btn, label) {
+  if (!btn) return;
+  const timer = confirmTimers.get(btn);
+  if (timer) clearTimeout(timer);
+  confirmTimers.delete(btn);
+  btn.classList.remove('confirming');
+  btn.textContent = label;
+}
+
+function armTwoClick(btn, label, confirmingLabel, onConfirm, timeout) {
+  if (!btn) return;
+  const timer = confirmTimers.get(btn);
+  if (!timer) {
+    btn.classList.add('confirming');
+    btn.textContent = confirmingLabel;
+    confirmTimers.set(btn, setTimeout(() => resetTwoClick(btn, label), timeout || 3500));
+    toast('再点一次确认，或等待自动取消');
+    return;
+  }
+  clearTimeout(timer);
+  confirmTimers.delete(btn);
+  btn.classList.remove('confirming');
+  onConfirm();
 }
 
 const SALARY_OK_RE = /(\d+(?:\.\d+)?)\s*[-~－]\s*(\d+(?:\.\d+)?)\s*K(?:\s*[·.．]\s*(\d+)\s*薪)?/i;
@@ -231,6 +434,7 @@ async function loadJobs() {
     const response = await chrome.runtime.sendMessage({ action: 'getJobs' });
     if (response && response.success && Array.isArray(response.jobs)) {
       jobs = response.jobs;
+      renderAreaOptions();
       render();
       return;
     }
@@ -240,6 +444,7 @@ async function loadJobs() {
       const data = await chrome.storage.local.get(STORAGE_KEY);
       const raw = Array.isArray(data[STORAGE_KEY]) ? data[STORAGE_KEY] : [];
       jobs = raw.map(structureLocal);
+      renderAreaOptions();
       render();
     } catch (inner) {
       jobs = [];
@@ -253,9 +458,60 @@ function renderError(message) {
   if (!wrap) return;
   wrap.innerHTML = `<div class="empty">读取本地数据失败：${escapeHtml(message)}<br>请确认该页面是从扩展入口打开的（chrome-extension:// 协议）。</div>`;
   $('previewNote').textContent = '';
+  renderAreaOptions();
+}
+
+// 行内操作图标：内联 SVG，不依赖外部字体，颜色跟着 currentColor 走
+// 复制图标用「两张叠放的纸」而不是眼睛——眼睛已经不再承担查看详情
+const ICON_COPY =
+  '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<rect x="8" y="8" width="12" height="12" rx="2"/>' +
+  '<path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+const ICON_TRASH =
+  '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<path d="M4.5 7h15"/><path d="M9.5 7V4.8h5V7"/>' +
+  '<path d="M6.8 7l.85 12.2h8.7L17.2 7"/>' +
+  '<path d="M10.2 10.8v5.2"/><path d="M13.8 10.8v5.2"/></svg>';
+
+function rowHtml(job) {
+  const desc = job.description ? `${job.description.length} 字` : '待补';
+  let source;
+  if (job.detailSource === 'detail-page') {
+    source = '<span class="tag detail">详情页</span>';
+  } else if (job.detailSource === 'click-panel') {
+    source = '<span class="tag detail">面板</span>';
+  } else if (job.detailSource === 'failed') {
+    const reason = FAIL_REASON[job.detailError] || '原因未知';
+    const times = job.detailAttempts ? ' ×' + job.detailAttempts : '';
+    const tip = job.detailError === 'closed' ? '岗位已下架，补不到 JD' : `连续失败 ${job.detailAttempts || 0} 次`;
+    const label = job.detailError === 'closed' ? '已关闭' : `失败·${escapeHtml(reason)}${times}`;
+    source = `<span class="tag warn" title="${escapeAttr(tip)}">${label}</span>`;
+  } else {
+    source = '<span class="tag api">列表摘要</span>';
+  }
+  const skills = Array.isArray(job.skills) && job.skills.length ? job.skills.slice(0, 3).join(' / ') : '—';
+  const id = escapeAttr(job.id || '');
+  const salaryBadge = job.salaryStatus === 'invalid' ? ' <span class="tag warn">异常</span>' : '';
+
+  return `<tr data-row="${id}" title="点击在侧边栏查看岗位详情">
+    <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
+    <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
+    <td>${escapeHtml(job.company || '—')}</td>
+    <td class="dim">${escapeHtml(job.location || '—')}</td>
+    <td class="dim">${escapeHtml([job.experience, job.education].filter(Boolean).join(' / ') || '—')}</td>
+    <td class="dim">${escapeHtml(skills)}</td>
+    <td class="dim len">${desc}</td>
+    <td>${source}</td>
+    <td class="act">
+      <button class="icon-act" data-copy="${id}" title="复制这条岗位的 JSON" aria-label="复制这条岗位的 JSON">${ICON_COPY}</button>
+      <button class="icon-act del" data-del="${id}" title="从本地删除这条记录" aria-label="删除这条记录">${ICON_TRASH}</button>
+    </td>
+  </tr>`;
 }
 
 function render() {
+  const visible = sortedJobs(); // 先按当前筛选 + 排序算出可见列表
+  const shown = visible.length;
   const total = jobs.length;
   const withDesc = jobs.filter((job) => job.description).length;
 
@@ -269,64 +525,40 @@ function render() {
   }
   $('statUpdated').textContent = updatedAt ? new Date(updatedAt).toLocaleString('zh-CN') : '—';
 
-  const downloadDisabled = total === 0;
+  const closed = jobs.filter((job) => !job.description && job.detailError === 'closed').length;
+  const purgeLabel = closed > 0 ? `清理已关闭（${closed}）` : '清理已关闭';
+  $('btnPurge').textContent = purgeLabel;
+  $('btnPurge').disabled = closed === 0;
+  // 刷新/数据变更会重绘按钮，顺手取消等待中的确认，避免文字复原但定时器还在
+  resetTwoClick($('btnPurge'), purgeLabel);
+  resetTwoClick($('btnClear'), '清空数据');
+
+  const downloadDisabled = shown === 0;
   $('btnJson').disabled = downloadDisabled;
   $('btnCsv').disabled = downloadDisabled;
   $('btnCopy').disabled = downloadDisabled;
   $('btnClear').disabled = downloadDisabled;
 
   const wrap = $('tableWrap');
-  if (total === 0) {
-    wrap.innerHTML =
-      '<div class="empty">暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。</div>';
-    $('previewNote').textContent = '';
+  if (shown === 0) {
+    const message = total === 0
+      ? '暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。'
+      : '没有匹配的岗位<br>换个关键词，或点上方「清除筛选」试试。';
+    wrap.innerHTML = `<div class="empty">${message}</div>`;
+    $('previewNote').textContent = `共 0 条${filterLabel() ? ' · ' + filterLabel() : ''}`;
+    $('filterReset').hidden = !(areaFilter || searchTerm);
     return;
   }
 
-  // 分页基于排序后的完整列表切片，排序改变的是顺序而不是当前可见范围
-  const totalPages = pageCount();
-  if (page > totalPages) page = totalPages;
-  if (page < 1) page = 1;
-  const start = (page - 1) * perPage();
-  const rows = sortedJobs().slice(start, start + perPage());
-  const sortedNote = sortKey ? ` · ${sortLabel()}` : '';
-  $('previewNote').textContent = `共 ${total} 条 · 第 ${page}/${totalPages} 页${sortedNote}`;
+  // 瀑布流只影响铺多少行，筛选与排序针对整个列表
+  loaded = Math.max(LOAD_STEP, Math.min(loaded, shown));
+  const rows = visible.slice(0, loaded);
+  $('previewNote').textContent =
+    `共 ${shown} 条${shown !== total ? `（从 ${total} 条中筛选）` : ''}` +
+    `${filterLabel() ? ' · ' + filterLabel() : ''}${sortKey ? ' · ' + sortLabel() : ''}`;
+  $('filterReset').hidden = !(areaFilter || searchTerm);
 
-  const body = rows
-    .map((job) => {
-      const desc = job.description ? `${job.description.length} 字` : '待补';
-      let source;
-      if (job.detailSource === 'detail-page') {
-        source = '<span class="tag detail">详情页</span>';
-      } else if (job.detailSource === 'click-panel') {
-        source = '<span class="tag detail">面板</span>';
-      } else if (job.detailSource === 'failed') {
-        const reason = FAIL_REASON[job.detailError] || '原因未知';
-        const times = job.detailAttempts ? ' ×' + job.detailAttempts : '';
-        const tip = job.detailError === 'closed' ? '岗位已下架，补不到 JD' : `连续失败 ${job.detailAttempts || 0} 次`;
-        const label = job.detailError === 'closed' ? `已关闭` : `失败·${escapeHtml(reason)}${times}`;
-        source = `<span class="tag warn" title="${escapeAttr(tip)}">${label}</span>`;
-      } else {
-        source = '<span class="tag api">列表摘要</span>';
-      }
-      const skills = Array.isArray(job.skills) && job.skills.length ? job.skills.slice(0, 3).join(' / ') : '—';
-      const link = job.url
-        ? `<a href="${escapeAttr(job.url)}" target="_blank" rel="noreferrer">打开</a>`
-        : '—';
-      const salaryBadge = job.salaryStatus === 'invalid' ? ' <span class="tag warn">异常</span>' : '';
-      return `<tr>
-        <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
-        <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
-        <td>${escapeHtml(job.company || '—')}</td>
-        <td class="dim">${escapeHtml(job.location || '—')}</td>
-        <td class="dim">${escapeHtml([job.experience, job.education].filter(Boolean).join(' / ') || '—')}</td>
-        <td class="dim">${escapeHtml(skills)}</td>
-        <td class="dim">${desc}</td>
-        <td>${source}</td>
-        <td class="dim">${link}</td>
-      </tr>`;
-    })
-    .join('');
+  const body = rows.map(rowHtml).join('');
 
   const head = COLUMNS.map(([key, label]) => {
     if (!key) return '<th></th>';
@@ -339,7 +571,9 @@ function render() {
   wrap.innerHTML = `<table>
     <thead><tr>${head}</tr></thead>
     <tbody>${body}</tbody>
-  </table>${pagerHtml(total, start, rows.length, totalPages)}`;
+  </table>${loaderHtml(shown, rows.length)}`;
+
+  fillViewport();
 }
 
 function escapeHtml(value) {
@@ -421,8 +655,8 @@ function runDiagnostics() {
 
   const parts = [];
   parts.push(
-    `<div>共 <b>${jobs.length}</b> 条：可解析 <b style="color:#237804">${ok.length}</b> 条，` +
-      `异常 <b style="color:#cf1322">${invalid.length}</b> 条，空 <b>${empty.length}</b> 条。</div>`
+    `<div>共 <b>${jobs.length}</b> 条：可解析 <b style="color:var(--tag-detail-fg)">${ok.length}</b> 条，` +
+      `异常 <b style="color:var(--danger)">${invalid.length}</b> 条，空 <b>${empty.length}</b> 条。</div>`
   );
 
   if (invalid.length > 0) {
@@ -434,7 +668,7 @@ function runDiagnostics() {
         : `未检测到私有区字符，说明拿到手的原文本身就是残缺的（如 "-K"），不是显示问题。` +
           `对这批记录重新执行「补全岗位详情」，会从详情页结构化数据取真实薪资并覆盖。`;
     parts.push(
-      `<div style="margin-top:8px; padding:10px 12px; background:#fff7e6; border-left:3px solid #fa8c16; border-radius:4px;">${conclusion}</div>`
+      `<div style="margin-top:8px; padding:10px 12px; background:var(--warn-bg); color:var(--warn-fg); border-left:3px solid var(--warn-border); border-radius:4px;">${conclusion}</div>`
     );
 
     const rows = invalid
@@ -443,12 +677,12 @@ function runDiagnostics() {
         const raw = job.salary || '';
         const hasPua = PUA_RE.test(raw);
         const badge = hasPua ? '<span class="tag warn">私有区字符</span>' : '<span class="tag">纯 ASCII 残缺</span>';
-        return `<div style="margin-top:10px; padding:9px 11px; background:#fafafa; border-radius:6px;">
+        return `<div style="margin-top:10px; padding:9px 11px; background:var(--diag-bg); border-radius:6px;">
           <div><b>${index + 1}. ${escapeHtml(job.title || '(无标题)')}</b> ${badge}</div>
-          <div style="font-family:ui-monospace,monospace; font-size:12px; color:#595959;">
+          <div style="font-family:ui-monospace,monospace; font-size:12px; color:var(--muted);">
             原文 ${escapeHtml(JSON.stringify(raw))} ｜ 字符数 ${Array.from(raw).length}
           </div>
-          <div style="font-family:ui-monospace,monospace; font-size:12px; color:#8c8c8c; word-break:break-all;">
+          <div style="font-family:ui-monospace,monospace; font-size:12px; color:var(--sub); word-break:break-all;">
             码位 ${escapeHtml(codepoints(raw))}
           </div>
         </div>`;
@@ -460,13 +694,48 @@ function runDiagnostics() {
       }${rows}</div>`
     );
   } else {
-    parts.push('<div style="margin-top:8px; color:#237804;">薪资字段全部可解析，无需处理。</div>');
+    parts.push('<div style="margin-top:8px; color:var(--tag-detail-fg);">薪资字段全部可解析，无需处理。</div>');
   }
 
   body.innerHTML = parts.join('');
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  // 首屏主题已由 head 里的内联脚本定好，这里只补按钮文案和交互
+  applyTheme(currentTheme());
+  $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
+
+  // 侧边栏切换主题时，这个标签页跟着变
+  window.addEventListener('storage', (event) => {
+    if (event.key === THEME_KEY && event.newValue) applyTheme(event.newValue);
+  });
+
+  // 筛选：搜索防抖 120ms，地区下拉即时生效；两者叠加后重新铺瀑布流
+  let searchTimer = null;
+  $('filterSearch').addEventListener('input', (event) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTerm = event.target.value.trim().toLowerCase();
+      loaded = LOAD_STEP;
+      render();
+    }, 120);
+  });
+  $('filterArea').addEventListener('change', (event) => {
+    areaFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
+  $('filterReset').addEventListener('click', () => {
+    clearTimeout(searchTimer);
+    searchTerm = '';
+    areaFilter = '';
+    $('filterSearch').value = '';
+    $('filterArea').value = '';
+    loaded = LOAD_STEP;
+    render();
+    toast('已清除筛选');
+  });
+
   loadJobs().catch((error) => toast('读取失败：' + ((error && error.message) || error)));
 
   $('btnJson').addEventListener('click', () => {
@@ -482,16 +751,12 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnCopy').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(sortedJobs(), null, 2));
-      toast('已复制到剪贴板');
-    } catch (error) {
-      toast('复制失败，请改用下载');
-    }
+    const ok = await copyText(JSON.stringify(sortedJobs(), null, 2));
+    toast(ok ? '已复制全部岗位 JSON 到剪贴板' : '复制失败，请改用下载');
   });
 
   // 表头排序：升序 → 降序 → 取消；换排序回到第 1 页
-  $('tableWrap').addEventListener('click', (event) => {
+  $('tableWrap').addEventListener('click', async (event) => {
     const th = event.target.closest('th[data-key]');
     if (th) {
       const key = th.dataset.key;
@@ -504,28 +769,50 @@ document.addEventListener('DOMContentLoaded', () => {
         sortKey = '';
         sortDir = '';
       }
-      page = 1;
+      loaded = LOAD_STEP;
       render();
       scrollToTable();
       return;
     }
 
-    const pagerButton = event.target.closest('button[data-page]');
-    if (pagerButton && !pagerButton.disabled) goPage(pagerButton.dataset.page);
+    const moreButton = event.target.closest('#loadMoreBtn');
+    if (moreButton) return loadMore();
+
+    // 复制单条 JSON：图标按钮自己处理，不会冒泡到行去开详情
+    const copyTrigger = event.target.closest('button[data-copy]');
+    if (copyTrigger) {
+      const id = copyTrigger.dataset.copy;
+      const job = jobs.find((item) => String(item.id) === id);
+      if (!job) return toast('记录已不存在，请刷新后重试');
+      const ok = await copyText(JSON.stringify(job, null, 2));
+      const title = String(job.title || '').slice(0, 20);
+      return toast(ok ? `已复制「${title}」的 JSON 到剪贴板` : '复制失败，请改用下载');
+    }
+
+    // 删除：第一次点变「确认删除」，3.5 秒内再点才真的删
+    const delTrigger = event.target.closest('button[data-del]');
+    if (delTrigger) return armDelete(delTrigger);
+
+    // 点整行在侧边栏看详情；正在选文字时不抢交互
+    const row = event.target.closest('tr[data-row]');
+    if (row) {
+      if (window.getSelection && String(window.getSelection())) return;
+      const id = row.dataset.row;
+      const job = jobs.find((item) => String(item.id) === id);
+      if (!job) return toast('记录已不存在，请刷新后重试');
+      return openDetail(job);
+    }
   });
 
-  // 每页条数：存到 localStorage，下次打开还是这个设置
-  $('tableWrap').addEventListener('change', (event) => {
-    if (event.target.id !== 'pageSize') return;
-    pageSize = Number(event.target.value);
-    try {
-      localStorage.setItem(PAGE_SIZE_KEY, pageSize);
-    } catch (error) {
-      // 存不了就用本次生效
-    }
-    page = 1;
-    render();
-  });
+  // 滚到底自动续传。用 document 的滚动高度判断，表格再长也不用 IntersectionObserver
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (loaded >= filtered.length) return;
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 320) loadMore();
+    },
+    { passive: true }
+  );
 
   $('btnReload').addEventListener('click', () => {
     loadJobs().then(() => toast('已刷新'));
@@ -533,11 +820,55 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('btnDiag').addEventListener('click', runDiagnostics);
 
-  $('btnClear').addEventListener('click', async () => {
-    if (!confirm(`确定清空全部 ${jobs.length} 条数据？此操作不可撤销。`)) return;
-    await chrome.storage.local.remove(STORAGE_KEY);
-    await loadJobs();
-    toast('数据已清空');
+  // 下线岗位一次性清掉：这些岗位补不到 JD，留着只占列表
+  $('btnPurge').addEventListener('click', () => {
+    const btn = $('btnPurge');
+    const closed = jobs.filter((job) => !job.description && job.detailError === 'closed').length;
+    if (closed === 0) return;
+    const label = closed > 0 ? `清理已关闭（${closed}）` : '清理已关闭';
+    armTwoClick(
+      btn,
+      label,
+      `确认清理 ${closed} 条？再点一次`,
+      async () => {
+        btn.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({ action: 'purgeClosed' });
+          if (!result || !result.success) throw new Error((result && result.error) || '后台无响应');
+          await loadJobs();
+          toast(`已清理 ${result.removed} 条，剩 ${result.total} 条`);
+        } catch (error) {
+          toast('清理失败：' + ((error && error.message) || error));
+          btn.disabled = false;
+          resetTwoClick(btn, label);
+        }
+      },
+      3500
+    );
+  });
+
+  $('btnClear').addEventListener('click', () => {
+    const btn = $('btnClear');
+    const total = jobs.length;
+    if (!total) return;
+    armTwoClick(
+      btn,
+      '清空数据',
+      `确认清空 ${total} 条？再点一次`,
+      async () => {
+        btn.disabled = true;
+        try {
+          await chrome.storage.local.remove(STORAGE_KEY);
+          await loadJobs();
+          toast('数据已清空');
+        } catch (error) {
+          toast('清空失败：' + ((error && error.message) || error));
+          btn.disabled = false;
+          resetTwoClick(btn, '清空数据');
+        }
+      },
+      5000
+    );
   });
 
   // 保持和其他标签页/弹窗的写入同步

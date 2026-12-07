@@ -273,7 +273,44 @@ async function saveProgress(patch, note, tabId) {
   const payload = { [PROGRESS_KEY]: next };
   if (note) payload[LOG_KEY] = appendLog(stored[LOG_KEY], note);
   await chrome.storage.local.set(payload);
-  return next;
+  return { next, previous };
+}
+
+// 删除「已关闭且没有 JD」的终态记录。手动清理和补全结束后的自动清理共用同一套判定
+async function purgeClosedJobs() {
+  return withLock(async () => {
+    const jobs = await readJobs();
+    const keep = jobs.filter((job) => !(job && !job.description && job.detailError === 'closed'));
+    const removed = jobs.length - keep.length;
+    if (removed > 0) await chrome.storage.local.set({ [STORAGE_KEY]: keep });
+    return { removed, total: keep.length };
+  });
+}
+
+async function writeLog(text) {
+  return withLock(async () => {
+    const stored = await chrome.storage.local.get(LOG_KEY);
+    await chrome.storage.local.set({ [LOG_KEY]: appendLog(stored[LOG_KEY], text) });
+    return { success: true };
+  });
+}
+
+/**
+ * 补全跑完的那一刻，是「岗位已关闭」最集中的时候。
+ * 设置里开了 autoPurgeClosed 就顺手清掉，并写一行日志到侧边栏控制台。
+ * 注意：必须在 withLock 外面调用，否则 purgeClosedJobs 会自己等自己。
+ */
+async function autoPurgeIfEnabled() {
+  const config = await chrome.storage.local.get('autoPurgeClosed');
+  if (!config || !config.autoPurgeClosed) return;
+  try {
+    const result = await purgeClosedJobs();
+    if (result.removed > 0) {
+      await writeLog(`自动清理完成：删除 ${result.removed} 条已关闭岗位，剩余 ${result.total} 条`);
+    }
+  } catch (error) {
+    await writeLog('自动清理失败：' + String((error && error.message) || error));
+  }
 }
 
 // 找一个能跑内容脚本的 BOSS 标签页：优先当前活动页，其次上次跑任务的页，最后取最近访问的
@@ -375,11 +412,13 @@ async function handle(message, sender) {
 
   // 内容脚本上报进度（每条一次），带 note 时同时写日志
   if (action === 'progress') {
-    return withLock(async () => {
-      const tabId = sender && sender.tab ? sender.tab.id : undefined;
-      await saveProgress(message.patch, message.note, tabId);
-      return { success: true };
-    });
+    const tabId = sender && sender.tab ? sender.tab.id : undefined;
+    const { next, previous } = await withLock(() => saveProgress(message.patch, message.note, tabId));
+    // 只有「running → done」这一次跳变才触发，避免收尾消息重复清理
+    if (next.status === 'done' && previous.status !== 'done') {
+      await autoPurgeIfEnabled();
+    }
+    return { success: true };
   }
 
   if (action === 'log') {
@@ -431,9 +470,21 @@ async function handle(message, sender) {
 
   // 删除"岗位已关闭/不存在"的终态记录：这类岗位补不到 JD，留着只会占列表
   if (action === 'purgeClosed') {
+    try {
+      return { success: true, ...(await purgeClosedJobs()) };
+    } catch (error) {
+      return { success: false, error: String((error && error.message) || error) };
+    }
+  }
+
+  // 单条/批量删除：数据页每行的「删除」按钮
+  if (action === 'deleteJobs') {
+    const ids = Array.isArray(message.ids) ? message.ids.map(String) : [];
+    if (ids.length === 0) return { success: true, removed: 0, total: (await readJobs()).length };
     return withLock(async () => {
       const jobs = await readJobs();
-      const keep = jobs.filter((job) => !(job && !job.description && job.detailError === 'closed'));
+      const drop = new Set(ids);
+      const keep = jobs.filter((job) => !(job && drop.has(String(job.id))));
       const removed = jobs.length - keep.length;
       if (removed > 0) await chrome.storage.local.set({ [STORAGE_KEY]: keep });
       return { success: true, removed, total: keep.length };
