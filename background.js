@@ -382,9 +382,9 @@ async function handle(message, sender) {
 
   // 侧边栏下发补全任务：这里替它选标签页，避免"面板看着是 A 页，实际发给了 B 页"
   if (action === 'startBackfill') {
-    const limit = Number(message.limit) > 0 ? Math.min(Number(message.limit), 500) : 200;
     const jobs = await readJobs();
-    const tasks = pendingTasks(jobs, limit, !!message.includeFailed);
+    // 手动补全一次性下发全部待补；getPendingDetails 的 limit 只用于自动补全的每批 20 条
+    const tasks = pendingTasks(jobs, Infinity, !!message.includeFailed);
     if (tasks.tasks.length === 0) {
       return { success: true, started: false, reason: tasks.remaining === 0 ? '没有待补记录，全部条目都已抓到正文' : '没有可处理的记录' };
     }

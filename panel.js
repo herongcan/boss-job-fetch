@@ -596,7 +596,7 @@ async function startBackfill(includeFailed) {
   btn.disabled = true;
   log(includeFailed ? '读取可重试记录…' : '读取待补列表…');
 
-  const result = await send({ action: 'startBackfill', limit: 200, includeFailed: !!includeFailed });
+  const result = await send({ action: 'startBackfill', includeFailed: !!includeFailed });
   if (!result || !result.success || !result.started) {
     btn.disabled = false;
     const reason = (result && result.reason) || '未知原因';
