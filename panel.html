@@ -3,14 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <title>boss-job-fetch</title>
-  <script>
-    // 与数据页共用同一个 localStorage 键，首屏前定主题，避免闪白；没手动选过就默认深色
-    (function () {
-      var theme = null;
-      try { theme = localStorage.getItem('bossJobFetch.theme'); } catch (error) { theme = null; }
-      document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
-    })();
-  </script>
+  <script src="theme-init.js"></script>
   <style>
     * { box-sizing: border-box; }
 
