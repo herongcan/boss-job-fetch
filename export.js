@@ -159,6 +159,16 @@ let sortDir = 'desc';
 // loaded 是「已经铺到第几条」，滚动到底继续加，排序/刷新时回到首屏数量
 let loaded = LOAD_STEP;
 
+// 当前在侧边栏展示详情的岗位 id：表格里对应行高亮，方便定位
+let activeDetailId = null;
+
+// 只在已铺出来的行上切换高亮，不重绘整张表（保住滚动位置）
+function refreshDetailHighlight() {
+  document.querySelectorAll('#tableWrap tbody tr[data-row]').forEach((row) => {
+    row.classList.toggle('detail-active', !!activeDetailId && row.dataset.row === activeDetailId);
+  });
+}
+
 const SOURCE_RANK = { 'detail-page': 3, 'click-panel': 2, api: 1, failed: 0 };
 
 // 列定义：key 对应排序字段，label 是表头文案；空 key 表示不可排序的列
@@ -298,6 +308,8 @@ function stamp() {
 
 // 先把侧边栏打开（点一下就走，保住用户手势），再写数据让面板自己渲染
 async function openDetail(job) {
+  activeDetailId = String(job.id || '');
+  refreshDetailHighlight();
   let opening = null;
   try {
     if (chrome.sidePanel && chrome.sidePanel.open) {
@@ -493,7 +505,8 @@ function rowHtml(job) {
   const id = escapeAttr(job.id || '');
   const salaryBadge = job.salaryStatus === 'invalid' ? ' <span class="tag warn">异常</span>' : '';
 
-  return `<tr data-row="${id}" title="点击在侧边栏查看岗位详情">
+  const activeClass = activeDetailId && String(job.id) === activeDetailId ? ' class="detail-active"' : '';
+  return `<tr data-row="${id}"${activeClass} title="点击在侧边栏查看岗位详情">
     <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
     <td>${escapeHtml(job.company || '—')}</td>
@@ -874,7 +887,14 @@ document.addEventListener('DOMContentLoaded', () => {
   // 保持和其他标签页/弹窗的写入同步
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes[STORAGE_KEY]) loadJobs();
+      if (area !== 'local') return;
+      if (changes[STORAGE_KEY]) loadJobs();
+      // 详情开合同步行高亮：关掉详情时清掉，别处打开详情时定位到对应行
+      if (changes[DETAIL_KEY]) {
+        const next = changes[DETAIL_KEY].newValue;
+        activeDetailId = next && next.job ? String(next.job.id || '') : null;
+        refreshDetailHighlight();
+      }
     });
   } catch (error) {
     // 非扩展上下文（例如本地直接打开该文件）时忽略

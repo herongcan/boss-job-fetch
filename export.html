@@ -213,6 +213,10 @@
     tr:hover td { background: var(--row-hover); }
     /* 整行可点：在侧边栏看详情；图标按钮自己处理，不会冒泡到行 */
     tbody tr[data-row] { cursor: pointer; }
+    /* 当前在侧边栏展示详情的行：左侧品牌色条 + 淡底，优先级高于 hover */
+    tbody tr.detail-active td { background: var(--brand-tint); }
+    tbody tr.detail-active td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+    tbody tr.detail-active:hover td { background: var(--brand-tint-hover); }
     td.title { font-weight: 500; max-width: 260px; }
     td.salary { color: var(--salary); white-space: nowrap; }
     td.dim { color: var(--sub); }
