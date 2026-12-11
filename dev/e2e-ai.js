@@ -257,7 +257,7 @@ function chatBody(content) {
 
     if (intercepted >= 1) {
       const body = seenRequests[0];
-      if (body.temperature === 0.2 && body.max_tokens === 500) ok('请求参数符合约定（temperature 0.2 / max_tokens 500）');
+      if (body.temperature === 0.2 && body.max_tokens === 2000) ok('请求参数符合约定（temperature 0.2 / max_tokens 2000）');
       else bad('请求参数不对', JSON.stringify({ t: body.temperature, m: body.max_tokens }));
       const msg = (body.messages || [])[1] || {};
       const content = msg.content || '';
@@ -267,6 +267,28 @@ function chatBody(content) {
       if (body.response_format && body.response_format.type === 'json_object') ok('带 response_format 约束');
       else bad('缺 response_format');
     } else bad('没有拦截到请求，SW 可能没发出请求');
+
+    // ---- 连通性测试：v1.18 「BAD_JSON」的修复项 ----
+    // 真实场景是思考型模型把预算烧在 reasoning 上、正文为空。
+    // 这里断言两件事：预算够大、提示词满足 DeepSeek JSON 模式的两条硬要求。
+    console.log('\n== 连通性测试（ping）==');
+    const beforePing = seenRequests.length;
+    nextReply = { code: 200, body: chatBody('{"ok":true}') };
+    const pingResp = await dash.eval(`new Promise(r => chrome.runtime.sendMessage({action:'providerTest'}, r))`);
+    await sleep(900);
+    if (pingResp && pingResp.success) ok('测试请求通过（' + (pingResp.latencyMs || 0) + 'ms）');
+    else bad('测试请求失败', JSON.stringify(pingResp));
+
+    const pingBody = seenRequests[beforePing] || null;
+    if (pingBody) {
+      if (Number(pingBody.max_tokens) >= 1024) ok('测试请求预算 ' + pingBody.max_tokens + '（旧版 500 会被思考吃满，正文为空）');
+      else bad('测试请求预算仍然太小', pingBody.max_tokens);
+      const pingSystem = ((pingBody.messages || [])[0] || {}).content || '';
+      if (/json/i.test(pingSystem)) ok('system 含 json 字样（DeepSeek JSON 模式硬要求）');
+      else bad('system 缺 json 字样，模型可能返回整段空格');
+      if (pingSystem.indexOf('{"ok":true}') >= 0) ok('system 给了期望的 JSON 样例');
+      else bad('system 没给 JSON 样例');
+    } else bad('没拦到 ping 请求');
 
     // ---- 401 路径：文案必须与其他错误不同 ----
     nextReply = { code: 401, body: Buffer.from('{"error":"invalid api key"}').toString('base64') };

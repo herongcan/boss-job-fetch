@@ -325,6 +325,21 @@ function setAiHint(text, kind) {
   if (kind) node.classList.add(kind);
 }
 
+// 右上角只放得下几个字，错误码直接抛给用户等于没说。
+const CODE_LABEL = {
+  AUTH_401: 'Key 无效',
+  QUOTA_402: '余额不足',
+  RATE_429: '被限流',
+  NET_TIMEOUT: '请求超时',
+  NET_FAIL: '网络不通',
+  BAD_REQUEST: '参数不被接受',
+  BAD_JSON: '返回格式不对',
+  OUTPUT_TRUNCATED: '输出被思考吃满',
+  JSON_EMPTY: '返回空内容',
+  MODEL_5XX: '服务商故障',
+  NO_PERMISSION: '缺少域名权限'
+};
+
 function paintAiState() {
   const node = $('aiState');
   const test = providerState.lastTest;
@@ -335,7 +350,7 @@ function paintAiState() {
   } else if (test.ok) {
     node.textContent = '可用 · ' + (test.latencyMs || 0) + 'ms';
   } else {
-    node.textContent = '上次失败 · ' + (test.code || '未知');
+    node.textContent = '上次失败 · ' + (CODE_LABEL[test.code] || test.code || '未知');
   }
 }
 

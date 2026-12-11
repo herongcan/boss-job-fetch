@@ -22,7 +22,13 @@
 
   const TIMEOUT_MS = 30000;
   const MAX_JD_CHARS = 3000; // 超长 JD 截断，控制单条成本；BOSS 的正文极少超过这个量
-  const MAX_ATTEMPTS = 2;    // 单条最多试 2 次（AUTH_401 / QUOTA_402 不重试）
+  const MAX_ATTEMPTS = 3;    // 单条最多试 3 次（AUTH_401 / QUOTA_402 不重试）
+  // 输出预算。思考型模型（DeepSeek V4.1 Flash 等）把 reasoning 和正文算在同一个
+  // max_tokens 里，给 500 会出现「想完了、正文还没开始写就到了上限」——HTTP 200、
+  // content 为空串、finish_reason=length，看上去像模型坏了，实际只是预算不够。
+  // 本项目的正文 JSON 约 200-300 token，按「正文 ×3 + 1024」留量取 2000。
+  const MAX_TOKENS = 2000;
+  const MAX_TOKENS_CEILING = 4096; // 空返回时逐级放大到此为止
   const MAX_ITEMS = { fits: 3, risks: 2 };
   const MAX_ITEM_CHARS = 40;
 
@@ -188,6 +194,8 @@
     NET_FAIL: '网络请求失败，检查网络、代理或 baseUrl 域名是否写错',
     BAD_REQUEST: '服务商不接受这次请求，多半是 baseUrl 或模型名不对',
     BAD_JSON: '模型返回的内容不是合法 JSON，可重试一次',
+    OUTPUT_TRUNCATED: '模型把输出预算全用在思考上了，正文还没写完就撞到上限',
+    JSON_EMPTY: '模型返回了空内容（JSON 模式下非 JSON 文本会被丢弃）',
     MODEL_5XX: '服务商侧故障（5xx），稍后重试'
   };
 
@@ -198,7 +206,8 @@
 
   function retryable(code) {
     return code === 'BAD_JSON' || code === 'MODEL_5XX' || code === 'RATE_429' ||
-      code === 'NET_TIMEOUT' || code === 'NET_FAIL';
+      code === 'NET_TIMEOUT' || code === 'NET_FAIL' ||
+      code === 'OUTPUT_TRUNCATED' || code === 'JSON_EMPTY';
   }
 
   function sleep(ms) {
@@ -227,7 +236,7 @@
       model: provider.model,
       messages: messages,
       temperature: 0.2, // 同一 JD 两次打分波动控制在 5 分内
-      max_tokens: 500
+      max_tokens: options.maxTokens || MAX_TOKENS
     };
     if (options.jsonMode !== false) body.response_format = { type: 'json_object' };
 
@@ -289,14 +298,45 @@
       return { ok: false, code: 'BAD_JSON', latencyMs: latencyMs, message: messageOf('BAD_JSON', '响应不是 JSON') };
     }
 
-    const content = payload
-      && payload.choices
-      && payload.choices[0]
-      && payload.choices[0].message
-      && payload.choices[0].message.content;
-    const ai = parseModelOutput(typeof content === 'string' ? content : JSON.stringify(content || ''));
+    const choice = payload && payload.choices && payload.choices[0];
+    const message = (choice && choice.message) || {};
+    const finishReason = (choice && choice.finish_reason) || '';
+    const content = typeof message.content === 'string' ? message.content : '';
+    const reasoningChars = typeof message.reasoning_content === 'string' ? message.reasoning_content.length : 0;
+    const raw = content.trim();
+
+    // 空正文有两种成因，必须分开报，否则用户会以为 key 或网络坏了：
+    //   1. finish_reason=length → 思考型模型把预算烧在 reasoning 上，正文一个字没写
+    //   2. 其余（多为 stop） → DeepSeek JSON 模式会把非 JSON 文本替换成空格，content 只剩空白
+    // 两种都是「加预算 / 重发就能好」，所以都进重试路径。
+    if (!raw) {
+      const truncated = finishReason === 'length';
+      const code = truncated ? 'OUTPUT_TRUNCATED' : 'JSON_EMPTY';
+      return {
+        ok: false,
+        code: code,
+        status: response.status,
+        latencyMs: latencyMs,
+        finishReason: finishReason,
+        maxTokens: body.max_tokens,
+        reasoningChars: reasoningChars,
+        message: messageOf(code, truncated
+          ? '已用满 ' + body.max_tokens + ' token'
+          : (reasoningChars ? '思考 ' + reasoningChars + ' 字' : '正文为空'))
+      };
+    }
+
+    const ai = parseModelOutput(raw);
     if (!ai) {
-      return { ok: false, code: 'BAD_JSON', latencyMs: latencyMs, message: messageOf('BAD_JSON') };
+      // 带上正文开头，才看得出是围栏、被截断，还是答非所问
+      return {
+        ok: false,
+        code: 'BAD_JSON',
+        latencyMs: latencyMs,
+        finishReason: finishReason,
+        detail: raw.slice(0, 80).replace(/\s+/g, ' '),
+        message: messageOf('BAD_JSON', raw.slice(0, 40).replace(/\s+/g, ' '))
+      };
     }
 
     return {
@@ -311,29 +351,61 @@
   /** 带重试的一次打分。只重试「可能自愈」的错误，401/402 直接返回 */
   async function scoreJob(provider, profile, job, opts) {
     const messages = buildMessages(profile, job);
+    const options = opts || {};
+    let maxTokens = options.maxTokens || MAX_TOKENS;
     let last = null;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      let result = await sendOnce(provider, messages, opts);
+      let result = await sendOnce(provider, messages, Object.assign({}, options, { maxTokens: maxTokens }));
       if (!result.ok && result.retryWithoutJsonMode) {
-        result = await sendOnce(provider, messages, Object.assign({}, opts, { jsonMode: false }));
+        result = await sendOnce(provider, messages, Object.assign({}, options, { jsonMode: false, maxTokens: maxTokens }));
       }
       if (result.ok) return result;
       last = result;
+      // 预算不够是唯一「加钱就能好」的错误：直接翻倍重发，不浪费一次普通重试
+      if (result.code === 'OUTPUT_TRUNCATED' && maxTokens < MAX_TOKENS_CEILING) {
+        maxTokens = Math.min(maxTokens * 2, MAX_TOKENS_CEILING);
+        continue;
+      }
       if (!retryable(result.code) || attempt === MAX_ATTEMPTS) break;
       await sleep(result.code === 'RATE_429' ? 1500 : 600);
     }
     return last;
   }
 
-  /** 连通性测试：一次最小请求，只为确认 key、域名、模型名三件事都对 */
+  // 连通性测试的提示词不能随手写。
+  // DeepSeek 的 JSON 模式有两道硬要求：prompt 里必须出现 json 字样，且必须给出
+  // 期望的 JSON 样例；缺一条，模型可能返回整段空格，看起来就像「key 坏了」。
+  // 所以这里照真实打分的写法给样例，只是内容压到最短。
+  const PING_SYSTEM = [
+    '你是连通性探针。只用 json 回话，不要任何解释。',
+    '严格按此结构输出：{"ok":true}'
+  ].join('\n');
+
+  /**
+   * 连通性测试：一次最小请求，只为确认 key、域名、模型名三件事都对。
+   * 思考型模型在预算不足时会给空正文，这条路径同样要能自己放大重试，
+   * 否则「配置正确」会被误报成失败——这正是 v1.18 报 BAD_JSON 的原因。
+   */
   async function ping(provider, opts) {
+    const options = opts || {};
     const messages = [
-      { role: 'system', content: '只输出 JSON。' },
-      { role: 'user', content: '输出 {"ok":true}' }
+      { role: 'system', content: PING_SYSTEM },
+      { role: 'user', content: '返回 {"ok": true}' }
     ];
-    const result = await sendOnce(provider, messages, Object.assign({ timeout: 15000 }, opts));
-    if (result.ok) return { ok: true, latencyMs: result.latencyMs, model: result.model };
-    return result;
+    let maxTokens = options.maxTokens || MAX_TOKENS;
+    let last = null;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const result = await sendOnce(provider, messages, Object.assign({ timeout: 15000 }, options, { maxTokens: maxTokens }));
+      if (result.ok) return { ok: true, latencyMs: result.latencyMs, model: result.model };
+      last = result;
+      if (result.code === 'OUTPUT_TRUNCATED' && maxTokens < MAX_TOKENS_CEILING) {
+        maxTokens = Math.min(maxTokens * 2, MAX_TOKENS_CEILING);
+        continue;
+      }
+      if (!retryable(result.code) || attempt === MAX_ATTEMPTS) break;
+      await sleep(600);
+    }
+    return last;
   }
 
   // ---- 与规则分合并 ----
@@ -413,8 +485,8 @@
   }
 
   return {
-    TIMEOUT_MS, MAX_JD_CHARS, MAX_ATTEMPTS,
-    SYSTEM_RULES, MESSAGES,
+    TIMEOUT_MS, MAX_JD_CHARS, MAX_ATTEMPTS, MAX_TOKENS, MAX_TOKENS_CEILING,
+    SYSTEM_RULES, PING_SYSTEM, MESSAGES,
     profileBlock, jdBlock, buildMessages,
     parseModelOutput, normalizeAi, clampInt,
     codeOfStatus, messageOf, retryable,

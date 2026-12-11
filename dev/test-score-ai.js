@@ -63,6 +63,20 @@ const chatOk = (payload) => ({
 
 const httpFail = (status, body) => ({ ok: false, status, text: async () => body || '' });
 
+/** 能指定正文与 finish_reason 的响应桩：空正文的分诊要靠它复现 */
+const chatRaw = (content, finishReason, reasoning) => ({
+  ok: true,
+  status: 200,
+  text: async () => JSON.stringify({
+    model: 'deepseek-chat',
+    usage: { prompt_tokens: 100, completion_tokens: 2000 },
+    choices: [{
+      finish_reason: finishReason || 'stop',
+      message: Object.assign({ content }, reasoning ? { reasoning_content: reasoning } : {})
+    }]
+  })
+});
+
 (async () => {
   console.log('\n== 提示词拼装 ==');
   const messages = AI.buildMessages(profile, job);
@@ -222,10 +236,75 @@ const httpFail = (status, body) => ({ ok: false, status, text: async () => body 
     fetchImpl: async (url, init) => { sentBody = JSON.parse(init.body); sentHeaders = init.headers; return chatOk({ skill: 1, level: 1 }); }
   });
   eq(sentBody.temperature, 0.2, 'temperature');
-  eq(sentBody.max_tokens, 500, 'max_tokens');
+  eq(sentBody.max_tokens, 2000, 'max_tokens');
   eq(sentBody.model, 'deepseek-chat', 'model');
   if (/^Bearer sk-/.test(sentHeaders.Authorization)) ok('Authorization 走 Bearer');
   else bad('Authorization 头不对', sentHeaders.Authorization);
+
+  // 空正文是 v1.18 那次「BAD_JSON」的真凶：思考型模型把 max_tokens 全花在
+  // reasoning 上，HTTP 200、content 为空串。必须与「解析失败」分开报。
+  console.log('\n== 空正文分诊 ==');
+  const truncated = await AI.sendOnce(provider, messages, {
+    fetchImpl: async () => chatRaw('', 'length', '想了很久'.repeat(200))
+  });
+  eq(truncated.code, 'OUTPUT_TRUNCATED', '空正文 + length 归为预算不足');
+  eq(truncated.maxTokens, 2000, '带上当时的预算值');
+  if (truncated.code !== 'BAD_JSON' && /预算/.test(truncated.message)) ok('文案说明是预算问题，不是格式问题');
+  else bad('文案没解释成因', truncated.message);
+
+  const emptyStop = await AI.sendOnce(provider, messages, {
+    fetchImpl: async () => chatRaw('', 'stop')
+  });
+  eq(emptyStop.code, 'JSON_EMPTY', '空正文 + stop 归为 JSON 模式丢内容');
+
+  const blank = await AI.sendOnce(provider, messages, {
+    fetchImpl: async () => chatRaw('   \n  ', 'stop')
+  });
+  eq(blank.code, 'JSON_EMPTY', '只有空白的正文同样算空');
+
+  const broken = await AI.sendOnce(provider, messages, {
+    fetchImpl: async () => chatRaw('抱歉，我无法判断这个岗位')
+  });
+  eq(broken.code, 'BAD_JSON', '有正文但非 JSON 才报 BAD_JSON');
+  if (broken.message.indexOf('抱歉') >= 0) ok('BAD_JSON 文案带正文片段，便于判断是答非所问');
+  else bad('BAD_JSON 没带正文片段', broken.message);
+
+  console.log('\n== 预算自动放大 ==');
+  let budgetCalls = 0;
+  const budgets = [];
+  globalThis.Provider = globalThis.Provider || require(path.join(__dirname, '..', 'provider.js'));
+  const recovered = await AI.scoreJob(provider, profile, job, {
+    fetchImpl: async (url, init) => {
+      budgetCalls++;
+      budgets.push(JSON.parse(init.body).max_tokens);
+      if (budgetCalls === 1) return chatRaw('', 'length');
+      return chatOk({ skill: 30, level: 12, fits: [], risks: [], advice: '投', outsourcing: { is: false, evidence: '' } });
+    }
+  });
+  if (recovered.ok && budgetCalls === 2 && budgets[1] > budgets[0]) {
+    ok('空正文后自动加大预算重发并成功（' + budgets.join(' → ') + '）');
+  } else {
+    bad('预算没自动放大', 'calls=' + budgetCalls + ' budgets=' + budgets.join(',') + ' ok=' + recovered.ok);
+  }
+
+  console.log('\n== 连通性测试提示词 ==');
+  if (/json/i.test(AI.PING_SYSTEM)) ok('system 里写了 json 字样（DeepSeek JSON 模式的硬要求）');
+  else bad('system 缺 json 字样，模型可能返回空内容');
+  if (AI.PING_SYSTEM.indexOf('{"ok":true}') >= 0) ok('给了期望的 JSON 样例');
+  else bad('没给 JSON 样例');
+
+  let pingCalls = 0;
+  const pingBudgets = [];
+  const pinged = await AI.ping(provider, {
+    fetchImpl: async (url, init) => {
+      pingCalls++;
+      pingBudgets.push(JSON.parse(init.body).max_tokens);
+      if (pingCalls === 1) return chatRaw('', 'length');
+      return chatRaw('{"ok":true}', 'stop');
+    }
+  });
+  if (pinged.ok && pingCalls === 2) ok('测试请求同样会放大预算重发（' + pingBudgets.join(' → ') + '）');
+  else bad('测试请求没放大预算', 'calls=' + pingCalls + ' ok=' + pinged.ok);
 
   console.log('\n=== ' + (fails ? 'FAIL ' + fails : '全部通过') + ' ===');
   process.exit(fails ? 1 : 0);
