@@ -37,6 +37,20 @@ function setTheme(theme) {
   }
 }
 
+// 在「本页所在的那个窗口」开新标签页。
+// 不显式传 windowId 时，Chrome 认的是扩展后台的当前窗口——无痕窗口有独立 id，
+// 后台又在普通配置里跑，于是标签页会跑到非无痕窗口去。这里由页面自己取窗口 id。
+async function openInThisWindow(url, extra) {
+  const options = Object.assign({ url: url, active: true }, extra || {});
+  try {
+    const win = await chrome.windows.getCurrent();
+    if (win && typeof win.id === 'number') options.windowId = win.id;
+  } catch (error) {
+    // 取不到窗口 id 就交给 Chrome 决定，不阻断主流程
+  }
+  return chrome.tabs.create(options);
+}
+
 let progress = null;
 let logs = [];
 let detailJob = null;
@@ -672,7 +686,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyTheme(currentTheme());
   $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
   // 画像设置页在整页 tab 里打开，侧边栏太窄，长表单放不下
-  $('profileBtn').addEventListener('click', () => chrome.runtime.openOptionsPage());
+  $('profileBtn').addEventListener('click', () => {
+    openInThisWindow(chrome.runtime.getURL('options.html'));
+  });
 
   // 数据页里切换主题，侧边栏跟着变
   window.addEventListener('storage', (event) => {
@@ -738,8 +754,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('quickBtn').addEventListener('click', quickExtract);
 
   $('exportBtn').addEventListener('click', () => {
-    // 侧边栏不关闭，另开一个标签页看数据
-    chrome.tabs.create({ url: chrome.runtime.getURL('export.html') });
+    // 侧边栏不关闭，另开一个标签页看数据。必须钉在当前窗口，
+    // 否则无痕窗口里点会在普通窗口弹出数据页，登录态就串了。
+    openInThisWindow(chrome.runtime.getURL('export.html'));
   });
 
   $('clearBtn').addEventListener('click', () => {

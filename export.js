@@ -20,6 +20,19 @@ const LOAD_STEP = 60;
 // 首屏不会闪白；侧边栏与数据页在同一 origin，靠 storage 事件互相同步。
 const THEME_KEY = 'bossJobFetch.theme';
 
+// 在「本页所在的那个窗口」开新标签页。不传 windowId 时 Chrome 认的是扩展后台的
+// 当前窗口，后台在普通配置里，无痕窗口点出来就会跳到非无痕窗口。
+async function openInThisWindow(url, extra) {
+  const options = Object.assign({ url: url, active: true }, extra || {});
+  try {
+    const win = await chrome.windows.getCurrent();
+    if (win && typeof win.id === 'number') options.windowId = win.id;
+  } catch (error) {
+    // 取不到就交给 Chrome 决定
+  }
+  return chrome.tabs.create(options);
+}
+
 function currentTheme() {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
@@ -1173,7 +1186,9 @@ async function greetJob(button) {
     button.classList.add('done');
     button.title = '已联系过，再点会重新打开岗位页';
 
-    await chrome.tabs.create({ url: job.url, active: true });
+    // 岗位页必须开在当前窗口：无痕里点「打招呼」却在普通窗口打开，
+    // 用的就是另一个账号的登录态，话术会发错人。
+    await openInThisWindow(job.url, { active: true });
     toast('已打开岗位页，话术会自动填进聊天框，按 Enter 发送');
   } catch (error) {
     toast('打开失败：' + ((error && error.message) || error));
@@ -1412,7 +1427,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // 首屏主题已由 head 里的内联脚本定好，这里只补按钮文案和交互
   applyTheme(currentTheme());
   $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
-  $('profileBtn').addEventListener('click', () => chrome.runtime.openOptionsPage());
+  $('profileBtn').addEventListener('click', () => {
+    openInThisWindow(chrome.runtime.getURL('options.html'));
+  });
 
   // 侧边栏切换主题时，这个标签页跟着变
   window.addEventListener('storage', (event) => {
