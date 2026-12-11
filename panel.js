@@ -671,6 +671,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 首屏主题由 head 内联脚本定好，这里只补按钮文案和交互
   applyTheme(currentTheme());
   $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
+  // 画像设置页在整页 tab 里打开，侧边栏太窄，长表单放不下
+  $('profileBtn').addEventListener('click', () => chrome.runtime.openOptionsPage());
 
   // 数据页里切换主题，侧边栏跟着变
   window.addEventListener('storage', (event) => {

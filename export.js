@@ -717,6 +717,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // 首屏主题已由 head 里的内联脚本定好，这里只补按钮文案和交互
   applyTheme(currentTheme());
   $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
+  $('profileBtn').addEventListener('click', () => chrome.runtime.openOptionsPage());
 
   // 侧边栏切换主题时，这个标签页跟着变
   window.addEventListener('storage', (event) => {

@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>求职画像 · boss-job-fetch</title>
+  <script src="theme-init.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+
+    :root {
+      --bg: #f7f8fa;
+      --fg: #1a1a1a;
+      --sub: #8c8c8c;
+      --muted: #595959;
+      --faint: #bfbfbf;
+      --card: #ffffff;
+      --card-shadow: 0 1px 3px rgba(0, 0, 0, .05);
+      --line: #f0f0f0;
+      --line-soft: #f5f5f5;
+      --border-strong: #e0e0e0;
+      --th-bg: #fafafa;
+      --th-hover: #f2f2f2;
+      --row-hover: #fafcff;
+      --brand: #00b38a;
+      --brand-hover: #009975;
+      --brand-fg: #00786f;
+      --brand-tint: #eef8f8;
+      --brand-tint-hover: #f0fbfb;
+      --salary: #ff6b35;
+      --link: #1677ff;
+      --danger: #cf1322;
+      --danger-bg: #fff1f0;
+      --danger-border: #ffccc7;
+      --warn-bg: #fff7e6;
+      --warn-fg: #ad6800;
+      --warn-border: #fa8c16;
+      --tag-bg: #f0f0f0;
+      --tag-fg: #595959;
+      --tag-warn-bg: #fff1f0;
+      --tag-warn-fg: #cf1322;
+      --toast-bg: #1f1f1f;
+      --toast-fg: #ffffff;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #14171a;
+      --fg: #e6edf3;
+      --sub: #8b949e;
+      --muted: #b0bcc6;
+      --faint: #68737d;
+      --card: #1c2126;
+      --card-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+      --line: #262d33;
+      --line-soft: #22282d;
+      --border-strong: #30363d;
+      --th-bg: #1f252a;
+      --th-hover: #262d33;
+      --row-hover: #20262b;
+      --brand: #00b38a;
+      --brand-hover: #00d0a0;
+      --brand-fg: #2ed8b6;
+      --brand-tint: #17332f;
+      --brand-tint-hover: #1d3d38;
+      --salary: #ff8f5e;
+      --link: #6cb2ff;
+      --danger: #ff7b72;
+      --danger-bg: #2e1d1f;
+      --danger-border: #5c302f;
+      --warn-bg: #2e2418;
+      --warn-fg: #ffb454;
+      --warn-border: #d48a2a;
+      --tag-bg: #262d33;
+      --tag-fg: #b0bcc6;
+      --tag-warn-bg: #3a1f1e;
+      --tag-warn-fg: #ff8f85;
+      --toast-bg: #e6edf3;
+      --toast-fg: #14171a;
+      color-scheme: dark;
+    }
+
+    html { background: var(--bg); }
+    body {
+      margin: 0;
+      padding: 28px 32px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 14px;
+      color: var(--fg);
+      background: var(--bg);
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 14px; margin-bottom: 22px;
+    }
+    h1 { font-size: 20px; margin: 0; font-weight: 600; }
+    .hd-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .sub { font-size: 12px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .theme-btn {
+      flex: none; width: 30px; height: 28px; padding: 0;
+      border: 1px solid var(--border-strong); border-radius: 7px;
+      background: var(--card); color: var(--muted);
+      font-size: 14px; line-height: 1; cursor: pointer;
+      transition: border-color .15s, color .15s;
+    }
+    .theme-btn:hover { border-color: var(--brand); color: var(--brand-fg); }
+
+    .layout { display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 24px; align-items: start; }
+
+    .side { position: sticky; top: 24px; display: flex; flex-direction: column; gap: 3px; }
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      width: 100%; padding: 9px 12px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--muted);
+      font-size: 13.5px; font-family: inherit; text-align: left; cursor: pointer;
+      transition: background-color .15s, color .15s;
+    }
+    .nav-item:hover:not(:disabled) { background: var(--card); color: var(--fg); }
+    .nav-item.active { background: var(--brand-tint); color: var(--brand-fg); font-weight: 500; }
+    .nav-item:disabled { color: var(--faint); cursor: default; }
+    .soon { flex: none; padding: 1px 5px; border-radius: 6px; background: var(--tag-bg); color: var(--sub); font-size: 10.5px; font-weight: 400; }
+
+    .card {
+      background: var(--card); border-radius: 10px;
+      padding: 20px 22px; box-shadow: var(--card-shadow);
+      margin-bottom: 14px;
+    }
+    .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    h2 { font-size: 15px; margin: 0; font-weight: 600; }
+    .counter { flex: none; font-size: 12px; color: var(--sub); }
+    .counter b { color: var(--brand-fg); font-weight: 600; }
+
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 18px; }
+    .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .lbl { font-size: 12.5px; color: var(--muted); }
+    .lbl i { font-style: normal; color: var(--danger); margin-left: 2px; }
+
+    input[type="text"], input[type="number"], select {
+      width: 100%; height: 34px; padding: 0 10px;
+      border: 1px solid var(--border-strong); border-radius: 7px;
+      background: var(--bg); color: var(--fg);
+      font-family: inherit; font-size: 13.5px; outline: none;
+      transition: border-color .15s;
+    }
+    input:focus, select:focus { border-color: var(--brand); }
+    input::placeholder { color: var(--faint); }
+    select { cursor: pointer; }
+    .row2 { display: flex; align-items: center; gap: 8px; }
+    .row2 .sep { flex: none; color: var(--faint); font-size: 12px; }
+    .hint { font-size: 11.5px; color: var(--faint); line-height: 1.5; }
+    .hint.err { color: var(--danger); }
+
+    .tags {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      min-height: 46px; padding: 9px 12px;
+      border: 1px solid var(--border-strong); border-radius: 8px;
+      background: var(--bg); transition: border-color .15s;
+    }
+    .tags:focus-within { border-color: var(--brand); }
+    .chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      max-width: 100%; padding: 4px 7px 4px 10px;
+      border-radius: 14px; background: var(--brand-tint); color: var(--brand-fg);
+      font-size: 12.5px; line-height: 1.4;
+    }
+    .chip.warn { background: var(--tag-warn-bg); color: var(--tag-warn-fg); }
+    .chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chip button {
+      flex: none; width: 16px; height: 16px; padding: 0;
+      border: 0; border-radius: 50%; background: transparent;
+      color: inherit; font-size: 13px; line-height: 1; font-family: inherit;
+      cursor: pointer; opacity: .55; transition: opacity .12s, background-color .12s;
+    }
+    .chip button:hover { opacity: 1; background: rgba(127, 127, 127, .22); }
+    .tag-input {
+      flex: 1 1 130px; min-width: 104px; height: 24px; padding: 0;
+      border: 0; background: transparent; color: var(--fg);
+      font-family: inherit; font-size: 13px; outline: none;
+    }
+    .tag-input::placeholder { color: var(--faint); }
+
+    .suggests { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .sug {
+      padding: 3px 9px; border: 1px dashed var(--border-strong); border-radius: 12px;
+      background: transparent; color: var(--sub);
+      font-size: 12px; font-family: inherit; cursor: pointer;
+      transition: border-color .12s, color .12s;
+    }
+    .sug:hover { border-color: var(--brand); border-style: solid; color: var(--brand-fg); }
+
+    .savebar {
+      position: sticky; bottom: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 14px 0 6px; background: var(--bg);
+    }
+    .save-state { font-size: 12.5px; color: var(--sub); }
+    .save-state.dirty, .sub.dirty { color: var(--warn-fg); }
+    .save-state.ok, .sub.ok { color: var(--brand-fg); }
+    .btn-primary {
+      flex: none; padding: 9px 24px;
+      border: 1px solid transparent; border-radius: 7px;
+      background: var(--brand); color: #fff;
+      font-size: 13.5px; font-family: inherit; cursor: pointer;
+      transition: background-color .15s, opacity .15s;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--brand-hover); }
+    .btn-primary:disabled { opacity: .45; cursor: not-allowed; }
+
+    .toast {
+      position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+      max-width: 80vw; padding: 10px 20px; border-radius: 8px;
+      background: var(--toast-bg); color: var(--toast-fg);
+      font-size: 13px; opacity: 0; pointer-events: none;
+      transition: opacity .2s;
+    }
+    .toast.show { opacity: 1; }
+
+    @media (max-width: 720px) {
+      body { padding: 20px 16px 32px; }
+      .layout { grid-template-columns: 1fr; gap: 12px; }
+      .side { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
+      .nav-item { width: auto; }
+      .grid2 { grid-template-columns: 1fr; }
+      .sub { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>求职画像</h1>
+      <div class="hd-right">
+        <span class="sub" id="versionNote">尚未填写</span>
+        <button class="theme-btn" id="themeBtn" type="button" title="切换主题">☀</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <nav class="side" aria-label="设置分区">
+        <button class="nav-item active" type="button" aria-current="page">求职画像</button>
+        <button class="nav-item" type="button" disabled>AI 打分<span class="soon">v2.1</span></button>
+        <button class="nav-item" type="button" disabled>授权<span class="soon">v2.3</span></button>
+        <button class="nav-item" type="button" disabled>采集设置<span class="soon">待定</span></button>
+      </nav>
+
+      <main>
+        <section class="card">
+          <div class="card-head">
+            <h2>基本信息</h2>
+            <span class="counter"><b id="filled">0</b> / 6 项已填</span>
+          </div>
+          <div class="grid2">
+            <label class="field">
+              <span class="lbl">目标岗位<i>*</i></span>
+              <input id="fTitles" type="text" placeholder="Java 后端, 服务端研发" autocomplete="off">
+            </label>
+            <label class="field">
+              <span class="lbl">期望城市</span>
+              <input id="fCity" type="text" placeholder="深圳" autocomplete="off">
+            </label>
+            <label class="field">
+              <span class="lbl">期望区域</span>
+              <input id="fDistricts" type="text" placeholder="南山区, 宝安区" autocomplete="off">
+            </label>
+            <div class="field">
+              <span class="lbl">期望薪资（K / 月）</span>
+              <div class="row2">
+                <input id="fSalaryMin" type="number" min="0" max="999" placeholder="25" inputmode="numeric" aria-label="期望薪资下限">
+                <span class="sep">—</span>
+                <input id="fSalaryMax" type="number" min="0" max="999" placeholder="40" inputmode="numeric" aria-label="期望薪资上限">
+              </div>
+            </div>
+            <label class="field">
+              <span class="lbl">工作年限</span>
+              <input id="fYears" type="number" min="0" max="50" placeholder="8" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span class="lbl">最高学历</span>
+              <select id="fEducation">
+                <option value="">不限</option>
+                <option value="大专">大专</option>
+                <option value="本科">本科</option>
+                <option value="硕士">硕士</option>
+                <option value="博士">博士</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint" id="titlesHint" style="margin:14px 0 0">目标岗位支持逗号分隔多个；打分时岗位名命中任意一个才算方向匹配</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>核心技能</h2>
+            <span class="counter" id="skillCount">0 个</span>
+          </div>
+          <div class="tags" id="skillTags">
+            <input class="tag-input" id="skillInput" type="text" placeholder="输入技能后回车添加" autocomplete="off" aria-label="添加技能">
+          </div>
+          <div class="suggests" id="skillSuggests"></div>
+          <p class="hint" style="margin:10px 0 0">用于能力维度匹配。写具体技术名比写「后端开发」有效</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>排除词</h2>
+            <span class="counter" id="excludeCount">0 个</span>
+          </div>
+          <div class="tags" id="excludeTags">
+            <input class="tag-input" id="excludeInput" type="text" placeholder="命中即淘汰，如：外包、驻场" autocomplete="off" aria-label="添加排除词">
+          </div>
+          <p class="hint" style="margin:10px 0 0">命中任意一个即整条淘汰，不参与打分。用于过滤不想看的岗位</p>
+        </section>
+
+        <div class="savebar">
+          <span class="save-state" id="saveState">画像改动后需要重新打分</span>
+          <button class="btn-primary" id="saveBtn" type="button">保存画像</button>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="options.js"></script>
+</body>
+</html>
