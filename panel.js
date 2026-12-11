@@ -37,18 +37,36 @@ function setTheme(theme) {
   }
 }
 
-// 在「本页所在的那个窗口」开新标签页。
-// 不显式传 windowId 时，Chrome 认的是扩展后台的当前窗口——无痕窗口有独立 id，
-// 后台又在普通配置里跑，于是标签页会跑到非无痕窗口去。这里由页面自己取窗口 id。
+// 在「本页所在的那个窗口」开新标签页，具体解析交给 open-tab.js。
+// 无痕下解析结果和上下文对不上时，把过程写进日志——这种问题只能靠证据查。
 async function openInThisWindow(url, extra) {
-  const options = Object.assign({ url: url, active: true }, extra || {});
-  try {
-    const win = await chrome.windows.getCurrent();
-    if (win && typeof win.id === 'number') options.windowId = win.id;
-  } catch (error) {
-    // 取不到窗口 id 就交给 Chrome 决定，不阻断主流程
+  const result = await OpenTab.inThisWindow(url, extra);
+  if (result.wantIncognito || result.windowId === null) {
+    log('窗口定位：' + OpenTab.describe(result) + '（' + result.seen.join(' / ') + '）');
   }
-  return chrome.tabs.create(options);
+  return result;
+}
+
+// 只有在「用户确实开着无痕窗口」时才打这行，平时不刷屏。
+// 它回答的是：这一页自己认为在哪种上下文、Chrome 说它在哪个窗口——
+// 「无痕里点出来跑到普通窗口」这类问题，靠这行就能定位到具体哪一环。
+async function logWindowDiag() {
+  try {
+    const wins = await chrome.windows.getAll({ windowTypes: ['normal', 'popup'] });
+    const incognitoCount = wins.filter((win) => win.incognito).length;
+    if (!incognitoCount && !OpenTab.inIncognito()) return;
+    let current = null;
+    try {
+      current = await chrome.windows.getCurrent();
+    } catch (error) {
+      current = null;
+    }
+    const self = OpenTab.inIncognito() ? '无痕上下文' : '普通上下文';
+    const where = current ? '#' + current.id + (current.incognito ? '(无痕)' : '(普通)') : '取不到';
+    log(`窗口定位：本页在${self}，当前窗口 ${where}，共 ${wins.length} 窗（其中无痕 ${incognitoCount}）`);
+  } catch (error) {
+    // 诊断失败不影响任何主流程
+  }
 }
 
 let progress = null;
@@ -698,6 +716,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   await loadState();
   await refreshStats();
   detectAuto();
+  logWindowDiag();
 
   const config = await chrome.storage.local.get('autoDetail');
   $('autoDetail').checked = !!(config && config.autoDetail);

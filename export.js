@@ -20,17 +20,14 @@ const LOAD_STEP = 60;
 // 首屏不会闪白；侧边栏与数据页在同一 origin，靠 storage 事件互相同步。
 const THEME_KEY = 'bossJobFetch.theme';
 
-// 在「本页所在的那个窗口」开新标签页。不传 windowId 时 Chrome 认的是扩展后台的
-// 当前窗口，后台在普通配置里，无痕窗口点出来就会跳到非无痕窗口。
+// 在「本页所在的那个窗口」开新标签页，解析逻辑在 open-tab.js。
+// 无痕窗口里用另一个账号时，窗口开错等于用错账号，所以这里失败要出声。
 async function openInThisWindow(url, extra) {
-  const options = Object.assign({ url: url, active: true }, extra || {});
-  try {
-    const win = await chrome.windows.getCurrent();
-    if (win && typeof win.id === 'number') options.windowId = win.id;
-  } catch (error) {
-    // 取不到就交给 Chrome 决定
+  const result = await OpenTab.inThisWindow(url, extra);
+  if (result.windowId === null && result.wantIncognito) {
+    toast('没定位到无痕窗口，页面可能开到普通窗口；请检查「允许在无痕模式下运行」');
   }
-  return chrome.tabs.create(options);
+  return result;
 }
 
 function currentTheme() {
