@@ -223,6 +223,24 @@
     td.len { white-space: nowrap; }
     td.act { white-space: nowrap; }
 
+    /* 契合度：只给数字加颜色，不加底色块，
+       否则整列像一排标签，扫读时反而找不到分数本身 */
+    td.score { white-space: nowrap; width: 62px; }
+    .score-badge {
+      display: inline-block;
+      min-width: 30px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+      border: 1px solid transparent;
+    }
+    .score-badge.s-strong { color: var(--brand-fg); background: var(--brand-tint); border-color: var(--brand); }
+    .score-badge.s-partial { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn-border); }
+    .score-badge.s-weak { color: var(--faint); background: transparent; border-color: var(--line); }
+
     /* 行内操作改成图标，省出宽度给内容；悬停由 title 与 aria-label 补说明 */
     .icon-act {
       width: 26px;
@@ -325,7 +343,14 @@
     <div class="filters">
       <input id="filterSearch" type="search" placeholder="搜索职位 / 公司 / 地区 / 技能 / JD…" autocomplete="off" aria-label="搜索岗位">
       <select id="filterArea" aria-label="按地区筛选"><option value="">全部地区</option></select>
+      <select id="filterScore" aria-label="按契合度筛选">
+        <option value="">全部契合度</option>
+        <option value="80">≥80 强匹配</option>
+        <option value="60">≥60 及格</option>
+        <option value="low">&lt;60 不契合</option>
+      </select>
       <span class="filter-note" id="filterNote"></span>
+      <span class="filter-note" id="scoreNote"></span>
       <button class="ghost filter-reset" id="filterReset" type="button" hidden>清除筛选</button>
     </div>
 
@@ -357,6 +382,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
+  <script src="score-rules.js"></script>
   <script src="export.js"></script>
 </body>
 </html>

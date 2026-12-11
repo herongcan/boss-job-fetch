@@ -3,6 +3,11 @@
 const STORAGE_KEY = 'jobs';
 // 数据页 ⇄ 侧边栏的交接点：点整行把整条记录写进去，面板监听这个键切到详情视图
 const DETAIL_KEY = 'detailJob';
+// 打分相关的三个键。scores 必须与 jobs 分开存：
+// saveJobs 是「整表读出来改一条再整表写回」，把分数塞进 job 会让每次采集都重写 5MB。
+const PROFILE_KEY = 'profile';
+const PROFILE_VERSION_KEY = 'profileVersion';
+const SCORES_KEY = 'scores';
 
 // 瀑布流：首屏铺一屏多一点，滚到底再追加一批
 const LOAD_STEP = 60;
@@ -109,11 +114,22 @@ function searchBlob(job) {
   ].filter(Boolean).join(' ').toLowerCase();
 }
 
+// 未评分的岗位永远放行：过滤掉它们会让用户以为数据丢了，
+// 而「没打分」和「分数低」是两件事，不该被同一个筛选条件吞掉。
+function passesScoreFilter(job) {
+  if (!scoreFilter) return true;
+  const rec = scoreOf(job);
+  if (!rec) return true;
+  if (scoreFilter === 'low') return rec.score < 60;
+  return rec.score >= Number(scoreFilter);
+}
+
 function applyFilters() {
   filtered.length = 0;
   for (const job of jobs) {
     if (areaFilter && areaOf(job.location) !== areaFilter) continue;
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
+    if (!passesScoreFilter(job)) continue;
     filtered.push(job);
   }
   if (sortKey) filtered.sort(compareBySort);
@@ -124,7 +140,12 @@ function filterLabel() {
   const bits = [];
   if (areaFilter) bits.push(areaFilter);
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
+  if (scoreFilter) bits.push(scoreFilterLabel());
   return bits.join(' · ');
+}
+
+function filterActive() {
+  return !!(areaFilter || searchTerm || scoreFilter);
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
@@ -146,7 +167,108 @@ function renderAreaOptions() {
   areaFilter = counts.has(current) ? current : '';
   select.value = areaFilter;
   $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个区县` : '';
-  $('filterReset').hidden = !(areaFilter || searchTerm);
+  $('filterReset').hidden = !filterActive();
+}
+
+// ---- 契合度打分 ----
+// 规则层打分（score-rules.js）在页面里同步完成，537 条实测 7ms，不需要队列。
+// AI 层（v2.1）会复用同一份 scores 结构，只是把 dims/score 换成模型返回值。
+let profile = null;
+let profileVersion = 0;
+let scores = {};
+let scoreStats = null;
+// '' = 不过滤；'80' / '60' = 分数下限；'low' = 只看 60 以下
+let scoreFilter = '';
+
+function scoreOf(job) {
+  if (!job || job.id == null) return null;
+  return scores[String(job.id)] || null;
+}
+
+/**
+ * 分数与画像是否还匹配。
+ * 判据有三条，任一成立就重算：画像版本变了、有新岗位没打过分、分数条数和岗位数不一致。
+ * 不逐条比对内容——画像一改，旧分数全部作废是设计约定，不是异常。
+ */
+function scoresAreStale() {
+  if (!jobs.length) return false;
+  const keys = Object.keys(scores);
+  if (keys.length !== jobs.length) return true;
+  for (const job of jobs) {
+    const rec = scores[String(job.id)];
+    if (!rec || rec.v !== profileVersion) return true;
+  }
+  return false;
+}
+
+/**
+ * 读画像 + 分数，必要时重算并落库。
+ * 画像没填就不打分：没有目标方向时算出来的分数全是噪声，
+ * 显示一堆 50 分比显示「—」更容易误导。
+ */
+async function syncScores() {
+  try {
+    const data = await chrome.storage.local.get([PROFILE_KEY, PROFILE_VERSION_KEY, SCORES_KEY]);
+    profile = data[PROFILE_KEY] || null;
+    profileVersion = Number(data[PROFILE_VERSION_KEY]) || 0;
+    const stored = data[SCORES_KEY];
+    scores = stored && typeof stored === 'object' ? stored : {};
+
+    const hasProfile = !!(profile && (profile.titles || []).length);
+    if (!hasProfile) {
+      // 画像被清空时把旧分数一起丢掉，避免残留分数和空画像对不上
+      if (Object.keys(scores).length) {
+        scores = {};
+        scoreStats = null;
+        await chrome.storage.local.remove(SCORES_KEY);
+      }
+      return;
+    }
+    if (!scoresAreStale()) {
+      scoreStats = summarizeScores();
+      return;
+    }
+
+    const result = ScoreRules.scoreAll(profile, jobs, profileVersion);
+    scores = result.scores;
+    scoreStats = result.stats;
+    await chrome.storage.local.set({ [SCORES_KEY]: scores });
+  } catch (error) {
+    // 打分失败不能挡住数据表：岗位列表本身仍然可看可导出
+    console.warn('[score] 打分失败', error);
+  }
+}
+
+function summarizeScores() {
+  const stats = { total: 0, strong: 0, partial: 0, weak: 0, missingProfile: false };
+  for (const job of jobs) {
+    const rec = scoreOf(job);
+    if (!rec) continue;
+    stats.total++;
+    stats[rec.verdict] = (stats[rec.verdict] || 0) + 1;
+  }
+  return stats;
+}
+
+// 分数说明：只说「能评多少」，不列一堆「你缺什么」。
+// 未评分条数必须显式说出来，否则用户会以为数据丢了（阈值过滤时尤其容易误会）。
+function scoreNoteText() {
+  const total = jobs.length;
+  if (!total) return '';
+  if (!profile || !(profile.titles || []).length) return '未填求职画像，暂不打分';
+  const scored = scoreStats ? scoreStats.total : 0;
+  const strong = scoreStats ? scoreStats.strong : 0;
+  const unscored = total - scored;
+  const bits = [`已评分 ${scored}/${total}`];
+  if (strong) bits.push(`强匹配 ${strong}`);
+  if (unscored > 0) bits.push(`${unscored} 条未评分`);
+  return bits.join(' · ');
+}
+
+function scoreFilterLabel() {
+  if (scoreFilter === 'low') return '契合度 <60';
+  if (scoreFilter) return '契合度 ≥' + scoreFilter;
+  return '';
 }
 
 // ---- 表格排序 ----
@@ -175,6 +297,7 @@ const SOURCE_RANK = { 'detail-page': 3, 'click-panel': 2, api: 1, failed: 0 };
 const COLUMNS = [
   ['title', '职位'],
   ['salary', '薪资'],
+  ['score', '契合度'],
   ['company', '公司'],
   ['location', '地点'],
   ['experience', '经验/学历'],
@@ -185,12 +308,16 @@ const COLUMNS = [
 ];
 
 // 数字列首次点击按降序（薪资、完整度这类默认想看高的）
-const DESC_FIRST = new Set(['salary', 'description', 'source']);
+const DESC_FIRST = new Set(['salary', 'description', 'source', 'score']);
 
 // 取值函数：返回 null 表示该字段为空，排序时永远沉底，不随升降序翻转
 const SORT_VALUE = {
   title: (job) => job.title || null,
   salary: (job) => (typeof job.salaryMin === 'number' ? job.salaryMin : null),
+  score: (job) => {
+    const rec = scoreOf(job);
+    return rec ? rec.score : null;
+  },
   company: (job) => job.company || null,
   location: (job) => job.location || null,
   experience: (job) => job.experience || job.education || null,
@@ -446,6 +573,7 @@ async function loadJobs() {
     const response = await chrome.runtime.sendMessage({ action: 'getJobs' });
     if (response && response.success && Array.isArray(response.jobs)) {
       jobs = response.jobs;
+      await syncScores();
       renderAreaOptions();
       render();
       return;
@@ -456,6 +584,7 @@ async function loadJobs() {
       const data = await chrome.storage.local.get(STORAGE_KEY);
       const raw = Array.isArray(data[STORAGE_KEY]) ? data[STORAGE_KEY] : [];
       jobs = raw.map(structureLocal);
+      await syncScores();
       renderAreaOptions();
       render();
     } catch (inner) {
@@ -485,6 +614,27 @@ const ICON_TRASH =
   '<path d="M6.8 7l.85 12.2h8.7L17.2 7"/>' +
   '<path d="M10.2 10.8v5.2"/><path d="M13.8 10.8v5.2"/></svg>';
 
+// 契合度单元格。
+// 未评分显示「—」而不是 0：0 分是「算过且很差」，— 是「还没算」，两者不能混。
+function scoreCellHtml(job) {
+  const rec = scoreOf(job);
+  if (!rec) {
+    const tip = profile && (profile.titles || []).length ? '尚未打分' : '未填求职画像，无法打分';
+    return `<td class="score dim" title="${escapeAttr(tip)}">—</td>`;
+  }
+  const cls = rec.verdict === 'strong' ? 's-strong' : rec.verdict === 'partial' ? 's-partial' : 's-weak';
+  const dims = rec.dims || {};
+  const parts = [
+    `方向 ${dims.direction}/25`,
+    `能力 ${dims.ability}/40`,
+    `层级 ${dims.level}/15`,
+    `硬性 ${dims.hard}/20`
+  ];
+  if (rec.blockers && rec.blockers.length) parts.push('硬伤：' + rec.blockers.join('；'));
+  const tip = parts.join(' · ');
+  return `<td class="score"><span class="score-badge ${cls}" title="${escapeAttr(tip)}">${rec.score}</span></td>`;
+}
+
 function rowHtml(job) {
   const desc = job.description ? `${job.description.length} 字` : '待补';
   let source;
@@ -509,6 +659,7 @@ function rowHtml(job) {
   return `<tr data-row="${id}"${activeClass} title="点击在侧边栏查看岗位详情">
     <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
+    ${scoreCellHtml(job)}
     <td>${escapeHtml(job.company || '—')}</td>
     <td class="dim">${escapeHtml(job.location || '—')}</td>
     <td class="dim">${escapeHtml([job.experience, job.education].filter(Boolean).join(' / ') || '—')}</td>
@@ -553,13 +704,16 @@ function render() {
   $('btnClear').disabled = downloadDisabled;
 
   const wrap = $('tableWrap');
+  const scoreNote = $('scoreNote');
+  if (scoreNote) scoreNote.textContent = scoreNoteText();
+
   if (shown === 0) {
     const message = total === 0
       ? '暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。'
       : '没有匹配的岗位<br>换个关键词，或点上方「清除筛选」试试。';
     wrap.innerHTML = `<div class="empty">${message}</div>`;
     $('previewNote').textContent = `共 0 条${filterLabel() ? ' · ' + filterLabel() : ''}`;
-    $('filterReset').hidden = !(areaFilter || searchTerm);
+    $('filterReset').hidden = !filterActive();
     return;
   }
 
@@ -569,7 +723,7 @@ function render() {
   $('previewNote').textContent =
     `共 ${shown} 条${shown !== total ? `（从 ${total} 条中筛选）` : ''}` +
     `${filterLabel() ? ' · ' + filterLabel() : ''}${sortKey ? ' · ' + sortLabel() : ''}`;
-  $('filterReset').hidden = !(areaFilter || searchTerm);
+  $('filterReset').hidden = !filterActive();
 
   const body = rows.map(rowHtml).join('');
 
@@ -739,12 +893,19 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterScore').addEventListener('change', (event) => {
+    scoreFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterReset').addEventListener('click', () => {
     clearTimeout(searchTimer);
     searchTerm = '';
     areaFilter = '';
+    scoreFilter = '';
     $('filterSearch').value = '';
     $('filterArea').value = '';
+    $('filterScore').value = '';
     loaded = LOAD_STEP;
     render();
     toast('已清除筛选');
@@ -890,6 +1051,9 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       if (changes[STORAGE_KEY]) loadJobs();
+      // 画像在设置页改过了：旧分数全部作废，回来这一屏自动重算。
+      // 不监听 SCORES_KEY——本页自己写分数，监听它会 loadJobs → 重算 → 再写，转成死循环。
+      if (changes[PROFILE_KEY] || changes[PROFILE_VERSION_KEY]) loadJobs();
       // 详情开合同步行高亮：关掉详情时清掉，别处打开详情时定位到对应行
       if (changes[DETAIL_KEY]) {
         const next = changes[DETAIL_KEY].newValue;
