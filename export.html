@@ -240,6 +240,8 @@
     .score-badge.s-strong { color: var(--brand-fg); background: var(--brand-tint); border-color: var(--brand); }
     .score-badge.s-partial { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn-border); }
     .score-badge.s-weak { color: var(--faint); background: transparent; border-color: var(--line); }
+    /* AI 精判过的分数带虚线下划线：同样的数字，来源不同，要能一眼分开 */
+    .score-badge.ai { border-bottom-style: dashed; }
 
     /* 行内操作改成图标，省出宽度给内容；悬停由 title 与 aria-label 补说明 */
     .icon-act {
@@ -270,6 +272,7 @@
       stroke-linejoin: round;
     }
     .icon-act + .icon-act { margin-left: 8px; }
+    .icon-act:disabled { opacity: .4; cursor: progress; }
     .icon-act:hover { border-color: var(--brand); color: var(--brand-fg); background: var(--brand-tint-hover); }
     .icon-act.del:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
     /* 二次确认只换配色不换尺寸：一旦展开成文字会把整列撑宽，表格会抖一下 */
@@ -382,7 +385,9 @@
   </div>
 
   <div class="toast" id="toast"></div>
+  <script src="provider.js"></script>
   <script src="score-rules.js"></script>
+  <script src="score-ai.js"></script>
   <script src="export.js"></script>
 </body>
 </html>

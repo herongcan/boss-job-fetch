@@ -313,6 +313,105 @@ async function save() {
   toast(changed ? '画像已保存 · 版本 v' + version : '内容没有变化，版本不变');
 }
 
+/* ---------------- AI 服务商（BYOK） ---------------- */
+// 这区块独立于画像：保存它不碰 profileVersion，因为换模型不该让已有分数作废。
+
+const providerState = { configured: false, lastTest: null };
+
+function setAiHint(text, kind) {
+  const node = $('aiHint');
+  node.textContent = text;
+  node.classList.remove('ok', 'err');
+  if (kind) node.classList.add(kind);
+}
+
+function paintAiState() {
+  const node = $('aiState');
+  const test = providerState.lastTest;
+  if (!providerState.configured) {
+    node.textContent = '未配置';
+  } else if (!test) {
+    node.textContent = '已保存 · 未测试';
+  } else if (test.ok) {
+    node.textContent = '可用 · ' + (test.latencyMs || 0) + 'ms';
+  } else {
+    node.textContent = '上次失败 · ' + (test.code || '未知');
+  }
+}
+
+function renderPresets() {
+  const select = $('fPreset');
+  select.innerHTML = Provider.PRESETS
+    .map((item) => '<option value="' + item.id + '">' + item.label + '</option>')
+    .join('');
+}
+
+async function loadProvider() {
+  renderPresets();
+  const saved = await Provider.read();
+  const hasSaved = !!(saved.baseUrl || saved.apiKey);
+
+  $('fBaseUrl').value = saved.baseUrl;
+  $('fModel').value = saved.model;
+  $('fApiKey').value = saved.apiKey;
+
+  if (!hasSaved) {
+    // 首次进入预填一个能直接用的服务商，用户只需要贴 key
+    const preset = Provider.presetById('deepseek');
+    $('fBaseUrl').value = preset.baseUrl;
+    $('fModel').value = preset.model;
+  }
+
+  const matched = Provider.PRESETS.find((item) => item.baseUrl && item.baseUrl === $('fBaseUrl').value);
+  $('fPreset').value = matched ? matched.id : 'custom';
+
+  providerState.configured = Provider.isConfigured(saved);
+  providerState.lastTest = saved.lastTest;
+  paintAiState();
+}
+
+async function saveProviderAndTest() {
+  const baseUrl = $('fBaseUrl').value.trim();
+  const model = $('fModel').value.trim();
+  const apiKey = $('fApiKey').value.trim();
+  if (!baseUrl || !model) return setAiHint('接口地址和模型名都要填', 'err');
+  if (!apiKey) return setAiHint('先填 API Key（本地模型随便填一个非空值即可）', 'err');
+
+  const origin = Provider.originOf(baseUrl);
+  if (!origin) return setAiHint('接口地址格式不对，应形如 https://api.deepseek.com/v1', 'err');
+
+  const btn = $('aiTestBtn');
+  btn.disabled = true;
+  btn.textContent = '测试中…';
+
+  // 申请权限必须是点击后的第一个异步动作：先 await 别的东西，Chrome 会认定不是用户触发
+  const granted = await Provider.ensurePermission(origin);
+  if (!granted) {
+    btn.disabled = false;
+    btn.textContent = '保存并测试';
+    return setAiHint('没有授予 ' + origin + ' 的访问权限，请求发不出去', 'err');
+  }
+
+  try {
+    const saved = await Provider.write({ baseUrl: baseUrl, model: model, apiKey: apiKey });
+    providerState.configured = Provider.isConfigured(saved);
+    const response = await chrome.runtime.sendMessage({ action: 'providerTest' });
+    providerState.lastTest = (response && response.lastTest) || null;
+    if (response && response.success) {
+      setAiHint('连接正常 · ' + response.model + ' · ' + response.latencyMs + 'ms', 'ok');
+      toast('模型可用');
+    } else {
+      setAiHint((response && response.message) || '测试失败，原因未知', 'err');
+    }
+  } catch (error) {
+    setAiHint('测试请求发不出去：' + String((error && error.message) || error), 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存并测试';
+    paintAiState();
+  }
+}
+
 /* ---------------- 初始化 ---------------- */
 
 async function load() {
@@ -348,6 +447,32 @@ function init() {
   });
   $('saveBtn').addEventListener('click', save);
 
+  $('aiTestBtn').addEventListener('click', saveProviderAndTest);
+  $('fPreset').addEventListener('change', () => {
+    const preset = Provider.presetById($('fPreset').value);
+    if (!preset) return;
+    if (preset.baseUrl) {
+      $('fBaseUrl').value = preset.baseUrl;
+      $('fModel').value = preset.model;
+    }
+    setAiHint(preset.note || '', '');
+  });
+  $('fBaseUrl').addEventListener('input', () => {
+    const matched = Provider.PRESETS.find((item) => item.baseUrl && item.baseUrl === $('fBaseUrl').value.trim());
+    $('fPreset').value = matched ? matched.id : 'custom';
+  });
+
+  // 侧栏导航：目前只有分区跳转，不做页面切换
+  document.querySelectorAll('.nav-item[data-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = $(btn.dataset.target);
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document.querySelectorAll('.nav-item').forEach((item) => item.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+
   bindTagInput('skill');
   bindTagInput('exclude');
 
@@ -371,6 +496,7 @@ function init() {
   });
 
   load();
+  loadProvider();
 }
 
 document.addEventListener('DOMContentLoaded', init);

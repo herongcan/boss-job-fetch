@@ -8,6 +8,7 @@ const DETAIL_KEY = 'detailJob';
 const PROFILE_KEY = 'profile';
 const PROFILE_VERSION_KEY = 'profileVersion';
 const SCORES_KEY = 'scores';
+const PROVIDER_KEY = 'provider';
 
 // 瀑布流：首屏铺一屏多一点，滚到底再追加一批
 const LOAD_STEP = 60;
@@ -180,9 +181,23 @@ let scoreStats = null;
 // '' = 不过滤；'80' / '60' = 分数下限；'low' = 只看 60 以下
 let scoreFilter = '';
 
+// 服务商配置的公开视图（无 key 明文）。预加载的意义是：点 AI 按钮时能同步拿到
+// baseUrl 立刻申请权限——中间插一个 await，Chrome 可能就不再认这是用户手势了。
+let providerMeta = null;
+
 function scoreOf(job) {
   if (!job || job.id == null) return null;
   return scores[String(job.id)] || null;
+}
+
+async function loadProviderMeta() {
+  try {
+    const data = await chrome.storage.local.get(PROVIDER_KEY);
+    // publicView 刻意不带 key：数据页不需要、也不该拿到明文
+    providerMeta = Provider.publicView(data[PROVIDER_KEY]);
+  } catch (error) {
+    providerMeta = null;
+  }
 }
 
 /**
@@ -613,6 +628,11 @@ const ICON_TRASH =
   '<path d="M4.5 7h15"/><path d="M9.5 7V4.8h5V7"/>' +
   '<path d="M6.8 7l.85 12.2h8.7L17.2 7"/>' +
   '<path d="M10.2 10.8v5.2"/><path d="M13.8 10.8v5.2"/></svg>';
+// AI 精判用「星芒」而不是「魔棒」：魔棒暗示会替用户改数据，这里只是重打分
+const ICON_AI =
+  '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<path d="M11 3.5l1.7 4.6 4.6 1.7-4.6 1.7L11 16.1 9.3 11.5 4.7 9.8l4.6-1.7z"/>' +
+  '<path d="M17.8 15l.7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7z"/></svg>';
 
 // 契合度单元格。
 // 未评分显示「—」而不是 0：0 分是「算过且很差」，— 是「还没算」，两者不能混。
@@ -622,17 +642,87 @@ function scoreCellHtml(job) {
     const tip = profile && (profile.titles || []).length ? '尚未打分' : '未填求职画像，无法打分';
     return `<td class="score dim" title="${escapeAttr(tip)}">—</td>`;
   }
-  const cls = rec.verdict === 'strong' ? 's-strong' : rec.verdict === 'partial' ? 's-partial' : 's-weak';
+  const cls = (rec.verdict === 'strong' ? 's-strong' : rec.verdict === 'partial' ? 's-partial' : 's-weak')
+    + (rec.by === 'ai' ? ' ai' : '');
   const dims = rec.dims || {};
+  const aiScored = rec.by === 'ai';
   const parts = [
     `方向 ${dims.direction}/25`,
-    `能力 ${dims.ability}/40`,
-    `层级 ${dims.level}/15`,
+    `能力 ${dims.ability}/40${aiScored ? '（AI）' : ''}`,
+    `层级 ${dims.level}/15${aiScored ? '（AI）' : ''}`,
     `硬性 ${dims.hard}/20`
   ];
+  if (Array.isArray(rec.fits) && rec.fits.length) parts.push('契合：' + rec.fits.join('；'));
+  if (rec.advice) parts.push('建议：' + rec.advice);
   if (rec.blockers && rec.blockers.length) parts.push('硬伤：' + rec.blockers.join('；'));
+  if (rec.risks && rec.risks.length && !(rec.blockers || []).some((b) => rec.risks.indexOf(b) >= 0)) {
+    parts.push('风险：' + rec.risks.join('；'));
+  }
+  if (aiScored) parts.unshift(`AI 精判${rec.model ? ' · ' + rec.model : ''}${rec.ms ? ' · ' + (rec.ms / 1000).toFixed(1) + 's' : ''}`);
   const tip = parts.join(' · ');
   return `<td class="score"><span class="score-badge ${cls}" title="${escapeAttr(tip)}">${rec.score}</span></td>`;
+}
+
+// 只换这一行的契合度单元格，不整表重绘——重绘会把滚到一半的位置弹回顶部
+function refreshScoreCell(job) {
+  const rows = document.querySelectorAll('#tableWrap tbody tr[data-row]');
+  const row = Array.from(rows).find((item) => item.dataset.row === String(job.id));
+  if (!row) return;
+  const cell = row.querySelector('td.score');
+  if (cell) cell.outerHTML = scoreCellHtml(job);
+  const note = $('scoreNote');
+  if (note) note.textContent = scoreNoteText();
+  // 阈值筛选生效时，重判后可能不再命中：当场移掉，别让筛选结果自相矛盾
+  if (scoreFilter && !passesScoreFilter(job)) row.remove();
+}
+
+/**
+ * 单条 AI 精判。
+ * 规则分先有，AI 只替换「能力 / 层级」两维，方向与硬性沿用规则结果——
+ * 城市不对就是不对，这个不该让模型投票。key 由 SW 读，页面全程不碰明文。
+ */
+async function aiScoreOne(button) {
+  const id = button.dataset.ai;
+  const job = jobs.find((item) => String(item.id) === id);
+  if (!job) return toast('记录已不存在，请刷新后重试');
+  if (!profile || !(profile.titles || []).length) {
+    return toast('先填求职画像的目标岗位，AI 才有比对基准');
+  }
+  if (!providerMeta || !providerMeta.baseUrl || !providerMeta.hasKey) {
+    return toast('还没配置 AI 模型：右上角「求职画像」→ AI 打分');
+  }
+
+  // 权限申请紧贴点击动作：providerMeta 是预加载的，这里不插读配置的 await
+  const origin = Provider.originOf(providerMeta.baseUrl);
+  if (origin) {
+    const granted = await Provider.ensurePermission(origin);
+    if (!granted) return toast('没有 ' + origin + ' 的访问权限，请求发不出去');
+  }
+
+  button.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ action: 'aiScore', job: job, profile: profile });
+    if (!response || !response.success) {
+      return toast((response && response.message) || 'AI 打分失败，原因未知');
+    }
+    const ruleRec = scoreOf(job) || { dims: {}, blockers: [], reasons: {} };
+    const rec = ScoreAI.combine(ruleRec, response.ai, {
+      profileVersion: profileVersion,
+      latencyMs: response.latencyMs,
+      model: response.model
+    });
+    scores[id] = rec;
+    scoreStats = summarizeScores();
+    await chrome.storage.local.set({ [SCORES_KEY]: scores });
+    refreshScoreCell(job);
+    const secs = ((response.latencyMs || 0) / 1000).toFixed(1);
+    toast('AI 精判 ' + rec.score + ' 分 · ' + secs + 's' +
+      (rec.outsourcing && rec.outsourcing.is ? ' · 疑似外包已降级' : ''));
+  } catch (error) {
+    toast('AI 打分失败：' + String((error && error.message) || error));
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function rowHtml(job) {
@@ -667,6 +757,7 @@ function rowHtml(job) {
     <td class="dim len">${desc}</td>
     <td>${source}</td>
     <td class="act">
+      <button class="icon-act" data-ai="${id}" title="用 AI 精判这一条（消耗你自己的 key）" aria-label="用 AI 精判这一条">${ICON_AI}</button>
       <button class="icon-act" data-copy="${id}" title="复制这条岗位的 JSON" aria-label="复制这条岗位的 JSON">${ICON_COPY}</button>
       <button class="icon-act del" data-del="${id}" title="从本地删除这条记录" aria-label="删除这条记录">${ICON_TRASH}</button>
     </td>
@@ -912,6 +1003,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   loadJobs().catch((error) => toast('读取失败：' + ((error && error.message) || error)));
+  loadProviderMeta();
 
   $('btnJson').addEventListener('click', () => {
     const rows = sortedJobs();
@@ -952,6 +1044,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const moreButton = event.target.closest('#loadMoreBtn');
     if (moreButton) return loadMore();
+
+    // AI 单条精判：按钮自己处理，不冒泡到行去开详情
+    const aiTrigger = event.target.closest('button[data-ai]');
+    if (aiTrigger) return aiScoreOne(aiTrigger);
 
     // 复制单条 JSON：图标按钮自己处理，不会冒泡到行去开详情
     const copyTrigger = event.target.closest('button[data-copy]');
@@ -1054,6 +1150,8 @@ document.addEventListener('DOMContentLoaded', () => {
       // 画像在设置页改过了：旧分数全部作废，回来这一屏自动重算。
       // 不监听 SCORES_KEY——本页自己写分数，监听它会 loadJobs → 重算 → 再写，转成死循环。
       if (changes[PROFILE_KEY] || changes[PROFILE_VERSION_KEY]) loadJobs();
+      // 在设置页改了服务商：重读一次公开视图，否则 AI 按钮还在用旧 baseUrl
+      if (changes[PROVIDER_KEY]) loadProviderMeta();
       // 详情开合同步行高亮：关掉详情时清掉，别处打开详情时定位到对应行
       if (changes[DETAIL_KEY]) {
         const next = changes[DETAIL_KEY].newValue;

@@ -137,7 +137,7 @@
     .lbl { font-size: 12.5px; color: var(--muted); }
     .lbl i { font-style: normal; color: var(--danger); margin-left: 2px; }
 
-    input[type="text"], input[type="number"], select {
+    input[type="text"], input[type="number"], input[type="password"], select {
       width: 100%; height: 34px; padding: 0 10px;
       border: 1px solid var(--border-strong); border-radius: 7px;
       background: var(--bg); color: var(--fg);
@@ -208,8 +208,23 @@
     .btn-primary:hover:not(:disabled) { background: var(--brand-hover); }
     .btn-primary:disabled { opacity: .45; cursor: not-allowed; }
 
+    .btn-ghost {
+      flex: none; padding: 8px 18px;
+      border: 1px solid var(--border-strong); border-radius: 7px;
+      background: var(--card); color: var(--fg);
+      font-size: 13px; font-family: inherit; cursor: pointer;
+      transition: border-color .15s, color .15s;
+    }
+    .btn-ghost:hover:not(:disabled) { border-color: var(--brand); color: var(--brand-fg); }
+    .btn-ghost:disabled { opacity: .5; cursor: not-allowed; }
+
+    .field.wide { grid-column: 1 / -1; }
+    .ai-foot { display: flex; align-items: center; gap: 14px; margin-top: 16px; flex-wrap: wrap; }
+    .hint.ok { color: var(--brand-fg); }
+
+    /* bottom 要让开底部粘性保存条（约 60px），28px 会压住 saveState 文案 */
     .toast {
-      position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+      position: fixed; left: 50%; bottom: 88px; transform: translateX(-50%);
       max-width: 80vw; padding: 10px 20px; border-radius: 8px;
       background: var(--toast-bg); color: var(--toast-fg);
       font-size: 13px; opacity: 0; pointer-events: none;
@@ -240,7 +255,7 @@
     <div class="layout">
       <nav class="side" aria-label="设置分区">
         <button class="nav-item active" type="button" aria-current="page">求职画像</button>
-        <button class="nav-item" type="button" disabled>AI 打分<span class="soon">v2.1</span></button>
+        <button class="nav-item" type="button" data-target="aiCard">AI 打分</button>
         <button class="nav-item" type="button" disabled>授权<span class="soon">v2.3</span></button>
         <button class="nav-item" type="button" disabled>采集设置<span class="soon">待定</span></button>
       </nav>
@@ -313,6 +328,35 @@
           <p class="hint" style="margin:10px 0 0">命中任意一个即整条淘汰，不参与打分。用于过滤不想看的岗位</p>
         </section>
 
+        <section class="card" id="aiCard">
+          <div class="card-head">
+            <h2>AI 打分（可选）</h2>
+            <span class="counter" id="aiState">未配置</span>
+          </div>
+          <div class="grid2">
+            <label class="field">
+              <span class="lbl">服务商</span>
+              <select id="fPreset"></select>
+            </label>
+            <label class="field">
+              <span class="lbl">模型名</span>
+              <input id="fModel" type="text" placeholder="deepseek-chat" autocomplete="off">
+            </label>
+            <label class="field wide">
+              <span class="lbl">接口地址（Base URL）</span>
+              <input id="fBaseUrl" type="text" placeholder="https://api.deepseek.com/v1" autocomplete="off">
+            </label>
+            <label class="field wide">
+              <span class="lbl">API Key</span>
+              <input id="fApiKey" type="password" placeholder="sk-..." autocomplete="off">
+            </label>
+          </div>
+          <div class="ai-foot">
+            <button class="btn-ghost" id="aiTestBtn" type="button">保存并测试</button>
+            <span class="hint" id="aiHint">Key 明文存在本机浏览器，请求直连服务商，不经过任何中转服务器。不填也能用，只是只有规则分。</span>
+          </div>
+        </section>
+
         <div class="savebar">
           <span class="save-state" id="saveState">画像改动后需要重新打分</span>
           <button class="btn-primary" id="saveBtn" type="button">保存画像</button>
@@ -322,6 +366,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
+  <script src="provider.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

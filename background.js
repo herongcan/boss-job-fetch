@@ -3,11 +3,18 @@
 // 因此导出统一交给扩展页面 export.html 处理，这里只负责数据聚合。
 
 const STORAGE_KEY = 'jobs';
+const PROFILE_KEY = 'profile';
+const PROFILE_VERSION_KEY = 'profileVersion';
+const PROVIDER_KEY = 'provider';
 // 侧边栏是长驻页面，但内容脚本活在标签页里：进度与日志都落到 storage，
 // 切标签页 / 关面板 / 面板重开都能接着看到，不会因为"当前活动标签变了"而消失。
 const PROGRESS_KEY = 'progress';
 const LOG_KEY = 'logs';
 const LOG_LIMIT = 200;
+
+// AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
+// 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
+importScripts('provider.js', 'score-ai.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -496,6 +503,64 @@ async function handle(message, sender) {
       await chrome.storage.local.remove(STORAGE_KEY);
       return { success: true, total: 0 };
     });
+  }
+
+  // ---- AI 精判（BYOK） ----
+  // key 只在这里被读到。页面通过消息拿结果，永远拿不到明文。
+
+  if (action === 'providerTest') {
+    const provider = await Provider.read();
+    if (!provider.apiKey || !provider.baseUrl) {
+      return { success: false, code: 'NO_PROVIDER', message: ScoreAI.messageOf('NO_PROVIDER') };
+    }
+    const origin = Provider.originOf(provider.baseUrl);
+    if (origin && !(await Provider.hasPermission(origin))) {
+      return { success: false, code: 'NO_PERMISSION', message: ScoreAI.messageOf('NO_PERMISSION', origin) };
+    }
+    const result = await ScoreAI.ping(provider);
+    const lastTest = {
+      ok: !!result.ok,
+      at: Date.now(),
+      latencyMs: result.latencyMs || 0,
+      model: result.model || provider.model,
+      code: result.ok ? '' : result.code
+    };
+    await chrome.storage.local.set({ [PROVIDER_KEY]: Object.assign({}, provider, { lastTest }) });
+    if (result.ok) {
+      return { success: true, latencyMs: lastTest.latencyMs, model: lastTest.model, lastTest };
+    }
+    return { success: false, code: result.code, message: result.message, lastTest };
+  }
+
+  if (action === 'aiScore') {
+    const job = message.job;
+    const profile = message.profile;
+    if (!job || job.id == null) {
+      return { success: false, code: 'BAD_REQUEST', message: '缺少岗位数据' };
+    }
+    if (!profile || !(profile.titles || []).length) {
+      return { success: false, code: 'NO_PROFILE', message: ScoreAI.messageOf('NO_PROFILE') };
+    }
+    const provider = await Provider.read();
+    if (!Provider.isConfigured(provider)) {
+      return { success: false, code: 'NO_PROVIDER', message: ScoreAI.messageOf('NO_PROVIDER') };
+    }
+    // 权限不足时不在 SW 里申请——request 必须在用户手势中，只能由页面负责
+    const origin = Provider.originOf(provider.baseUrl);
+    if (origin && !(await Provider.hasPermission(origin))) {
+      return { success: false, code: 'NO_PERMISSION', message: ScoreAI.messageOf('NO_PERMISSION', origin) };
+    }
+    const result = await ScoreAI.scoreJob(provider, profile, job);
+    if (!result.ok) {
+      return { success: false, code: result.code, message: result.message, latencyMs: result.latencyMs || 0 };
+    }
+    return {
+      success: true,
+      ai: result.ai,
+      latencyMs: result.latencyMs || 0,
+      model: result.model || provider.model,
+      usage: result.usage || null
+    };
   }
 
   return { success: false, error: `未知操作: ${action}` };
