@@ -187,6 +187,10 @@ let scoreFilter = '';
 // baseUrl 立刻申请权限——中间插一个 await，Chrome 可能就不再认这是用户手势了。
 let providerMeta = null;
 
+// 已选中、还没确认落库的备份。用户在面板上切「合并/覆盖」时反复重算预览，
+// 但只有点确认才真正写 storage——选错文件不该有任何副作用。
+let pendingBackup = null;
+
 function scoreOf(job) {
   if (!job || job.id == null) return null;
   return scores[String(job.id)] || null;
@@ -1117,6 +1121,232 @@ function runDiagnostics() {
   body.innerHTML = parts.join('');
 }
 
+// ---- 备份与恢复 ----
+// 「下载 JSON/CSV」是给人看的数据表导出；「导出备份」是能原样恢复的快照。
+// 两者分开是因为语义不同：前者的内容是筛选排序后的结果，后者必须是 storage 里的全量。
+
+function formatKb(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function formatTime(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function profileBrief(target) {
+  if (!target || !Array.isArray(target.titles) || !target.titles.length) return '未填';
+  const bits = [target.titles.slice(0, 2).join(' / ')];
+  if (target.city) bits.push(target.city);
+  if (target.salaryMin || target.salaryMax) bits.push(`${target.salaryMin || '?'}-${target.salaryMax || '?'}K`);
+  return bits.join(' · ');
+}
+
+async function exportBackup() {
+  const btn = $('btnBackup');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    // 从 storage 读全量，而不是用内存里的 jobs：内存里那份可能只是当前筛选/已加载的部分
+    const data = await chrome.storage.local.get([
+      STORAGE_KEY, SCORES_KEY, PROFILE_KEY, PROFILE_VERSION_KEY
+    ]);
+    const backup = Backup.buildBackup({
+      jobs: data[STORAGE_KEY],
+      scores: data[SCORES_KEY],
+      profile: data[PROFILE_KEY],
+      profileVersion: data[PROFILE_VERSION_KEY],
+      extension: chrome.runtime.getManifest().version
+    });
+    if (!backup.counts.jobs) {
+      toast('还没有岗位数据，无需备份');
+      return;
+    }
+    const text = JSON.stringify(backup);
+    download(text, `boss_backup_${stamp()}.json`, 'application/json;charset=utf-8');
+    toast(`已备份 ${backup.counts.jobs} 条岗位、${backup.counts.scores} 条评分（${formatKb(new Blob([text]).size)}）`);
+  } catch (error) {
+    toast('备份失败：' + ((error && error.message) || error));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openRestorePicker() {
+  const input = $('backupFile');
+  // 先清空 value，否则连着选同一个文件不会再触发 change
+  input.value = '';
+  input.click();
+}
+
+async function onBackupPicked(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  let text;
+  try {
+    text = await file.text();
+  } catch (error) {
+    return toast('读取文件失败：' + ((error && error.message) || error));
+  }
+
+  const parsed = Backup.parseBackup(text);
+  if (!parsed.ok) {
+    // 选错文件的概率很高，报错要说清「这份文件为什么不能用」，而不是甩一句 invalid
+    toast('这不是可用的备份：' + parsed.error);
+    pendingBackup = null;
+    $('restoreBox').hidden = true;
+    return;
+  }
+
+  pendingBackup = parsed;
+  pendingBackup.fileName = file.name;
+  pendingBackup.fileSize = file.size;
+  $('restoreMode').value = 'merge';
+  $('restoreBox').hidden = false;
+  renderRestore();
+  $('restoreBox').scrollIntoView({ block: 'nearest' });
+}
+
+function discardRestore() {
+  pendingBackup = null;
+  $('restoreBox').hidden = true;
+  $('backupFile').value = '';
+}
+
+function renderRestore() {
+  if (!pendingBackup) return;
+  const mode = $('restoreMode').value === 'replace' ? 'replace' : 'merge';
+  const plan = Backup.planRestore(pendingBackup.backup, {
+    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion
+  }, mode);
+  const quota = Backup.quotaCheck(plan);
+
+  const head = [pendingBackup.fileName, formatKb(pendingBackup.fileSize)];
+  if (pendingBackup.summary.exportedAt) head.push('备份于 ' + formatTime(pendingBackup.summary.exportedAt));
+  $('restoreMeta').textContent = head.join(' · ');
+
+  const lines = [];
+  const summary = pendingBackup.summary;
+  const content = [`岗位 ${summary.jobs} 条`];
+  if (summary.withDetail) content.push(`含详情 ${summary.withDetail}`);
+  if (summary.scores) {
+    content.push(`评分 ${summary.scores} 条${summary.aiScores ? `（AI 精判 ${summary.aiScores}）` : ''}`);
+  }
+  content.push(`画像：${profileBrief(summary.profile)}`);
+  lines.push({ text: '备份内容：' + content.join(' · ') });
+
+  if (pendingBackup.kind === 'jobs-only') {
+    lines.push({ text: '这份文件来自「下载 JSON」，只有岗位，不含评分与画像。', tone: 'warn' });
+  }
+
+  if (mode === 'replace') {
+    lines.push({
+      text: `将替换为 ${plan.stats.jobs} 条岗位，现有 ${plan.stats.removed} 条会被移除` +
+        (plan.stats.scores ? `，评分整体替换为 ${plan.stats.scores} 条` : '')
+    });
+  } else {
+    const effort = [`新增 ${plan.stats.added} 条`, `更新 ${plan.stats.updated} 条`];
+    if (plan.stats.kept) effort.push(`保留本地 ${plan.stats.kept} 条`);
+    lines.push({
+      text: `合并后共 ${plan.stats.jobs} 条：${effort.join('、')}` +
+        (plan.stats.scores ? `；导入 ${plan.stats.scores} 条评分${plan.stats.ai ? `（含 AI 精判 ${plan.stats.ai}）` : ''}` : '')
+    });
+  }
+
+  if (plan.profileSource === 'backup') {
+    lines.push({
+      text: mode === 'replace'
+        ? `画像将回退到备份时的版本（v${plan.profileVersion}）`
+        : `当前没有画像，将采用备份里的画像（v${plan.profileVersion}）`
+    });
+  }
+
+  for (const warning of plan.warnings) lines.push({ text: warning, tone: 'warn' });
+
+  if (quota.ok) {
+    lines.push({ text: `恢复后约占本地存储 ${formatKb(quota.bytes)} / ${formatKb(quota.quota)}` });
+  } else {
+    lines.push({
+      text: `恢复后约 ${formatKb(quota.bytes)}，超过本地存储上限 ${formatKb(quota.quota)}，无法写入。请先删掉一些岗位或只保留部分数据。`,
+      tone: 'warn'
+    });
+  }
+
+  $('restoreNote').innerHTML = lines
+    .map((line) => `<div${line.tone === 'warn' ? ' class="warn"' : ''}>${escapeHtml(line.text)}</div>`)
+    .join('');
+
+  const confirmBtn = $('restoreConfirm');
+  confirmBtn.disabled = !quota.ok;
+  // 覆盖是危险动作：换成和「清空数据」同一套红底样式，别只靠文案提醒
+  const dangerous = mode === 'replace';
+  confirmBtn.textContent = dangerous ? '覆盖并恢复' : '确认恢复';
+  confirmBtn.classList.toggle('danger', dangerous);
+  confirmBtn.classList.toggle('primary', !dangerous);
+}
+
+/**
+ * 清空与恢复之前都要先停掉批量打分。
+ * 队列每批都会把整份 scores 写回 storage，放着不管的话，
+ * 用户刚恢复的数据可能被它按旧 jobs 覆盖掉——这是静默的数据损坏，事后很难发现。
+ */
+async function pauseBulkIfRunning() {
+  try {
+    const stored = await chrome.storage.local.get(QUEUE_KEY);
+    const task = ScoreQueue.normalizeTask(stored[QUEUE_KEY]);
+    if (task.status !== 'running') return false;
+    await chrome.runtime.sendMessage({ action: 'scoreQueuePause' });
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+async function doRestore() {
+  if (!pendingBackup) return;
+  const mode = $('restoreMode').value === 'replace' ? 'replace' : 'merge';
+  // 重新算一次：从选文件到点确认之间，岗位可能被采集或删除过
+  const plan = Backup.planRestore(pendingBackup.backup, {
+    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion
+  }, mode);
+  if (!plan.ok) return toast('恢复失败：' + plan.error);
+  if (!Backup.quotaCheck(plan).ok) return toast('恢复失败：数据超过本地存储上限');
+
+  const btn = $('restoreConfirm');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '恢复中…';
+  try {
+    // 批量打分正在跑就先暂停，理由见 pauseBulkIfRunning
+    const paused = await pauseBulkIfRunning();
+
+    const payload = { [STORAGE_KEY]: plan.jobs, [SCORES_KEY]: plan.scores };
+    if (plan.profile) {
+      payload[PROFILE_KEY] = plan.profile;
+      payload[PROFILE_VERSION_KEY] = plan.profileVersion;
+    }
+    await chrome.storage.local.set(payload);
+
+    discardRestore();
+    await loadJobs();
+    const bits = [`已恢复 ${plan.stats.jobs} 条岗位`];
+    if (plan.stats.scores) bits.push(`${plan.stats.scores} 条评分`);
+    if (paused) bits.push('批量打分已暂停');
+    toast(bits.join('，'));
+  } catch (error) {
+    toast('恢复失败：' + ((error && error.message) || error));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   // 首屏主题已由 head 里的内联脚本定好，这里只补按钮文案和交互
   applyTheme(currentTheme());
@@ -1303,6 +1533,13 @@ document.addEventListener('DOMContentLoaded', () => {
     );
   });
 
+  $('btnBackup').addEventListener('click', exportBackup);
+  $('btnRestore').addEventListener('click', openRestorePicker);
+  $('backupFile').addEventListener('change', onBackupPicked);
+  $('restoreMode').addEventListener('change', renderRestore);
+  $('restoreConfirm').addEventListener('click', doRestore);
+  $('restoreCancel').addEventListener('click', discardRestore);
+
   $('btnClear').addEventListener('click', () => {
     const btn = $('btnClear');
     const total = jobs.length;
@@ -1314,9 +1551,11 @@ document.addEventListener('DOMContentLoaded', () => {
       async () => {
         btn.disabled = true;
         try {
-          await chrome.storage.local.remove(STORAGE_KEY);
+          await pauseBulkIfRunning();
+          // 分数跟着一起清：岗位没了，分数就全是孤儿记录，白占本地配额
+          await chrome.storage.local.remove([STORAGE_KEY, SCORES_KEY]);
           await loadJobs();
-          toast('数据已清空');
+          toast('数据已清空，可用「导入备份」恢复');
         } catch (error) {
           toast('清空失败：' + ((error && error.message) || error));
           btn.disabled = false;
