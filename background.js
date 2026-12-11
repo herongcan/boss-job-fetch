@@ -11,10 +11,15 @@ const PROVIDER_KEY = 'provider';
 const PROGRESS_KEY = 'progress';
 const LOG_KEY = 'logs';
 const LOG_LIMIT = 200;
+// 批量 AI 打分的任务状态。与 PROGRESS_KEY（补全详情）分开存：
+// 两件事可能同时进行，共用一个键会互相覆盖进度。
+const QUEUE_KEY = 'scoreTask';
+const SCORES_KEY = 'scores';
 
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
-importScripts('provider.js', 'score-ai.js');
+// 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
+importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -345,6 +350,117 @@ async function pickCollectorTab() {
   return candidates.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
 }
 
+/* ---------------- 批量 AI 打分队列 ---------------- */
+// 为什么不用定时器：SW 30 秒空闲就被杀，setInterval 活不过一轮。
+// alarms 是持久化的，浏览器重启都能触发，所以「断点续跑」不需要专门写代码——
+// 醒来重新算「还差哪些」就自然接上了。
+
+function queueSupported() {
+  return !!(chrome.alarms && typeof chrome.alarms.create === 'function');
+}
+
+async function readQueueState() {
+  const data = await chrome.storage.local.get([
+    STORAGE_KEY, PROFILE_KEY, PROFILE_VERSION_KEY, SCORES_KEY, QUEUE_KEY
+  ]);
+  return {
+    jobs: Array.isArray(data[STORAGE_KEY]) ? data[STORAGE_KEY] : [],
+    profile: data[PROFILE_KEY] || null,
+    profileVersion: Number(data[PROFILE_VERSION_KEY]) || 0,
+    scores: data[SCORES_KEY] && typeof data[SCORES_KEY] === 'object' ? data[SCORES_KEY] : {},
+    task: ScoreQueue.normalizeTask(data[QUEUE_KEY])
+  };
+}
+
+async function writeQueueTask(task) {
+  await chrome.storage.local.set({ [QUEUE_KEY]: task });
+}
+
+async function stopQueueAlarm() {
+  if (!queueSupported() || !chrome.alarms.clear) return;
+  try { await chrome.alarms.clear(ScoreQueue.ALARM_NAME); } catch (e) { /* 已不存在 */ }
+}
+
+async function ensureQueueAlarm() {
+  if (!queueSupported()) return false;
+  try {
+    const existing = chrome.alarms.get ? await chrome.alarms.get(ScoreQueue.ALARM_NAME) : null;
+    if (!existing) {
+      chrome.alarms.create(ScoreQueue.ALARM_NAME, { periodInMinutes: ScoreQueue.TICK_MS / 60000 });
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function pauseQueue(reason, code) {
+  const data = await chrome.storage.local.get(QUEUE_KEY);
+  const task = ScoreQueue.normalizeTask(data[QUEUE_KEY]);
+  task.status = 'paused';
+  task.pauseReason = reason;
+  task.updatedAt = Date.now();
+  await writeQueueTask(task);
+  await stopQueueAlarm();
+  return { success: false, code: code || 'PAUSED', message: reason, task, progress: ScoreQueue.progressOf(task) };
+}
+
+/**
+ * 醒来干一小批。
+ * 注意这里没有任何「续跑」判断：任务状态在 storage 里，alarm 一响就接着算。
+ */
+async function runScoreTick() {
+  const state = await readQueueState();
+  if (state.task.status !== 'running') {
+    await stopQueueAlarm();
+    return { skipped: true, status: state.task.status };
+  }
+  if (!queueSupported()) {
+    return pauseQueue('当前浏览器不支持定时任务（chrome.alarms 不可用）', 'NO_ALARM');
+  }
+
+  const provider = await Provider.read();
+  if (!Provider.isConfigured(provider)) {
+    return pauseQueue(ScoreAI.messageOf('NO_PROVIDER'), 'NO_PROVIDER');
+  }
+  const origin = Provider.originOf(provider.baseUrl);
+  if (origin && !(await Provider.hasPermission(origin))) {
+    return pauseQueue(ScoreAI.messageOf('NO_PERMISSION', origin), 'NO_PERMISSION');
+  }
+
+  const plan = ScoreQueue.planBatch(state);
+
+  if (!plan.run) {
+    // 可能是被暂停，也可能已经全部算完——两种都要落地并关掉闹钟
+    await chrome.storage.local.set({ [SCORES_KEY]: plan.scores, [QUEUE_KEY]: plan.task });
+    if (plan.task.status !== 'running') await stopQueueAlarm();
+    return {
+      success: true,
+      done: plan.task.status === 'done',
+      task: plan.task,
+      progress: ScoreQueue.progressOf(plan.task)
+    };
+  }
+
+  const result = await ScoreQueue.executeBatch(plan, (job) => ScoreAI.scoreJob(provider, state.profile, job));
+
+  // 跑完一批要再看一眼还有没有剩的。
+  // 只看 executeBatch 的返回值不够：最后一批正好把 queue 清空时，状态仍是 running，
+  // 于是闹钟会一直挂着，每 30 秒醒来发现没活干——白耗电，也让用户以为任务没结束。
+  const again = ScoreQueue.planBatch({
+    jobs: state.jobs,
+    scores: result.scores,
+    profile: state.profile,
+    profileVersion: state.profileVersion,
+    task: result.task
+  });
+  const finalTask = again.task;
+
+  await chrome.storage.local.set({ [SCORES_KEY]: again.scores, [QUEUE_KEY]: finalTask });
+  if (finalTask.status !== 'running') await stopQueueAlarm();
+  return { success: true, task: finalTask, progress: ScoreQueue.progressOf(finalTask) };
+}
+
 async function handle(message, sender) {
   const action = message && message.action;
 
@@ -563,6 +679,84 @@ async function handle(message, sender) {
     };
   }
 
+  if (action === 'scoreQueueStatus') {
+    const state = await readQueueState();
+    return {
+      success: true,
+      supported: queueSupported(),
+      task: state.task,
+      progress: ScoreQueue.progressOf(state.task)
+    };
+  }
+
+  if (action === 'scoreQueueStart' || action === 'scoreQueueResume') {
+    const state = await readQueueState();
+    if (state.task.status === 'running') {
+      // 重复点「开始」不该另起一份任务，直接回当前进度
+      return { success: true, alreadyRunning: true, task: state.task, progress: ScoreQueue.progressOf(state.task) };
+    }
+    if (!state.profile || !(state.profile.titles || []).length) {
+      return { success: false, code: 'NO_PROFILE', message: ScoreAI.messageOf('NO_PROFILE') };
+    }
+    const provider = await Provider.read();
+    if (!Provider.isConfigured(provider)) {
+      return { success: false, code: 'NO_PROVIDER', message: ScoreAI.messageOf('NO_PROVIDER') };
+    }
+    const origin = Provider.originOf(provider.baseUrl);
+    if (origin && !(await Provider.hasPermission(origin))) {
+      return { success: false, code: 'NO_PERMISSION', message: ScoreAI.messageOf('NO_PERMISSION', origin) };
+    }
+    if (!queueSupported()) {
+      return { success: false, code: 'NO_ALARM', message: '当前浏览器不支持定时任务，批量打分不可用' };
+    }
+
+    // 继续（paused → running）要保留已有计数，否则进度会从 0 重来；
+    // 新开任务才清空统计并采用调用方给的范围。
+    const resuming = action === 'scoreQueueResume' && state.task.status === 'paused';
+    const task = ScoreQueue.normalizeTask(state.task);
+    if (!resuming) {
+      task.done = 0;
+      task.failed = 0;
+      task.skipped = 0;
+      task.total = 0;
+      task.scope = message.scope === 'all' ? 'all' : 'good';
+      task.minRule = Number(message.minRule) || ScoreQueue.MIN_RULE_SCORE;
+      task.startedAt = Date.now();
+    }
+    task.status = 'running';
+    task.pauseReason = '';
+    task.lastError = '';
+    task.consecutiveFailures = 0;
+    task.finishedAt = 0;
+    task.updatedAt = Date.now();
+
+    await writeQueueTask(task);
+    await ensureQueueAlarm();
+    // 立刻跑一批：用户点了按钮就该看到进度动，而不是等 30 秒
+    const first = await runScoreTick();
+    if (first && first.success === false) return first;
+    return Object.assign({ success: true, started: true }, first || {}, { task: (first && first.task) || task });
+  }
+
+  if (action === 'scoreQueuePause') {
+    const data = await chrome.storage.local.get(QUEUE_KEY);
+    const task = ScoreQueue.normalizeTask(data[QUEUE_KEY]);
+    if (task.status !== 'running') return { success: true, task, progress: ScoreQueue.progressOf(task) };
+    task.status = 'paused';
+    task.pauseReason = '手动暂停';
+    task.updatedAt = Date.now();
+    await writeQueueTask(task);
+    await stopQueueAlarm();
+    return { success: true, task, progress: ScoreQueue.progressOf(task) };
+  }
+
+  if (action === 'scoreQueueReset') {
+    await stopQueueAlarm();
+    const task = ScoreQueue.emptyTask();
+    await writeQueueTask(task);
+    return { success: true, task, progress: ScoreQueue.progressOf(task) };
+  }
+
   return { success: false, error: `未知操作: ${action}` };
 }
 
@@ -578,4 +772,33 @@ chrome.runtime.onInstalled.addListener(() => {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
+  restoreQueueAlarm();
 });
+
+chrome.runtime.onStartup.addListener(() => {
+  restoreQueueAlarm();
+});
+
+/**
+ * 闹钟补挂。
+ * 扩展更新、重载、浏览器重启都可能让 alarm 消失，但任务状态还在 storage 里。
+ * 这里只补闹钟，不重置任务——不清 status、不动计数，所以中断点还在原处。
+ */
+async function restoreQueueAlarm() {
+  if (!queueSupported()) return;
+  try {
+    const data = await chrome.storage.local.get(QUEUE_KEY);
+    const task = ScoreQueue.normalizeTask(data[QUEUE_KEY]);
+    if (task.status === 'running') await ensureQueueAlarm();
+  } catch (e) { /* 读不到就算了，用户点「开始」时会重建 */ }
+}
+
+// 闹钟响了就干一小批。监听器必须在顶层同步注册，
+// SW 被唤醒时会重新执行整个脚本，注册晚了就赶不上这次事件。
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === ScoreQueue.ALARM_NAME) {
+      runScoreTick().catch(() => { /* 单次失败不该让 SW 抛未捕获异常 */ });
+    }
+  });
+}

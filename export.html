@@ -317,6 +317,33 @@
     }
     .loader button:hover { background: var(--brand-tint-hover); }
 
+    /* 批量 AI 打分：确认区与进度区共用一块，避免再开一个弹窗 */
+    .bulk {
+      margin: -4px 0 18px;
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--card);
+    }
+    .bulk[hidden] { display: none; }
+    .bulk-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+    .bulk-title { font-weight: 600; color: var(--fg); }
+    .bulk-meta { color: var(--sub); font-size: 12.5px; }
+    .bulk-head select {
+      height: 28px; padding: 0 8px; font-size: 12.5px; font-family: inherit;
+      color: var(--fg); background: var(--input-bg); border: 1px solid var(--line);
+      border-radius: 6px; outline: none;
+    }
+    .bulk-head select:focus { border-color: var(--brand); }
+    .bulk-actions { margin-left: auto; display: flex; gap: 8px; }
+    .bulk-actions button { height: 28px; padding: 0 12px; font-size: 12.5px; }
+    .bulk-actions button[hidden] { display: none; }
+    .bulk-track { margin-top: 10px; height: 6px; border-radius: 4px; background: var(--line); overflow: hidden; }
+    .bulk-fill { height: 100%; width: 0; background: var(--brand); transition: width .35s; }
+    .bulk-track.paused .bulk-fill { background: var(--sub); }
+    .bulk-note { margin-top: 8px; font-size: 12px; color: var(--sub); line-height: 1.6; }
+    .bulk-note.warn { color: var(--warn-fg); }
+
     .toast {
       position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
       background: var(--toast-bg); color: var(--toast-fg); padding: 10px 20px; border-radius: 8px;
@@ -358,6 +385,7 @@
     </div>
 
     <div class="actions">
+      <button class="primary" id="btnBulkScore" type="button" title="用你自己的 API Key 批量精判岗位（只对规则分达标的跑，省费用）">AI 批量打分</button>
       <button class="primary" id="btnJson">下载 JSON</button>
       <button class="primary" id="btnCsv">下载 CSV（Excel）</button>
       <button class="ghost" id="btnCopy">复制 JSON 到剪贴板</button>
@@ -365,6 +393,26 @@
       <button class="ghost" id="btnPurge">清理已关闭</button>
       <button class="ghost" id="btnReload">刷新</button>
       <button class="danger" id="btnClear">清空数据</button>
+    </div>
+
+    <div class="bulk" id="bulkBox" hidden>
+      <div class="bulk-head">
+        <span class="bulk-title" id="bulkTitle">AI 批量打分</span>
+        <select id="bulkScope" aria-label="批量打分范围" hidden>
+          <option value="good">只跑规则分 ≥ 60（推荐，省钱）</option>
+          <option value="all">全部未打分（含低分岗）</option>
+        </select>
+        <span class="bulk-meta" id="bulkMeta"></span>
+        <div class="bulk-actions">
+          <button class="primary" id="bulkStart" type="button" hidden>开始</button>
+          <button class="ghost" id="bulkPause" type="button" hidden>暂停</button>
+          <button class="ghost" id="bulkResume" type="button" hidden>继续</button>
+          <button class="ghost" id="bulkReset" type="button" hidden>重置</button>
+          <button class="ghost" id="bulkClose" type="button" hidden>收起</button>
+        </div>
+      </div>
+      <div class="bulk-track" id="bulkTrack"><div class="bulk-fill" id="bulkFill"></div></div>
+      <div class="bulk-note" id="bulkNote"></div>
     </div>
 
     <div class="panel" id="diagPanel" style="display:none; margin-bottom:18px;">
@@ -388,6 +436,7 @@
   <script src="provider.js"></script>
   <script src="score-rules.js"></script>
   <script src="score-ai.js"></script>
+  <script src="score-queue.js"></script>
   <script src="export.js"></script>
 </body>
 </html>

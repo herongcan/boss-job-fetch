@@ -350,6 +350,8 @@
       score: total,
       dims,
       verdict: verdictOf(total),
+      // 来源标记。AI 精判会把它改成 'ai'，重算时靠这个字段决定能不能保留旧分
+      by: 'rule',
       reasons: {
         direction: dir.reason,
         ability: abi.reason,
@@ -367,21 +369,38 @@
    * 画像一改，旧分数全部作废，但不必立刻重算（用户可能在浏览），
    * 由界面提示「画像已更新，分数待刷新」。
    *
+   * previous 的作用只有一个：别把花过钱的分冲掉。规则层重算是免费的，
+   * AI 精判按条计费，所以「画像没变的 AI 记录」必须原样保留，只补算缺失和过期的。
+   * 早先版本无条件整体替换，导致每采集到一个新岗位就把全部 AI 分覆盖成规则分。
+   *
    * @param {object} profile
    * @param {Array} jobs
    * @param {number} profileVersion
-   * @returns {{scores:object, stats:{total:number, strong:number, partial:number, weak:number, ms:number}}}
+   * @param {object} [previous] 上一次的 scores，用来保留仍有效的 AI 记录
+   * @returns {{scores:object, stats:{total:number, strong:number, partial:number, weak:number, keptAi:number, ms:number}}}
    */
-  function scoreAll(profile, jobs, profileVersion) {
+  function scoreAll(profile, jobs, profileVersion, previous) {
     const started = Date.now();
+    const pv = profileVersion || 0;
+    const prev = previous && typeof previous === 'object' ? previous : {};
     const scores = {};
-    const stats = { total: 0, strong: 0, partial: 0, weak: 0, ms: 0, missingProfile: !!(profile && !(profile.titles || []).length) };
+    const stats = { total: 0, strong: 0, partial: 0, weak: 0, keptAi: 0, ms: 0, missingProfile: !!(profile && !(profile.titles || []).length) };
 
     for (const job of jobs || []) {
       const id = job && job.id != null ? String(job.id) : '';
       if (!id) continue;
+
+      const old = prev[id];
+      if (old && old.by === 'ai' && old.v === pv && old.dims) {
+        scores[id] = old;
+        stats.total++;
+        stats[old.verdict] = (stats[old.verdict] || 0) + 1;
+        stats.keptAi++;
+        continue;
+      }
+
       const rec = scoreJob(profile, job);
-      rec.v = profileVersion || 0;
+      rec.v = pv;
       rec.t = started;
       scores[id] = rec;
       stats.total++;

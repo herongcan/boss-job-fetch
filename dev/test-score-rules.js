@@ -144,5 +144,27 @@ console.log('\n== 10. 排序可用性：高分必须排在低分前 ==');
 const sorted = many.map((j) => all.scores[j.id].score).sort((a, b) => b - a);
 check(sorted[0] >= sorted[sorted.length - 1], '分数区间 ' + sorted[sorted.length - 1] + ' ~ ' + sorted[0]);
 
+console.log('\n== 11. 重算不能冲掉已付费的 AI 分 ==');
+const aiId = many[0].id;
+const prevScores = Object.assign({}, all.scores, {
+  [aiId]: {
+    score: 96, verdict: 'strong', by: 'ai', v: 1,
+    dims: { direction: 24, ability: 36, level: 14, hard: 20 },
+    model: 'deepseek-chat', fits: ['技术栈完全对口'], risks: [], advice: '投'
+  },
+  // 版本过期的 AI 分：画像改过了，理应作废重算
+  'stale-ai': { score: 90, verdict: 'strong', by: 'ai', v: 0, dims: { direction: 20, ability: 30, level: 10, hard: 20 } }
+});
+const rerun = R.scoreAll(PROFILE, many, 1, prevScores);
+check(rerun.scores[aiId].by === 'ai' && rerun.scores[aiId].score === 96, '画像未变的 AI 分原样保留');
+check(rerun.stats.keptAi === 1, '保留条数统计正确（' + rerun.stats.keptAi + '）');
+check(rerun.scores[aiId].dims.ability === 36, 'AI 判的两维没被规则值覆盖');
+const rest = Object.keys(rerun.scores).filter((k) => k !== aiId);
+check(rest.every((k) => rerun.scores[k].by !== 'ai'), '其余条目重新按规则算');
+check(Object.keys(rerun.scores).length === 537, '总条数不变（' + Object.keys(rerun.scores).length + '）');
+
+const rerun2 = R.scoreAll(PROFILE, many, 2, prevScores);
+check(rerun2.scores[aiId].by !== 'ai', '画像版本变了则 AI 分作废（v1 的分不适用于 v2）');
+
 console.log('\n=== 结果：FAIL ' + fails + ' ===');
 process.exit(fails ? 1 : 0);

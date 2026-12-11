@@ -9,6 +9,8 @@ const PROFILE_KEY = 'profile';
 const PROFILE_VERSION_KEY = 'profileVersion';
 const SCORES_KEY = 'scores';
 const PROVIDER_KEY = 'provider';
+// 批量打分任务状态，由 SW 写入，这里只读来渲染进度
+const QUEUE_KEY = 'scoreTask';
 
 // 瀑布流：首屏铺一屏多一点，滚到底再追加一批
 const LOAD_STEP = 60;
@@ -244,7 +246,8 @@ async function syncScores() {
       return;
     }
 
-    const result = ScoreRules.scoreAll(profile, jobs, profileVersion);
+    // 传旧 scores 进去：规则重算不能把已付费的 AI 精判冲掉
+    const result = ScoreRules.scoreAll(profile, jobs, profileVersion, scores);
     scores = result.scores;
     scoreStats = result.stats;
     await chrome.storage.local.set({ [SCORES_KEY]: scores });
@@ -725,6 +728,162 @@ async function aiScoreOne(button) {
   }
 }
 
+/* ---------------- 批量 AI 打分 ---------------- */
+// 调度全在 SW 里跑（alarms 驱动），页面只负责「发起 / 显示 / 暂停」。
+// 这样关掉数据页也不影响进度，重新打开时从 storage 读回来即可。
+
+let bulkTask = ScoreQueue.normalizeTask(null);
+let lastBulkDone = -1;
+
+/** 本地数一遍「还没 AI 精判、且规则分够格」的条数。不改存储，只为了让确认面板有个准数 */
+function estimatePending(scope) {
+  if (!profile || !(profile.titles || []).length) return 0;
+  let count = 0;
+  for (const job of jobs) {
+    if (!job || job.id == null) continue;
+    const rec = scores[String(job.id)];
+    // 有规则分不算完成——AI 精判过才算
+    if (rec && rec.v === profileVersion && rec.by === 'ai') continue;
+    if (scope === 'good') {
+      const rule = rec && rec.v === profileVersion ? rec : ScoreRules.scoreJob(profile, job);
+      if (!rule || rule.score < ScoreQueue.MIN_RULE_SCORE) continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+function renderBulk(raw) {
+  bulkTask = ScoreQueue.normalizeTask(raw);
+  const box = $('bulkBox');
+  const t = bulkTask;
+
+  // 从没开始过的任务不占版面，等用户点按钮再展开
+  if (t.status === 'idle' && box.dataset.open !== '1') {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  const running = t.status === 'running';
+  const paused = t.status === 'paused';
+  const done = t.status === 'done';
+  const setup = t.status === 'idle' || done;
+
+  $('bulkScope').hidden = !setup;
+  $('bulkStart').hidden = !setup;
+  $('bulkPause').hidden = !running;
+  $('bulkResume').hidden = !paused;
+  $('bulkReset').hidden = !(paused || done);
+  $('bulkClose').hidden = running;
+
+  const p = ScoreQueue.progressOf(t);
+  $('bulkFill').style.width = p.pct + '%';
+  $('bulkTrack').classList.toggle('paused', paused);
+  // 还没开始时进度条是 0%，留着只是一条无意义的暗线
+  $('bulkTrack').hidden = t.status === 'idle';
+
+  const note = $('bulkNote');
+  note.className = 'bulk-note';
+
+  if (setup) {
+    const scope = $('bulkScope').value || 'good';
+    const n = estimatePending(scope);
+    const cost = ScoreQueue.estimateCost(n);
+    $('bulkTitle').textContent = done ? 'AI 打分已完成' : 'AI 批量打分';
+    $('bulkMeta').textContent = done
+      ? p.done + ' 条' + (p.failed ? ' · 失败 ' + p.failed : '')
+      : '待精判 ' + n + ' 条';
+    $('bulkStart').disabled = !n;
+    if (done) {
+      note.textContent = '可以按契合度排序看结果了；再点「开始」会补算新采集的岗位。';
+    } else if (!n) {
+      note.textContent = '没有需要打分的岗位：要么都算过了，要么规则分都没到 ' +
+        ScoreQueue.MIN_RULE_SCORE + ' 分。';
+    } else {
+      note.textContent = '预计花费约 ¥' + cost.low.toFixed(1) + '～' + cost.high.toFixed(1) +
+        '（按你配置的模型计费，只是估算）。每 30 秒跑 5 条，中途可以随时暂停。';
+    }
+    return;
+  }
+
+  if (running) {
+    $('bulkTitle').textContent = 'AI 打分中';
+    $('bulkMeta').textContent = p.done + ' / ' + p.total + (p.failed ? ' · 失败 ' + p.failed : '');
+    note.textContent = '每 30 秒处理 5 条，关掉这个页面也会继续跑。';
+  } else if (paused) {
+    $('bulkTitle').textContent = 'AI 打分已暂停';
+    $('bulkMeta').textContent = p.done + ' / ' + p.total;
+    note.className = 'bulk-note warn';
+    note.textContent = t.pauseReason || '已暂停';
+  }
+}
+
+async function syncBulk() {
+  try {
+    const data = await chrome.storage.local.get(QUEUE_KEY);
+    const task = ScoreQueue.normalizeTask(data[QUEUE_KEY]);
+    lastBulkDone = task.done;
+    renderBulk(task);
+  } catch (error) {
+    /* 读不到就不显示，不影响数据表 */
+  }
+}
+
+/**
+ * 重新读分数并重绘。
+ * 本页不监听 SCORES_KEY——自己也会写它，监容易自激成 loadJobs → 重算 → 再写。
+ * 批量打分的分数是 SW 写的，所以改由任务进度变化来驱动刷新。
+ */
+async function refreshScoresFromStorage() {
+  try {
+    const data = await chrome.storage.local.get([SCORES_KEY, PROFILE_KEY, PROFILE_VERSION_KEY]);
+    scores = data[SCORES_KEY] && typeof data[SCORES_KEY] === 'object' ? data[SCORES_KEY] : {};
+    profile = data[PROFILE_KEY] || profile;
+    profileVersion = Number(data[PROFILE_VERSION_KEY]) || profileVersion;
+    scoreStats = summarizeScores();
+    const scrolled = window.scrollY;
+    render();
+    window.scrollTo(0, scrolled);
+  } catch (error) {
+    console.warn('[bulk] 刷新分数失败', error);
+  }
+}
+
+async function sendBulk(action, extra) {
+  const payload = Object.assign({ action: action }, extra || {});
+  const response = await chrome.runtime.sendMessage(payload);
+  if (!response || response.success === false) {
+    toast((response && (response.message || response.error)) || '操作失败');
+    return null;
+  }
+  if (response.task) renderBulk(response.task);
+  return response;
+}
+
+async function startBulk() {
+  const scope = $('bulkScope').value || 'good';
+  const n = estimatePending(scope);
+  if (!n) return toast('没有需要打分的岗位');
+
+  // 权限申请必须是点击后的第一个异步动作：providerMeta 是预加载的，这里不读 storage
+  if (providerMeta && providerMeta.baseUrl) {
+    const origin = Provider.originOf(providerMeta.baseUrl);
+    if (origin) {
+      const granted = await Provider.ensurePermission(origin);
+      if (!granted) return toast('没有 ' + origin + ' 的访问权限，请求发不出去');
+    }
+  }
+
+  const btn = $('bulkStart');
+  btn.disabled = true;
+  try {
+    await sendBulk('scoreQueueStart', { scope: scope });
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function rowHtml(job) {
   const desc = job.description ? `${job.description.length} 字` : '待补';
   let source;
@@ -1003,6 +1162,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   loadJobs().catch((error) => toast('读取失败：' + ((error && error.message) || error)));
+  // 上次没跑完的任务（可能浏览器重开过）在这里接着显示进度
+  syncBulk();
   loadProviderMeta();
 
   $('btnJson').addEventListener('click', () => {
@@ -1091,6 +1252,30 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('btnDiag').addEventListener('click', runDiagnostics);
 
+  // ---- 批量 AI 打分 ----
+  $('btnBulkScore').addEventListener('click', async () => {
+    const box = $('bulkBox');
+    box.dataset.open = '1';
+    await syncBulk();
+    // 任务是 idle 且一条都不需要打分时，直接把原因说清楚，别让人对着禁用按钮发愣
+    if (bulkTask.status === 'idle' && !estimatePending($('bulkScope').value || 'good')) {
+      toast(profile && (profile.titles || []).length
+        ? '当前没有需要打分的岗位'
+        : '先填求职画像，没有目标方向算不出契合度');
+    }
+  });
+
+  $('bulkScope').addEventListener('change', () => renderBulk(bulkTask));
+
+  $('bulkStart').addEventListener('click', startBulk);
+  $('bulkPause').addEventListener('click', () => sendBulk('scoreQueuePause'));
+  $('bulkResume').addEventListener('click', () => sendBulk('scoreQueueResume'));
+  $('bulkReset').addEventListener('click', () => sendBulk('scoreQueueReset'));
+  $('bulkClose').addEventListener('click', () => {
+    $('bulkBox').dataset.open = '';
+    $('bulkBox').hidden = true;
+  });
+
   // 下线岗位一次性清掉：这些岗位补不到 JD，留着只占列表
   $('btnPurge').addEventListener('click', () => {
     const btn = $('btnPurge');
@@ -1152,6 +1337,15 @@ document.addEventListener('DOMContentLoaded', () => {
       if (changes[PROFILE_KEY] || changes[PROFILE_VERSION_KEY]) loadJobs();
       // 在设置页改了服务商：重读一次公开视图，否则 AI 按钮还在用旧 baseUrl
       if (changes[PROVIDER_KEY]) loadProviderMeta();
+      // SW 每处理完一批都会写回任务状态，这里跟着刷新进度条
+      if (changes[QUEUE_KEY]) {
+        renderBulk(changes[QUEUE_KEY].newValue);
+        const next = ScoreQueue.normalizeTask(changes[QUEUE_KEY].newValue);
+        if (next.done !== lastBulkDone) {
+          lastBulkDone = next.done;
+          refreshScoresFromStorage();
+        }
+      }
       // 详情开合同步行高亮：关掉详情时清掉，别处打开详情时定位到对应行
       if (changes[DETAIL_KEY]) {
         const next = changes[DETAIL_KEY].newValue;
