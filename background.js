@@ -15,11 +15,17 @@ const LOG_LIMIT = 200;
 // 两件事可能同时进行，共用一个键会互相覆盖进度。
 const QUEUE_KEY = 'scoreTask';
 const SCORES_KEY = 'scores';
+// 批量沟通（B 档）。三个键各有分工：
+// applyTask 是带游标的队列表，applyLog 是按天的配额与同公司去重，greeted 是永久痕迹。
+const APPLY_KEY = 'applyTask';
+const APPLY_LOG_KEY = 'applyLog';
+const GREETED_KEY = 'greeted';
+const APPLY_CONFIG_KEY = 'applyConfig';
 
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
-importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js');
+importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -461,6 +467,84 @@ async function runScoreTick() {
   return { success: true, task: finalTask, progress: ScoreQueue.progressOf(finalTask) };
 }
 
+// ---- 批量沟通（B 档）：读状态、导航下一条 ----
+
+async function readApply() {
+  const data = await chrome.storage.local.get([APPLY_KEY, APPLY_LOG_KEY, GREETED_KEY, APPLY_CONFIG_KEY]);
+  return {
+    task: ApplyQueue.normalizeTask(data[APPLY_KEY]),
+    log: data[APPLY_LOG_KEY] && typeof data[APPLY_LOG_KEY] === 'object' ? data[APPLY_LOG_KEY] : {},
+    greeted: data[GREETED_KEY] && typeof data[GREETED_KEY] === 'object' ? data[GREETED_KEY] : {},
+    config: Object.assign(
+      { dailyLimit: ApplyQueue.DAILY_LIMIT, allowSameCompany: false },
+      data[APPLY_CONFIG_KEY] || {}
+    )
+  };
+}
+
+async function writeApplyTask(task) {
+  await chrome.storage.local.set({ [APPLY_KEY]: task });
+  return task;
+}
+
+/**
+ * 导航到下一条。
+ * 顺序不能反：必须先把话术写进 greetTasks，再导航。页面 600ms 就会去找任务，
+ * 先导航后写的话，这一条会白跑一次（用户看到的是一张空白详情页）。
+ */
+async function applyNavigate(task, options) {
+  const opts = options || {};
+  const t = ApplyQueue.normalizeTask(task);
+  let next = ApplyQueue.nextPending(t);
+
+  // 缺 URL 的条目不值得单独开一个页，直接记失败往下走
+  while (next && !(t.items[next.id] && t.items[next.id].url)) {
+    const progressed = ApplyQueue.commit(t, next.id, 'failed', 'no-url');
+    Object.assign(t, progressed);
+    next = ApplyQueue.nextPending(t);
+  }
+
+  if (!next) {
+    t.status = 'done';
+    t.updatedAt = Date.now();
+    return { task: await writeApplyTask(t), done: true };
+  }
+
+  const item = t.items[next.id];
+  const batch = {
+    taskId: t.id,
+    jobId: next.id,
+    index: next.index + 1,
+    total: t.queue.length,
+    company: item.company || '',
+    title: item.title || ''
+  };
+  await chrome.storage.local.set({
+    greetTasks: { [next.id]: { text: item.text || '', at: Date.now(), batch: batch } }
+  });
+
+  // 复用同一个标签页逐条导航：一次开十个标签既吵闹，也更像脚本
+  let moved = false;
+  if (t.tabId !== null && t.tabId !== undefined) {
+    try {
+      await chrome.tabs.update(t.tabId, { url: item.url, active: true });
+      moved = true;
+    } catch (error) {
+      moved = false;
+    }
+  }
+  if (!moved) {
+    const tab = await chrome.tabs.create(
+      Object.assign({ url: item.url, active: true }, opts.windowId ? { windowId: opts.windowId } : {})
+    );
+    t.tabId = tab.id;
+  }
+
+  t.status = 'waiting';
+  t.updatedAt = Date.now();
+  return { task: await writeApplyTask(t), next: next };
+}
+
 async function handle(message, sender) {
   const action = message && message.action;
 
@@ -757,7 +841,214 @@ async function handle(message, sender) {
     return { success: true, task, progress: ScoreQueue.progressOf(task) };
   }
 
+  // ---- 批量沟通 ----
+
+  if (action === 'applyStatus') {
+    const state = await readApply();
+    return {
+      success: true,
+      task: state.task,
+      summary: ApplyQueue.summarize(state.task),
+      quota: ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit }),
+      config: state.config
+    };
+  }
+
+  if (action === 'applySetConfig') {
+    const next = {
+      dailyLimit: Math.min(40, Math.max(1, Number(message.dailyLimit) || ApplyQueue.DAILY_LIMIT)),
+      allowSameCompany: !!message.allowSameCompany
+    };
+    await chrome.storage.local.set({ [APPLY_CONFIG_KEY]: next });
+    return { success: true, config: next };
+  }
+
+  // 确认面板要先看到"哪几条会被自动跳过"，所以在事件里就把队列算好给页面
+  if (action === 'applyPreview') {
+    const state = await readApply();
+    const all = await readJobs();
+    const built = ApplyQueue.buildQueue(all, {
+      ids: Array.isArray(message.ids) ? message.ids : null,
+      greeted: state.greeted,
+      logDay: state.log[ApplyQueue.todayKey()] || {},
+      allowSameCompany: state.config.allowSameCompany
+    });
+    const byId = all.reduce((acc, job) => {
+      acc[String(job.id)] = job;
+      return acc;
+    }, {});
+    return {
+      success: true,
+      queue: built.queue.map((id) => {
+        const job = byId[id] || {};
+        return { id: id, title: job.title || '', company: job.company || '', url: job.url || '' };
+      }),
+      skipped: built.skipped,
+      quota: ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit }),
+      config: state.config,
+      running: state.task.status === 'waiting' || state.task.status === 'running'
+    };
+  }
+
+  if (action === 'applyStart') {
+    const items = (Array.isArray(message.items) ? message.items : [])
+      .filter((item) => item && item.id && item.url)
+      .map((item) => ({
+        id: String(item.id),
+        url: String(item.url),
+        company: String(item.company || ''),
+        title: String(item.title || ''),
+        text: String(item.text || '')
+      }));
+    if (items.length === 0) return { success: false, reason: '没有可处理的岗位' };
+
+    const state = await readApply();
+    if (state.task.status === 'waiting' || state.task.status === 'running') {
+      return { success: false, reason: '已有批量沟通在进行中，先去数据页结束它', task: state.task };
+    }
+    const quota = ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit });
+    if (quota.exhausted) {
+      return { success: false, reason: `今日额度已用完（本地计数 ${quota.used}/${quota.limit}）` };
+    }
+
+    const task = ApplyQueue.normalizeTask({
+      id: 'ap_' + Date.now(),
+      status: 'waiting',
+      tabId: null,
+      queue: items.map((item) => item.id),
+      cursor: 0,
+      result: {},
+      items: items.reduce((acc, item) => {
+        acc[item.id] = item;
+        return acc;
+      }, {}),
+      counters: { greeted: 0, skipped: 0, failed: 0 },
+      startedAt: Date.now(),
+      updatedAt: Date.now()
+    });
+
+    const nav = await applyNavigate(task, { windowId: message.windowId });
+    return Object.assign({ success: true, started: true, quota: quota, summary: ApplyQueue.summarize(nav.task) }, nav);
+  }
+
+  if (action === 'applyResume') {
+    const state = await readApply();
+    if (state.task.status !== 'paused') return { success: true, task: state.task, summary: ApplyQueue.summarize(state.task) };
+    if (ApplyQueue.isFinished(state.task)) {
+      const done = state.task;
+      done.status = 'done';
+      return { success: true, task: await writeApplyTask(done), summary: ApplyQueue.summarize(done) };
+    }
+    const nav = await applyNavigate(state.task, { windowId: message.windowId });
+    return Object.assign({ success: true, summary: ApplyQueue.summarize(nav.task) }, nav);
+  }
+
+  if (action === 'applyPause') {
+    const state = await readApply();
+    const task = state.task;
+    if (task.status === 'waiting' || task.status === 'running') {
+      task.status = 'paused';
+      task.pauseReason = '手动暂停';
+      task.updatedAt = Date.now();
+      await writeApplyTask(task);
+    }
+    return { success: true, task: task, summary: ApplyQueue.summarize(task) };
+  }
+
+  if (action === 'applyReset') {
+    const task = ApplyQueue.normalizeTask({});
+    await writeApplyTask(task);
+    return { success: true, task: task, summary: ApplyQueue.summarize(task) };
+  }
+
+  // 内容脚本回报一条结果：推进游标，决定是下一条还是停下
+  if (action === 'greetResult') {
+    const state = await readApply();
+    let task = state.task;
+    if (!task.id || task.status === 'done' || task.status === 'idle') {
+      return { success: false, reason: '任务已结束' };
+    }
+    if (message.taskId && task.id !== message.taskId) {
+      return { success: false, reason: '任务已更换' };
+    }
+
+    const jobId = String(message.jobId || '');
+    const status = String(message.status || '');
+
+    if (status === 'paused') {
+      task.status = 'paused';
+      task.pauseReason = '手动暂停';
+      task.updatedAt = Date.now();
+      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task) };
+    }
+    if (status === 'stopped') {
+      task.status = 'done';
+      task.note = '手动结束';
+      task.updatedAt = Date.now();
+      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task) };
+    }
+
+    task = ApplyQueue.commit(task, jobId, status, message.reason);
+
+    let limitHit = null;
+    if (status === 'greeted') {
+      const item = task.items[jobId] || {};
+      const greeted = Object.assign({}, state.greeted);
+      greeted[jobId] = { at: Date.now() };
+      const log = ApplyQueue.recordGreet(state.log, item.company || '');
+      await chrome.storage.local.set({ [GREETED_KEY]: greeted, [APPLY_LOG_KEY]: log });
+      const quota = ApplyQueue.quotaOf(log, { dailyLimit: state.config.dailyLimit });
+      if (quota.exhausted) limitHit = quota;
+    }
+
+    if (limitHit) {
+      task.status = 'paused';
+      task.pauseReason = `今日已达上限（本地计数 ${limitHit.used} 次，可明天继续）`;
+      task.updatedAt = Date.now();
+      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
+    }
+
+    if (ApplyQueue.consecutiveFailed(task, 3)) {
+      task.status = 'paused';
+      task.pauseReason = '连续 3 条没找到沟通按钮，BOSS 页面可能已改版';
+      task.updatedAt = Date.now();
+      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
+    }
+
+    if (ApplyQueue.isFinished(task)) {
+      task.status = 'done';
+      task.updatedAt = Date.now();
+      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), done: true };
+    }
+
+    // 留 1.2 秒让用户看一眼刚才的结果再翻页，节奏也更接近真人
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const nav = await applyNavigate(task);
+    return Object.assign({ success: true, summary: ApplyQueue.summarize(nav.task) }, nav);
+  }
+
   return { success: false, error: `未知操作: ${action}` };
+}
+
+// 批量沟通的标签页被关掉：任务会一直停在 waiting，这里改成 paused，
+// 数据页据此给出「继续 / 放弃」的恢复入口。
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    chrome.storage.local
+      .get(APPLY_KEY)
+      .then((data) => {
+        const task = ApplyQueue.normalizeTask(data[APPLY_KEY]);
+        if (task.tabId !== tabId) return null;
+        if (task.status !== 'waiting' && task.status !== 'running') return null;
+        task.status = 'paused';
+        task.pauseReason = '标签页已关闭';
+        task.updatedAt = Date.now();
+        return chrome.storage.local.set({ [APPLY_KEY]: task });
+      })
+      .catch(() => {
+        // 读失败无所谓，用户下次打开数据页会看到原状态
+      });
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

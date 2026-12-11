@@ -766,6 +766,15 @@ async function aiScoreOne(button) {
 let bulkTask = ScoreQueue.normalizeTask(null);
 let lastBulkDone = -1;
 
+// ---- 批量沟通（B 档）----
+// 用户勾选若干岗位 → 扩展逐条打开、填话术，发送永远是用户按 Enter。
+// 勾选集合只存内存：刷新页面就清空，避免"看不见的残留选择"被误投。
+const picked = new Set();
+// 最近一次确认面板的预演结果（哪些会被跳过、今日还剩多少额度）
+let applyPreview = null;
+// 当前的沟通任务，由 storage 变化驱动刷新
+let applyTask = ApplyQueue.normalizeTask(null);
+
 /** 本地数一遍「还没 AI 精判、且规则分够格」的条数。不改存储，只为了让确认面板有个准数 */
 function estimatePending(scope) {
   if (!profile || !(profile.titles || []).length) return 0;
@@ -935,8 +944,14 @@ function rowHtml(job) {
   const id = escapeAttr(job.id || '');
   const salaryBadge = job.salaryStatus === 'invalid' ? ' <span class="tag warn">异常</span>' : '';
 
-  const activeClass = activeDetailId && String(job.id) === activeDetailId ? ' class="detail-active"' : '';
-  return `<tr data-row="${id}"${activeClass} title="点击在侧边栏查看岗位详情">
+  const isPicked = picked.has(String(job.id));
+  // 两个状态可能同时存在，必须拼成一个 class 属性，写两个 class= 后者会把前者吃掉
+  const rowClass = [
+    activeDetailId && String(job.id) === activeDetailId ? 'detail-active' : '',
+    isPicked ? 'picked' : ''
+  ].filter(Boolean).join(' ');
+  return `<tr data-row="${id}"${rowClass ? ` class="${rowClass}"` : ''} title="点击在侧边栏查看岗位详情">
+    <td class="pick"><input type="checkbox" data-pick="${id}"${isPicked ? ' checked' : ''} aria-label="选择这条岗位"></td>
     <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
     ${scoreCellHtml(job)}
@@ -1011,18 +1026,21 @@ function render() {
 
   const body = rows.map(rowHtml).join('');
 
-  const head = COLUMNS.map(([key, label]) => {
-    if (!key) return '<th></th>';
+  const head = COLUMNS.map(([key, label]) => {    if (!key) return '<th></th>';
     const active = sortKey === key;
     const arrow = active ? `<span class="arrow">${sortDir === 'desc' ? '↓' : '↑'}</span>` : '';
     const tip = active ? '再点切换升降序，第三次恢复采集顺序' : '点击排序';
     return `<th class="sortable${active ? ' active' : ''}" data-key="${key}" title="${tip}">${label}${arrow}</th>`;
   }).join('');
 
+  const allPicked = rows.length > 0 && rows.every((job) => picked.has(String(job.id)));
   wrap.innerHTML = `<table>
-    <thead><tr>${head}</tr></thead>
+    <thead><tr><th class="pick"><input type="checkbox" id="pickAll"${allPicked ? ' checked' : ''} aria-label="全选当前列表"></th>${head}</tr></thead>
     <tbody>${body}</tbody>
   </table>${loaderHtml(shown, rows.length)}`;
+
+  // 勾选数量直接写在按钮上，用户不用数
+  syncApplyButton();
 
   fillViewport();
 }
@@ -1191,6 +1209,179 @@ async function greetJob(button) {
     toast('打开失败：' + ((error && error.message) || error));
   } finally {
     button.disabled = false;
+  }
+}
+
+// ---- 批量沟通（B 档）----
+
+function syncApplyButton() {
+  const btn = $('btnApply');
+  if (!btn) return;
+  const n = picked.size;
+  btn.disabled = n === 0;
+  btn.textContent = n === 0 ? '批量沟通' : `批量沟通（${n}）`;
+  btn.title = n === 0
+    ? '先勾选岗位。扩展只负责打开页面和填好话术，发送由你按 Enter'
+    : `逐条打开这 ${n} 个岗位并填好话术，每条都需要你按 Enter 发送`;
+}
+
+function togglePick(id, on) {
+  const key = String(id || '');
+  if (!key) return;
+  if (on) picked.add(key);
+  else picked.delete(key);
+  render();
+}
+
+async function openApplyConfirm() {
+  if (picked.size === 0) return toast('先勾选要沟通的岗位');
+  try {
+    const preview = await chrome.runtime.sendMessage({ action: 'applyPreview', ids: Array.from(picked) });
+    if (!preview || !preview.success) return toast((preview && preview.reason) || '读取失败');
+    if (preview.running) return toast('已有批量沟通在进行中，先在上方结束它');
+
+    applyPreview = preview;
+    const box = $('applyConfirm');
+    box.hidden = false;
+    $('applyConfirmTitle').textContent = `批量沟通 · 已勾选 ${picked.size} 个岗位`;
+
+    const skipList = preview.skipped.slice(0, 4).map((item) => {
+      const label = SKIP_REASON[item.reason] || item.reason;
+      const name = item.company || item.title || item.id || '（无标题）';
+      return `<div>· ${escapeHtml(name)}（${escapeHtml(label)}）</div>`;
+    });
+    if (preview.skipped.length > 4) skipList.push(`<div>· 另有 ${preview.skipped.length - 4} 条被跳过</div>`);
+
+    $('applyConfirmMeta').textContent =
+      `实际待处理 ${preview.queue.length} 条 · 今日剩余额度 ${preview.quota.left}/${preview.quota.limit}`;
+
+    const notes = [];
+    if (skipList.length) notes.push(`<div>已自动跳过 ${preview.skipped.length} 条：</div>${skipList.join('')}`);
+    notes.push('<div>每一页都会打开岗位详情并填好话术，<b>发送要你自己按 Enter</b>。</div>');
+    notes.push(
+      preview.quota.left < preview.queue.length
+        ? `<div class="warn">今日额度只够 ${preview.quota.left} 条，超出部分会停在上限处。</div>`
+        : '<div>单条约 5–10 秒。中途可随时「暂停」或「放弃」。</div>'
+    );
+    $('applyConfirmNote').innerHTML = notes.join('');
+
+    const startBtn = $('applyStart');
+    startBtn.textContent = `开始（${preview.queue.length} 条）`;
+    startBtn.disabled = preview.queue.length === 0;
+    if (preview.queue.length === 0) {
+      $('applyConfirmNote').innerHTML += '<div class="warn">勾选的岗位都已被跳过，没有可处理的项。</div>';
+    }
+  } catch (error) {
+    toast('准备失败：' + ((error && error.message) || error));
+  }
+}
+
+const SKIP_REASON = {
+  'dup-company': '今天已沟通过这家',
+  already: '这个岗位联系过',
+  closed: '岗位已关闭',
+  'no-url': '缺岗位链接',
+  'no-id': '记录不完整'
+};
+
+async function startApply() {
+  if (!applyPreview || applyPreview.queue.length === 0) return toast('没有可处理的岗位');
+  const btn = $('applyStart');
+  btn.disabled = true;
+  try {
+    const stored = await chrome.storage.local.get(['greetTemplate']);
+    const template = typeof stored.greetTemplate === 'string' ? stored.greetTemplate : '';
+    const byId = jobs.reduce((acc, job) => {
+      acc[String(job.id)] = job;
+      return acc;
+    }, {});
+
+    const items = applyPreview.queue.map((entry) => ({
+      id: entry.id,
+      url: entry.url,
+      company: entry.company,
+      title: entry.title,
+      // 话术在页面侧生成：Greet 依赖画像与模板，后台不重复实现一份
+      text: Greet.buildMessage(byId[entry.id] || entry, profile, template)
+    }));
+
+    // 队列标签页要开在当前窗口，否则无痕里会开到普通窗口去
+    let windowId = null;
+    try {
+      const win = await chrome.windows.getCurrent();
+      windowId = win && win.id;
+    } catch (error) {
+      windowId = null;
+    }
+
+    const reply = await chrome.runtime.sendMessage({ action: 'applyStart', items: items, windowId: windowId });
+    if (!reply || !reply.success) {
+      btn.disabled = false;
+      return toast((reply && reply.reason) || '启动失败');
+    }
+    $('applyConfirm').hidden = true;
+    picked.clear();
+    render();
+    await refreshApplyState();
+    toast('已开始，按提示逐条发送');
+  } catch (error) {
+    btn.disabled = false;
+    toast('启动失败：' + ((error && error.message) || error));
+  }
+}
+
+function exportApplyList() {
+  if (!applyPreview) return;
+  const lines = ['岗位,公司,链接,状态'];
+  applyPreview.queue.forEach((item) => {
+    lines.push([item.title, item.company, item.url, '待沟通'].map((v) => `"${String(v || '').replace(/"/g, '""')}"`).join(','));
+  });
+  applyPreview.skipped.forEach((item) => {
+    lines.push([item.title || '', item.company || '', '', SKIP_REASON[item.reason] || item.reason]
+      .map((v) => `"${String(v || '').replace(/"/g, '""')}"`).join(','));
+  });
+  download('\uFEFF' + lines.join('\r\n'), `待沟通清单_${stamp()}.csv`, 'text/csv;charset=utf-8');
+}
+
+function paintApply(task) {
+  applyTask = ApplyQueue.normalizeTask(task);
+  const box = $('applyBox');
+  if (!box) return;
+  const t = applyTask;
+
+  if (!t.id || t.status === 'idle') {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const s = ApplyQueue.summarize(t);
+
+  const running = t.status === 'waiting' || t.status === 'running';
+  $('applyTitle').textContent = t.status === 'done' ? '批量沟通已完成' : '批量沟通';
+  $('applyMeta').textContent = `${s.done}/${s.total} · 已发送 ${s.greeted} · 跳过 ${s.skipped} · 失败 ${s.failed}`;
+  $('applyFill').style.width = s.percent + '%';
+  $('applyTrack').classList.toggle('paused', t.status === 'paused');
+
+  $('applyPause').hidden = !running;
+  $('applyResume').hidden = t.status !== 'paused';
+  $('applyAbort').hidden = t.status === 'done';
+
+  const notes = [];
+  if (t.status === 'waiting') notes.push('<div>当前页已填好话术，<b>按 Enter 发送</b>后会自动跳下一条。</div>');
+  else if (t.status === 'paused') notes.push(`<div class="warn">已暂停：${escapeHtml(t.pauseReason || '未知原因')}</div>`);
+  else if (t.status === 'done') notes.push(`<div>本轮结束：发送 ${s.greeted} 条，跳过 ${s.skipped} 条，失败 ${s.failed} 条。</div>`);
+
+  const failedIds = Object.keys(t.result).filter((id) => t.result[id].status === 'failed');
+  if (failedIds.length) notes.push(`<div>有 ${failedIds.length} 条没成功，可单独重试或稍后再说。</div>`);
+  $('applyNote').innerHTML = notes.join('');
+}
+
+async function refreshApplyState() {
+  try {
+    const reply = await chrome.runtime.sendMessage({ action: 'applyStatus' });
+    if (reply && reply.success) paintApply(reply.task);
+  } catch (error) {
+    // 后台没起来就保持原样
   }
 }
 
@@ -1467,6 +1658,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   loadJobs().catch((error) => toast('读取失败：' + ((error && error.message) || error)));
+  // 上次没跑完的批量沟通会在这里恢复成可见的进度条
+  refreshApplyState();
   // 上次没跑完的任务（可能浏览器重开过）在这里接着显示进度
   syncBulk();
   loadProviderMeta();
@@ -1510,6 +1703,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const moreButton = event.target.closest('#loadMoreBtn');
     if (moreButton) return loadMore();
+
+    // 勾选：不能冒泡到行上，否则勾一条就把侧边栏详情也打开了
+    const pickAll = event.target.closest('#pickAll');
+    if (pickAll) {
+      const rows = filtered.slice(0, loaded);
+      const on = event.target.checked;
+      rows.forEach((job) => {
+        if (on) picked.add(String(job.id));
+        else picked.delete(String(job.id));
+      });
+      return render();
+    }
+    const pickBox = event.target.closest('input[data-pick]');
+    if (pickBox) return togglePick(event.target.dataset.pick, event.target.checked);
 
     // AI 单条精判：按钮自己处理，不冒泡到行去开详情
     const aiTrigger = event.target.closest('button[data-ai]');
@@ -1562,8 +1769,55 @@ document.addEventListener('DOMContentLoaded', () => {
   $('btnDiag').addEventListener('click', runDiagnostics);
 
   // ---- 批量 AI 打分 ----
-  $('btnBulkScore').addEventListener('click', async () => {
-    const box = $('bulkBox');
+  // ---- 批量沟通 ----
+  $('btnApply').addEventListener('click', openApplyConfirm);
+  $('applyCancel').addEventListener('click', () => {
+    $('applyConfirm').hidden = true;
+  });
+  $('applyExportList').addEventListener('click', exportApplyList);
+  $('applyStart').addEventListener('click', startApply);
+
+  $('applyPause').addEventListener('click', async () => {
+    const reply = await chrome.runtime.sendMessage({ action: 'applyPause' });
+    paintApply(reply && reply.task);
+    toast('已暂停，回数据页可以继续');
+  });
+
+  $('applyResume').addEventListener('click', async () => {
+    let windowId = null;
+    try {
+      const win = await chrome.windows.getCurrent();
+      windowId = win && win.id;
+    } catch (error) {
+      windowId = null;
+    }
+    const reply = await chrome.runtime.sendMessage({ action: 'applyResume', windowId: windowId });
+    if (!reply || !reply.success) return toast((reply && reply.reason) || '继续失败');
+    paintApply(reply.task);
+  });
+
+  // 放弃会让已发出去的记录留在 greeted 里，用于"别重复骚扰同一家"，
+  // 所以这里不是清空数据，只是结束本轮的排队
+  $('applyAbort').addEventListener('click', () => {
+    armTwoClick($('applyAbort'), '放弃', '确认放弃？', async () => {
+      const reply = await chrome.runtime.sendMessage({ action: 'applyReset' });
+      paintApply(reply && reply.task);
+      resetTwoClick($('applyAbort'), '放弃');
+      toast('已放弃本轮');
+    });
+  });
+
+  // 后台每推进一条都会写 applyTask，页面靠这个即时刷新，不需要轮询
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.applyTask) paintApply(changes.applyTask.newValue);
+    if (changes.greeted) {
+      greetedMap = changes.greeted.newValue && typeof changes.greeted.newValue === 'object' ? changes.greeted.newValue : {};
+      render();
+    }
+  });
+
+  $('btnBulkScore').addEventListener('click', async () => {    const box = $('bulkBox');
     box.dataset.open = '1';
     await syncBulk();
     // 任务是 idle 且一条都不需要打分时，直接把原因说清楚，别让人对着禁用按钮发愣

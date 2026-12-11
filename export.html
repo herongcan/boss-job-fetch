@@ -272,6 +272,11 @@
       stroke-linejoin: round;
     }
     .icon-act + .icon-act { margin-left: 8px; }
+    /* 多选列：只占一个勾选框的宽度，不能挤掉职位列 */
+    th.pick, td.pick { width: 34px; padding-left: 4px; padding-right: 0; text-align: center; }
+    th.pick input, td.pick input { width: 15px; height: 15px; margin: 0; cursor: pointer; accent-color: var(--brand); }
+    /* 选中行靠左侧一道品牌色竖条标识，比整行染色更低调，也不会和悬停样式打架 */
+    tr.picked td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
     .icon-act:disabled { opacity: .4; cursor: progress; }
     .icon-act:hover { border-color: var(--brand); color: var(--brand-fg); background: var(--brand-tint-hover); }
     .icon-act.del:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
@@ -402,6 +407,7 @@
     </div>
 
     <div class="actions">
+      <button class="primary" id="btnApply" type="button" disabled title="勾选岗位后可用：逐条打开岗位页并填好话术，发送仍由你按 Enter">批量沟通</button>
       <button class="primary" id="btnBulkScore" type="button" title="用你自己的 API Key 批量精判岗位（只对规则分达标的跑，省费用）">AI 批量打分</button>
       <button class="primary" id="btnJson">下载 JSON</button>
       <button class="primary" id="btnCsv">下载 CSV（Excel）</button>
@@ -412,6 +418,33 @@
       <button class="ghost" id="btnPurge">清理已关闭</button>
       <button class="ghost" id="btnReload">刷新</button>
       <button class="danger" id="btnClear">清空数据</button>
+    </div>
+
+    <div class="bulk" id="applyConfirm" hidden>
+      <div class="bulk-head">
+        <span class="bulk-title" id="applyConfirmTitle">批量沟通</span>
+        <span class="bulk-meta" id="applyConfirmMeta"></span>
+        <div class="bulk-actions">
+          <button class="primary" id="applyStart" type="button">开始</button>
+          <button class="ghost" id="applyExportList" type="button">只导出清单</button>
+          <button class="ghost" id="applyCancel" type="button">取消</button>
+        </div>
+      </div>
+      <div class="bulk-note" id="applyConfirmNote"></div>
+    </div>
+
+    <div class="bulk" id="applyBox" hidden>
+      <div class="bulk-head">
+        <span class="bulk-title" id="applyTitle">批量沟通</span>
+        <span class="bulk-meta" id="applyMeta"></span>
+        <div class="bulk-actions">
+          <button class="ghost" id="applyPause" type="button">暂停</button>
+          <button class="ghost" id="applyResume" type="button" hidden>继续</button>
+          <button class="ghost" id="applyAbort" type="button">放弃</button>
+        </div>
+      </div>
+      <div class="bulk-track" id="applyTrack"><div class="bulk-fill" id="applyFill"></div></div>
+      <div class="bulk-note" id="applyNote"></div>
     </div>
 
     <div class="bulk" id="restoreBox" hidden>
@@ -475,6 +508,7 @@
   <script src="score-queue.js"></script>
   <script src="greet.js"></script>
   <script src="backup.js"></script>
+  <script src="apply-queue.js"></script>
   <script src="open-tab.js"></script>
   <script src="export.js"></script>
 </body>

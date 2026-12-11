@@ -727,6 +727,156 @@
     return host;
   }
 
+  // ---- 批量沟通（B 档）----
+  // 单条打招呼与批量共用同一条执行路径，差别只有两点：批量时页面顶部有一条
+  // 进度条，并且要把结果回报给后台，好让游标往前走。
+
+  function reportGreet(payload) {
+    try {
+      const sent = chrome.runtime.sendMessage(Object.assign({ action: 'greetResult' }, payload));
+      if (sent && sent.catch) sent.catch(() => {});
+    } catch (error) {
+      // 后台不在也无所谓，页面上的提示照样有用
+    }
+  }
+
+  function batchBanner(batch, jobId) {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const bar = document.createElement('div');
+    bar.style.cssText =
+      'display:flex;align-items:center;gap:12px;padding:9px 14px;background:#14181c;color:#fff;' +
+      'font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;' +
+      'box-shadow:0 2px 12px rgba(0,0,0,.45)';
+
+    const label = document.createElement('div');
+    label.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    const company = batch.company || '未知公司';
+    const title = batch.title || '';
+    label.textContent = '第 ' + batch.index + '/' + batch.total + ' 条 · ' + company + (title ? ' · ' + title : '');
+
+    const tools = document.createElement('div');
+    tools.style.cssText = 'display:flex;gap:8px;flex:none';
+
+    const mk = (text, color, onClick) => {
+      const btn = document.createElement('button');
+      btn.textContent = text;
+      btn.style.cssText =
+        'padding:4px 10px;border:1px solid ' + color + ';border-radius:6px;background:transparent;' +
+        'color:' + color + ';font:12px inherit;cursor:pointer';
+      btn.addEventListener('click', onClick);
+      return btn;
+    };
+
+    const skip = mk('跳过这条', '#ffb454', () => {
+      label.textContent = '已跳过，正在切下一条…';
+      reportGreet({ jobId: jobId, status: 'skipped', reason: 'manual', taskId: batch.taskId });
+    });
+    const pause = mk('暂停', '#8b98a5', () => {
+      label.textContent = '已暂停。回数据页可以继续。';
+      reportGreet({ jobId: jobId, status: 'paused', reason: 'manual', taskId: batch.taskId });
+    });
+    const stop = mk('结束', '#ff6b6b', () => {
+      label.textContent = '已结束本轮。';
+      reportGreet({ jobId: jobId, status: 'stopped', reason: 'manual', taskId: batch.taskId });
+    });
+
+    tools.appendChild(skip);
+    tools.appendChild(pause);
+    tools.appendChild(stop);
+    bar.appendChild(label);
+    bar.appendChild(tools);
+    shadow.appendChild(bar);
+    document.documentElement.appendChild(host);
+    return host;
+  }
+
+  // 两个按钮的提示框：不确定的时候必须让用户裁决，不能替用户猜
+  function overlayAsk(title, detail, choices) {
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const wrap = document.createElement('div');
+    wrap.style.cssText =
+      'position:fixed;right:20px;bottom:20px;z-index:2147483647;background:#1f1f1f;color:#fff;' +
+      'padding:14px 16px;border-radius:10px;max-width:320px;box-shadow:0 6px 24px rgba(0,0,0,.35)';
+    const head = document.createElement('div');
+    head.style.cssText = 'font-weight:600;margin-bottom:4px;color:#ffb454';
+    head.textContent = title;
+    const body = document.createElement('div');
+    body.style.cssText = 'color:#d0d7de;word-break:break-word';
+    body.textContent = detail;
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;margin-top:10px';
+    (choices || []).forEach((choice) => {
+      const btn = document.createElement('button');
+      btn.textContent = choice.label;
+      btn.style.cssText =
+        'padding:6px 12px;border:1px solid #00b38a;border-radius:6px;background:transparent;' +
+        'color:#2ed8b6;font:12px inherit;cursor:pointer';
+      btn.addEventListener('click', () => {
+        host.remove();
+        if (choice.cb) choice.cb();
+      });
+      row.appendChild(btn);
+    });
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+    wrap.appendChild(row);
+    shadow.appendChild(wrap);
+    document.documentElement.appendChild(host);
+    return host;
+  }
+
+  /**
+   * 等用户把话发出去，再判定结果。
+   * 沟通不幂等：记错成"已发"用户会以为投过了，记错成"没发"会导致重复骚扰，
+   * 所以输入框没清空时不猜，直接问人。
+   */
+  function watchSend(editor, sendBtn, onDone) {
+    let settled = false;
+    const finish = (status, reason) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('click', onClick, true);
+      onDone(status, reason);
+    };
+
+    const askUser = () => {
+      overlayAsk('没检测到发送成功', '这条消息实际发出去了吗？', [
+        { label: '发出去了', cb: () => finish('greeted', 'manual-confirm') },
+        { label: '没反应', cb: () => finish('failed', 'uncertain') }
+      ]);
+      // 15 秒不回应按"没发出"算，否则整条队列会卡在这一页
+      setTimeout(() => finish('failed', 'uncertain-timeout'), 15000);
+    };
+
+    const afterAction = () => {
+      // 发送有网络延迟，1.2 秒后再看输入框有没有被清空
+      setTimeout(() => {
+        const left = String(editor.value || '').trim() || (editor.textContent || '').trim();
+        if (!left) return finish('greeted', '');
+        askUser();
+      }, 1200);
+    };
+
+    const onKey = (event) => {
+      if (event.key !== 'Enter' || event.shiftKey) return;
+      if (event.target !== editor && !editor.contains(event.target)) return;
+      afterAction();
+    };
+
+    const onClick = (event) => {
+      if (!sendBtn) return;
+      if (event.target !== sendBtn && !sendBtn.contains(event.target)) return;
+      afterAction();
+    };
+
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('click', onClick, true);
+  }
+
   function currentJobId() {
     const matched = location.pathname.match(/job_detail\/([^/.?]+)/);
     return matched ? matched[1] : '';
@@ -772,19 +922,28 @@
     }
     if (!task) return;
 
+    // 批量任务会带 batch 元信息：用它画顶部进度条，并把结果回报给后台推进游标
+    const batch = task.batch && typeof task.batch === 'object' ? task.batch : null;
+    const jobId = batch ? String(batch.jobId || id) : '';
+    if (batch) batchBanner(batch, jobId);
+
     const button = await waitFor(findChatButton, 10000);
     if (!button) {
-      return overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
+      overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
         copyText(task.text)
       );
+      if (batch) reportGreet({ jobId: jobId, status: 'failed', reason: 'no-button', taskId: batch.taskId });
+      return;
     }
     button.click();
 
     const editor = await waitFor(findEditor, 10000);
     if (!editor) {
-      return overlay('warn', '聊天框没打开', '可能被安全验证拦了，或新版把聊天开在了新标签页。话术已复制。', '复制话术', () =>
+      overlay('warn', '聊天框没打开', '可能被安全验证拦了，或新版把聊天开在了新标签页。话术已复制。', '复制话术', () =>
         copyText(task.text)
       );
+      if (batch) reportGreet({ jobId: jobId, status: 'failed', reason: 'no-editor', taskId: batch.taskId });
+      return;
     }
 
     fillEditor(editor, task.text);
@@ -796,6 +955,12 @@
       send ? '检查一下措辞，按 Enter 或点绿色高亮的发送键。' : '检查一下措辞，按 Enter 发送。',
       ''
     );
+
+    if (batch) {
+      watchSend(editor, send, (status, reason) => {
+        reportGreet({ jobId: jobId, status: status, reason: reason || '', taskId: batch.taskId });
+      });
+    }
   }
 
   function copyText(text) {
