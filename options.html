@@ -222,6 +222,28 @@
     .ai-foot { display: flex; align-items: center; gap: 14px; margin-top: 16px; flex-wrap: wrap; }
     .hint.ok { color: var(--brand-fg); }
 
+    /* 话术模板：textarea 和 input 共用一套边框/焦点语言，只是允许换行 */
+    textarea {
+      width: 100%; min-height: 74px; padding: 9px 11px;
+      border: 1px solid var(--line); border-radius: 7px;
+      background: var(--card); color: var(--fg);
+      font: inherit; font-size: 13px; line-height: 1.7;
+      resize: vertical; outline: none;
+      transition: border-color .15s;
+    }
+    textarea:focus { border-color: var(--brand); }
+    .greet-preview {
+      margin-top: 14px; padding: 11px 13px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--line-soft);
+    }
+    .greet-preview .lbl { display: block; margin-bottom: 5px; }
+    .greet-preview div { font-size: 13px; line-height: 1.75; color: var(--fg); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+      background: var(--tag-bg); color: var(--tag-fg);
+      padding: 1px 4px; border-radius: 4px;
+    }
+
     /* bottom 要让开底部粘性保存条（约 60px），28px 会压住 saveState 文案 */
     .toast {
       position: fixed; left: 50%; bottom: 88px; transform: translateX(-50%);
@@ -357,6 +379,27 @@
           </div>
         </section>
 
+        <section class="card" id="greetCard">
+          <div class="card-head">
+            <h2>打招呼话术</h2>
+            <span class="counter">发送仍由你操作</span>
+          </div>
+          <label class="field wide">
+            <span class="lbl">话术模板</span>
+            <textarea id="fGreetTemplate" rows="3" autocomplete="off"
+              placeholder="您好，看到贵司在招「{title}」，{intro}{skillLine}和岗位要求比较对口，方便聊聊吗？"></textarea>
+          </label>
+          <p class="hint" style="margin:10px 0 0">
+            可用变量：<code>{title}</code> 岗位名 · <code>{company}</code> 公司 · <code>{myTitle}</code> 你的方向 ·
+            <code>{years}</code> 年限 · <code>{skills}</code> 技能 · <code>{intro}</code> 年限整句 ·
+            <code>{skillLine}</code> 技能整句。留空用内置模板。
+          </p>
+          <div class="greet-preview">
+            <span class="lbl">预览 · 拿一条示例岗位渲染</span>
+            <div id="greetPreview"></div>
+          </div>
+        </section>
+
         <div class="savebar">
           <span class="save-state" id="saveState">画像改动后需要重新打分</span>
           <button class="btn-primary" id="saveBtn" type="button">保存画像</button>
@@ -367,6 +410,7 @@
 
   <div class="toast" id="toast"></div>
   <script src="provider.js"></script>
+  <script src="greet.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

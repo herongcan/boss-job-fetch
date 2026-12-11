@@ -191,6 +191,18 @@ let providerMeta = null;
 // 但只有点确认才真正写 storage——选错文件不该有任何副作用。
 let pendingBackup = null;
 
+// 打过招呼的岗位（jobId → 时间戳）。只用来把图标标成已联系，不参与打分。
+let greetedMap = {};
+
+async function loadGreeted() {
+  try {
+    const data = await chrome.storage.local.get('greeted');
+    greetedMap = data.greeted && typeof data.greeted === 'object' ? data.greeted : {};
+  } catch (error) {
+    greetedMap = {};
+  }
+}
+
 function scoreOf(job) {
   if (!job || job.id == null) return null;
   return scores[String(job.id)] || null;
@@ -592,6 +604,7 @@ function structureLocal(job) {
 
 async function loadJobs() {
   try {
+    await loadGreeted();
     const response = await chrome.runtime.sendMessage({ action: 'getJobs' });
     if (response && response.success && Array.isArray(response.jobs)) {
       jobs = response.jobs;
@@ -640,6 +653,10 @@ const ICON_AI =
   '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
   '<path d="M11 3.5l1.7 4.6 4.6 1.7-4.6 1.7L11 16.1 9.3 11.5 4.7 9.8l4.6-1.7z"/>' +
   '<path d="M17.8 15l.7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7z"/></svg>';
+// 打招呼用对话气泡：这个动作的本质是「开一个对话」，不是「投递」
+const ICON_GREET =
+  '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<path d="M20.2 11.6a7.6 7.6 0 0 1-11 6.8l-4.4 1.2 1.2-4.3A7.6 7.6 0 1 1 20.2 11.6z"/></svg>';
 
 // 契合度单元格。
 // 未评分显示「—」而不是 0：0 分是「算过且很差」，— 是「还没算」，两者不能混。
@@ -920,6 +937,9 @@ function rowHtml(job) {
     <td class="dim len">${desc}</td>
     <td>${source}</td>
     <td class="act">
+      <button class="icon-act greet${greetedMap[id] ? ' done' : ''}" data-greet="${id}" title="${
+        greetedMap[id] ? '已联系过，再点会重新打开岗位页' : '打开岗位页并把打招呼话术填好（发送仍由你操作）'
+      }" aria-label="打招呼">${ICON_GREET}</button>
       <button class="icon-act" data-ai="${id}" title="用 AI 精判这一条（消耗你自己的 key）" aria-label="用 AI 精判这一条">${ICON_AI}</button>
       <button class="icon-act" data-copy="${id}" title="复制这条岗位的 JSON" aria-label="复制这条岗位的 JSON">${ICON_COPY}</button>
       <button class="icon-act del" data-del="${id}" title="从本地删除这条记录" aria-label="删除这条记录">${ICON_TRASH}</button>
@@ -1119,6 +1139,47 @@ function runDiagnostics() {
   }
 
   body.innerHTML = parts.join('');
+}
+
+// ---- 打招呼：开页面 + 填话术，发送交给用户 ----
+// 为什么不做一键自动发送：主动联系是 BOSS 风控里权重最高的信号。
+// 2026-12-11 那次 24 小时限制就是这类行为的后果——脚本化发送一旦被识别，
+// 处罚是阶梯升级的。留一步人工确认，既避开这个特征，也避免把话说错人。
+
+async function greetJob(button) {
+  const id = button.dataset.greet;
+  const job = jobs.find((item) => String(item.id) === id);
+  if (!job) return toast('记录已不存在，请刷新后重试');
+  if (!job.url) return toast('这条记录没有岗位链接，无法打开');
+
+  button.disabled = true;
+  try {
+    const stored = await chrome.storage.local.get(['greetTemplate', 'greetTasks']);
+    const template = typeof stored.greetTemplate === 'string' ? stored.greetTemplate : '';
+    const text = Greet.buildMessage(job, profile, template);
+
+    const now = Date.now();
+    const tasks = stored.greetTasks && typeof stored.greetTasks === 'object' ? stored.greetTasks : {};
+    for (const key of Object.keys(tasks)) {
+      if (!tasks[key] || now - (tasks[key].at || 0) > 5 * 60 * 1000) delete tasks[key];
+    }
+    tasks[id] = { text: text, at: now };
+    const greeted = Object.assign({}, greetedMap, { [id]: now });
+
+    // 先落 storage 再开标签页。反过来的话页面可能比任务先到，那一趟就白开了。
+    await chrome.storage.local.set({ greetTasks: tasks, greeted: greeted });
+
+    greetedMap = greeted;
+    button.classList.add('done');
+    button.title = '已联系过，再点会重新打开岗位页';
+
+    await chrome.tabs.create({ url: job.url, active: true });
+    toast('已打开岗位页，话术会自动填进聊天框，按 Enter 发送');
+  } catch (error) {
+    toast('打开失败：' + ((error && error.message) || error));
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ---- 备份与恢复 ----
@@ -1439,6 +1500,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // AI 单条精判：按钮自己处理，不冒泡到行去开详情
     const aiTrigger = event.target.closest('button[data-ai]');
     if (aiTrigger) return aiScoreOne(aiTrigger);
+
+    // 打招呼：开岗位页并填话术（不发送），同样不冒泡到行
+    const greetTrigger = event.target.closest('button[data-greet]');
+    if (greetTrigger) return greetJob(greetTrigger);
 
     // 复制单条 JSON：图标按钮自己处理，不会冒泡到行去开详情
     const copyTrigger = event.target.closest('button[data-copy]');

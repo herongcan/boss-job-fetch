@@ -304,7 +304,9 @@ async function save() {
 
   await chrome.storage.local.set({
     [PROFILE_KEY]: profile,
-    [VERSION_KEY]: version
+    [VERSION_KEY]: version,
+    // 话术模板单独存：改它不该让已有分数作废，所以不参与版本号计算
+    greetTemplate: ($('fGreetTemplate').value || '').trim()
   });
 
   state.version = version;
@@ -430,9 +432,11 @@ async function saveProviderAndTest() {
 /* ---------------- 初始化 ---------------- */
 
 async function load() {
-  const stored = await chrome.storage.local.get([PROFILE_KEY, VERSION_KEY]);
+  const stored = await chrome.storage.local.get([PROFILE_KEY, VERSION_KEY, 'greetTemplate']);
   const profile = stored[PROFILE_KEY] || null;
   state.version = Number(stored[VERSION_KEY]) || 0;
+  // 空串表示用内置模板，所以不做默认值回填——回填了用户就改不回默认了
+  $('fGreetTemplate').value = typeof stored.greetTemplate === 'string' ? stored.greetTemplate : '';
 
   if (profile) {
     $('fTitles').value = (profile.titles || []).join(', ');
@@ -450,8 +454,24 @@ async function load() {
   renderTags('skill');
   renderTags('exclude');
   renderSuggests();
+  renderGreetPreview(profile);
   state.dirty = false;
   paintState(profile ? 'loaded' : 'empty');
+}
+
+// 预览用一条示例岗位：变量填进去长什么样，得当场看得见，
+// 否则用户不知道 {skillLine} 会渲染成「技术栈以 … 为主，」还是别的什么。
+const SAMPLE_JOB = {
+  title: 'Java 后端开发工程师',
+  company: '某科技',
+  skills: ['Spring Boot', 'MySQL', 'Redis']
+};
+
+function renderGreetPreview(profile) {
+  const node = $('greetPreview');
+  if (!node || typeof Greet === 'undefined') return;
+  const template = ($('fGreetTemplate').value || '').trim();
+  node.textContent = Greet.buildMessage(SAMPLE_JOB, profile || readForm(), template);
 }
 
 function init() {
@@ -463,6 +483,7 @@ function init() {
   $('saveBtn').addEventListener('click', save);
 
   $('aiTestBtn').addEventListener('click', saveProviderAndTest);
+  $('fGreetTemplate').addEventListener('input', () => renderGreetPreview());
   $('fPreset').addEventListener('change', () => {
     const preset = Provider.presetById($('fPreset').value);
     if (!preset) return;

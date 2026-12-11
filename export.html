@@ -275,6 +275,8 @@
     .icon-act:disabled { opacity: .4; cursor: progress; }
     .icon-act:hover { border-color: var(--brand); color: var(--brand-fg); background: var(--brand-tint-hover); }
     .icon-act.del:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
+    /* 打过招呼的岗位：图标转品牌色，扫一眼就知道哪些已经联系过 */
+    .icon-act.greet.done { color: var(--brand-fg); border-color: var(--brand); background: var(--brand-tint); }
     /* 二次确认只换配色不换尺寸：一旦展开成文字会把整列撑宽，表格会抖一下 */
     .icon-act.confirming,
     .icon-act.confirming:hover {
@@ -471,6 +473,7 @@
   <script src="score-rules.js"></script>
   <script src="score-ai.js"></script>
   <script src="score-queue.js"></script>
+  <script src="greet.js"></script>
   <script src="backup.js"></script>
   <script src="export.js"></script>
 </body>

@@ -562,6 +562,257 @@
     }
   }
 
+  // ---------------- 打招呼：只把话术填进去，发送交给用户 ----------------
+
+  // 选择器会随 BOSS 改版失效，所以每处都给多候选 + 文本兜底。
+  // 全线失败时把话术放进浮层让用户自己复制——功能降级，但不白跑一趟。
+  const CHAT_BTN_TEXT = ['立即沟通', '继续沟通', '打招呼'];
+  const CHAT_BTN_SELECTOR = [
+    '.btn-startchat',
+    'a.op-btn-chat',
+    '.op-btn-chat',
+    '.job-op .btn-primary',
+    '.job-banner .btn',
+    '.info-primary .btn'
+  ];
+  const EDITOR_SELECTOR = [
+    '.chat-input [contenteditable="true"]',
+    '.dialog-container [contenteditable="true"]',
+    '.chat-editor [contenteditable="true"]',
+    '.edit-area [contenteditable="true"]',
+    '#chat-input'
+  ];
+  const SEND_SELECTOR = ['.send-message', '.btn-send', '.chat-op .btn-sure', '.chat-input .btn'];
+
+  function visible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    return getComputedStyle(el).visibility !== 'hidden';
+  }
+
+  function findChatButton() {
+    for (const selector of CHAT_BTN_SELECTOR) {
+      const el = document.querySelector(selector);
+      if (visible(el)) return el;
+    }
+    // 文本兜底：BOSS 换 class 的概率远高于换文案
+    const candidates = document.querySelectorAll('a, button, div[role="button"], span[class*="btn"]');
+    for (const el of candidates) {
+      const text = (el.textContent || '').trim();
+      if (!text || text.length > 8) continue;
+      if (!CHAT_BTN_TEXT.some((word) => text === word || text.indexOf(word) === 0)) continue;
+      if (visible(el)) return el;
+    }
+    return null;
+  }
+
+  function findEditor() {
+    for (const selector of EDITOR_SELECTOR) {
+      const el = document.querySelector(selector);
+      if (visible(el)) return el;
+    }
+    // 兜底取最后一个可见的 contenteditable：聊天框通常挂在 DOM 尾部或浮层里
+    const all = Array.from(document.querySelectorAll('[contenteditable="true"]')).filter(visible);
+    return all.length ? all[all.length - 1] : null;
+  }
+
+  function findSendButton() {
+    for (const selector of SEND_SELECTOR) {
+      const el = document.querySelector(selector);
+      if (visible(el)) return el;
+    }
+    for (const el of document.querySelectorAll('button, a, div[class*="send"]')) {
+      if ((el.textContent || '').trim() === '发送' && visible(el)) return el;
+    }
+    return null;
+  }
+
+  function waitFor(fn, timeout) {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const tick = () => {
+        const found = fn();
+        if (found) return resolve(found);
+        if (Date.now() - started > timeout) return resolve(null);
+        setTimeout(tick, 250);
+      };
+      tick();
+    });
+  }
+
+  /**
+   * 往富文本输入框里写字。
+   * BOSS 用的是 contenteditable（类 ProseMirror），直接改 textContent 不会触发框架的
+   * input 事件，发送按钮会一直是灰的。execCommand 走的是浏览器原生输入路径，
+   * 会正常派发 beforeinput/input，所以优先用它。
+   */
+  function fillEditor(editor, text) {
+    try {
+      editor.focus();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } catch (error) {
+      // 选不中就算了，下面还有兜底
+    }
+
+    let inserted = false;
+    try {
+      inserted = document.execCommand('insertText', false, text);
+    } catch (error) {
+      inserted = false;
+    }
+
+    if (!inserted || !(editor.textContent || '').trim()) {
+      editor.textContent = text;
+      try {
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      } catch (error) {
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
+    editor.focus();
+  }
+
+  function highlight(el) {
+    if (!el) return;
+    const outline = el.style.outline;
+    const offset = el.style.outlineOffset;
+    el.style.outline = '3px solid #00b38a';
+    el.style.outlineOffset = '2px';
+    setTimeout(() => {
+      el.style.outline = outline;
+      el.style.outlineOffset = offset;
+    }, 8000);
+  }
+
+  // 浮层用 shadow root，避免和 BOSS 的全局样式互相污染
+  function overlay(tone, title, detail, actionLabel, onAction) {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const wrap = document.createElement('div');
+    wrap.style.cssText =
+      'font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
+      'background:#1f1f1f;color:#fff;padding:14px 16px;border-radius:10px;' +
+      'max-width:320px;box-shadow:0 6px 24px rgba(0,0,0,.35)';
+    const head = document.createElement('div');
+    head.style.cssText = 'font-weight:600;margin-bottom:4px;color:' + (tone === 'warn' ? '#ffb454' : '#2ed8b6');
+    head.textContent = title;
+    const body = document.createElement('div');
+    body.style.cssText = 'color:#d0d7de;word-break:break-word';
+    body.textContent = detail;
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+
+    if (actionLabel) {
+      const btn = document.createElement('button');
+      btn.textContent = actionLabel;
+      btn.style.cssText =
+        'margin-top:10px;padding:6px 12px;border:1px solid #00b38a;border-radius:6px;' +
+        'background:transparent;color:#2ed8b6;font:12px inherit;cursor:pointer';
+      btn.addEventListener('click', () => {
+        if (onAction) onAction();
+        host.remove();
+      });
+      wrap.appendChild(btn);
+    }
+
+    shadow.appendChild(wrap);
+    document.documentElement.appendChild(host);
+    setTimeout(() => host.remove(), actionLabel ? 30000 : 5100);
+    return host;
+  }
+
+  function currentJobId() {
+    const matched = location.pathname.match(/job_detail\/([^/.?]+)/);
+    return matched ? matched[1] : '';
+  }
+
+  /**
+   * 打开详情页后检查有没有待填的话术。
+   * 任务由数据页写进 storage（greetTasks 以 jobId 为键），这里按当前 URL 取自己那条，
+   * 取不到就不动手——避免在用户正常浏览时莫名填字。
+   */
+  async function maybeGreet() {
+    let tasks;
+    try {
+      const stored = await chrome.storage.local.get('greetTasks');
+      tasks = stored && stored.greetTasks && typeof stored.greetTasks === 'object' ? stored.greetTasks : null;
+    } catch (error) {
+      return;
+    }
+    if (!tasks) return;
+
+    // 过期的顺手清掉：5 分钟还没用上的任务，多半是人已经走开了
+    const now = Date.now();
+    let dirty = false;
+    for (const key of Object.keys(tasks)) {
+      if (!tasks[key] || now - (tasks[key].at || 0) > 5 * 60 * 1000) {
+        delete tasks[key];
+        dirty = true;
+      }
+    }
+
+    const id = currentJobId();
+    const task = id ? tasks[id] : null;
+    if (task) {
+      delete tasks[id];
+      dirty = true;
+    }
+    if (dirty) {
+      try {
+        await chrome.storage.local.set({ greetTasks: tasks });
+      } catch (error) {
+        // 清理失败不影响主流程
+      }
+    }
+    if (!task) return;
+
+    const button = await waitFor(findChatButton, 10000);
+    if (!button) {
+      return overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
+        copyText(task.text)
+      );
+    }
+    button.click();
+
+    const editor = await waitFor(findEditor, 10000);
+    if (!editor) {
+      return overlay('warn', '聊天框没打开', '可能被安全验证拦了，或新版把聊天开在了新标签页。话术已复制。', '复制话术', () =>
+        copyText(task.text)
+      );
+    }
+
+    fillEditor(editor, task.text);
+    const send = findSendButton();
+    highlight(send);
+    overlay(
+      'ok',
+      '话术已填好',
+      send ? '检查一下措辞，按 Enter 或点绿色高亮的发送键。' : '检查一下措辞，按 Enter 发送。',
+      ''
+    );
+  }
+
+  function copyText(text) {
+    try {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch (error) {
+      return false;
+    }
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const action = message && message.action;
 
@@ -593,4 +844,6 @@
 
   // 页面空闲后检查是否需要自动补全
   setTimeout(autoBackfill, 2500);
+  // 打招呼任务要更早执行：人已经在等聊天框出现，等 2.5 秒太慢
+  setTimeout(maybeGreet, 600);
 })();
