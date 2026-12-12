@@ -8,6 +8,9 @@ const PROGRESS_KEY = 'progress';
 const LOG_KEY = 'logs';
 // 数据页点「详情」写这个键，面板据此切到详情层
 const DETAIL_KEY = 'detailJob';
+// 打分队列与批量沟通任务：数据页和后台已经在写，面板只读订阅，不产生新数据
+const SCORE_KEY = 'scoreTask';
+const APPLY_KEY = 'applyTask';
 // 内容脚本每秒至少上报一次；超过这个时长没动静说明页面已刷新/关闭
 const STALE_MS = 12000;
 
@@ -72,6 +75,8 @@ async function logWindowDiag() {
 let progress = null;
 let logs = [];
 let detailJob = null;
+let scoreTask = null;
+let applyTask = null;
 let statsTimer = null;
 let tickTimer = null;
 
@@ -238,6 +243,115 @@ function updateConsoleDot() {
   dot.className = 'dot';
   if (isRunning()) dot.classList.add('busy');
   else if (progress && (progress.status === 'aborted' || (progress.failed || 0) > 0)) dot.classList.add('err');
+}
+
+// ---------------- 渲染：打分 / 沟通进度（只读） ----------------
+// 这两块不产生数据，只订阅数据页与后台已经写好的 scoreTask / applyTask。
+// 为什么要放进侧栏：跑批量时人往往只盯着侧栏，看到日志在滚却不知道还剩几条，
+// 很容易误判「是不是卡住了」而去手动点页面。
+
+function taskPercent(handled, total) {
+  return total > 0 ? Math.min(100, Math.round((handled / total) * 100)) : 0;
+}
+
+function renderScoreTask() {
+  const wrap = $('scoreWrap');
+  const t = scoreTask;
+  // idle 等于没任务，占着这块屏只会把控制台挤扁
+  if (!t || t.status === 'idle') {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+
+  const done = t.done || 0;
+  const failed = t.failed || 0;
+  const total = t.total || 0;
+  const handled = done + failed;
+  const pct = taskPercent(handled, total);
+
+  $('scoreFill').style.width = pct + '%';
+  $('scorePct').textContent = total ? pct + '%' : '—';
+  // total 要等第一轮 planBatch 算完才有值，这中间不能显示「0 / 0」让人以为没跑
+  $('scoreText').textContent = total ? `AI 打分 ${handled} / ${total}` : 'AI 打分 · 准备中';
+
+  const parts = [];
+  if (t.status === 'running') parts.push('进行中');
+  else if (t.status === 'paused') parts.push('已暂停');
+  else if (t.status === 'done') parts.push('已完成');
+  if (failed) parts.push(`失败 ${failed}`);
+  if (t.skipped) parts.push(`跳过 ${t.skipped}`);
+  if (t.status === 'paused' && t.pauseReason) parts.push(t.pauseReason);
+  if (t.lastError) parts.push(t.lastError);
+  $('scoreSub').textContent = parts.join(' · ');
+
+  const paused = t.status === 'paused';
+  wrap.classList.toggle('paused', paused);
+  const btn = $('scoreToggle');
+  btn.hidden = !(t.status === 'running' || paused);
+  btn.textContent = paused ? '继续' : '暂停';
+}
+
+function renderApplyTask() {
+  const wrap = $('applyWrap');
+  const t = applyTask;
+  if (!t || t.status === 'idle') {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+
+  const queue = Array.isArray(t.queue) ? t.queue : [];
+  const total = queue.length;
+  // done 的口径与 ApplyQueue.summarize 一致：result 里有几条就算处理了几条
+  const done = Object.keys(t.result || {}).length;
+  const pct = taskPercent(done, total);
+  const counters = t.counters || {};
+
+  $('applyFill').style.width = pct + '%';
+  $('applyPct').textContent = total ? pct + '%' : '—';
+  $('applyText').textContent = total ? `批量沟通 ${done} / ${total}` : '批量沟通';
+
+  const parts = [];
+  if (t.status === 'running' || t.status === 'waiting') parts.push('进行中');
+  else if (t.status === 'paused') parts.push('已暂停');
+  else if (t.status === 'done') parts.push('已完成');
+  if (counters.greeted) parts.push(`已发 ${counters.greeted}`);
+  if (counters.skipped) parts.push(`跳过 ${counters.skipped}`);
+  if (counters.failed) parts.push(`失败 ${counters.failed}`);
+  if (t.status === 'paused' && t.pauseReason) parts.push(t.pauseReason);
+  $('applySub').textContent = parts.join(' · ');
+
+  const paused = t.status === 'paused';
+  wrap.classList.toggle('paused', paused);
+  const btn = $('applyToggle');
+  btn.hidden = !(t.status === 'running' || t.status === 'waiting' || paused);
+  btn.textContent = paused ? '继续' : '暂停';
+}
+
+// 按钮只转发后台已有的 action，业务逻辑一行不改；
+// 失败（没画像 / 没配 key / 没授权）原样把文案落到 sub 行，否则点了没反应最难查
+async function toggleScore() {
+  if (!scoreTask) return;
+  const pausing = scoreTask.status === 'running';
+  const reply = await send({ action: pausing ? 'scoreQueuePause' : 'scoreQueueResume' });
+  if (!reply.success) $('scoreSub').textContent = reply.message || reply.error || '操作失败';
+}
+
+async function toggleApply() {
+  if (!applyTask) return;
+  const pausing = applyTask.status !== 'paused';
+  let windowId = null;
+  try {
+    // 恢复时要重新打开队列标签页，得钉在侧栏所在的窗口，不能让它跑到别的窗口去
+    windowId = (await chrome.windows.getCurrent()).id;
+  } catch (error) {
+    // 拿不到就交给后台自己挑窗口
+  }
+  const message = { action: pausing ? 'applyPause' : 'applyResume' };
+  if (!pausing && typeof windowId === 'number') message.windowId = windowId;
+  const reply = await send(message);
+  if (!reply.success) $('applySub').textContent = reply.message || reply.error || '操作失败';
 }
 
 // ---------------- 渲染：控制台 ----------------
@@ -535,12 +649,16 @@ function closeDetail() {
 // ---------------- 状态同步 ----------------
 
 async function loadState() {
-  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY]);
+  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY, SCORE_KEY, APPLY_KEY]);
   progress = data[PROGRESS_KEY] || null;
   logs = Array.isArray(data[LOG_KEY]) ? data[LOG_KEY] : [];
+  scoreTask = data[SCORE_KEY] || null;
+  applyTask = data[APPLY_KEY] || null;
   const picked = data[DETAIL_KEY];
   if (picked && picked.job) renderDetail(picked.job);
   renderProgress();
+  renderScoreTask();
+  renderApplyTask();
   renderLogs();
 }
 
@@ -551,6 +669,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
     renderProgress();
     // 任务刚刚结束，统计要跟着变
     if (progress && progress.status !== 'running') refreshStats();
+  }
+  if (changes[SCORE_KEY]) {
+    scoreTask = changes[SCORE_KEY].newValue || null;
+    renderScoreTask();
+  }
+  if (changes[APPLY_KEY]) {
+    applyTask = changes[APPLY_KEY].newValue || null;
+    renderApplyTask();
   }
   if (changes[LOG_KEY]) {
     logs = changes[LOG_KEY].newValue || [];
@@ -809,6 +935,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('resetProgressBtn').addEventListener('click', async () => {
     await send({ action: 'resetProgress' });
   });
+
+  $('scoreToggle').addEventListener('click', toggleScore);
+  $('applyToggle').addEventListener('click', toggleApply);
 
   $('detailBack').addEventListener('click', closeDetail);
 

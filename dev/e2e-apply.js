@@ -586,6 +586,132 @@ function makeCert(dir) {
     fs.writeFileSync(path.join(shotDir, 'apply-progress.png'), Buffer.from(shot.data, 'base64'));
     info('截图 → dev/shots/apply-progress.png');
 
+    console.log('\n== 10. 侧边栏：打分 / 沟通两条进度（只读 + 转发既有 action）==');
+    // 这块补的是「人只盯着侧栏」的场景。批量在跑时看不到还剩几条，
+    // 就会误判成卡住而手动去点页面——那正是我们最不想要的人工干预。
+    const panel = await Cdp.openPage(`chrome-extension://${EXT}/panel.html`);
+    await sleep(1500);
+
+    await panel.eval(`(async () => {
+      await chrome.storage.local.set({
+        applyTask: {
+          id: 'e2e-mid', status: 'paused', pauseReason: '手动暂停', tabId: null,
+          cursor: 1, queue: ['job-1', 'job-2', 'job-3'],
+          result: { 'job-1': { status: 'greeted' } }, items: {},
+          counters: { greeted: 1, skipped: 0, failed: 0 }
+        },
+        scoreTask: {
+          status: 'paused', total: 20, done: 7, failed: 1, skipped: 3,
+          pauseReason: '余额不足', lastError: 'QUOTA_402'
+        }
+      });
+      return true;
+    })()`);
+    await sleep(600);
+
+    const mid = await panel.eval(`(() => {
+      const a = document.getElementById('applyWrap');
+      const s = document.getElementById('scoreWrap');
+      return {
+        aHidden: a.hidden, aText: document.getElementById('applyText').textContent,
+        aSub: document.getElementById('applySub').textContent,
+        aPct: document.getElementById('applyPct').textContent,
+        aPaused: a.classList.contains('paused'),
+        aBtn: document.getElementById('applyToggle').textContent,
+        aBtnHidden: document.getElementById('applyToggle').hidden,
+        sHidden: s.hidden, sText: document.getElementById('scoreText').textContent,
+        sSub: document.getElementById('scoreSub').textContent,
+        sPct: document.getElementById('scorePct').textContent,
+        sPaused: s.classList.contains('paused'),
+        logH: document.getElementById('logBody').clientHeight
+      };
+    })()`);
+
+    if (!mid.aHidden && mid.aText === '批量沟通 1 / 3') ok('沟通进度：' + mid.aText + ' · ' + mid.aPct);
+    else bad('沟通进度不对', JSON.stringify(mid));
+    if (mid.aSub.indexOf('已暂停') >= 0 && mid.aSub.indexOf('已发 1') >= 0 && mid.aSub.indexOf('手动暂停') >= 0) {
+      ok('沟通状态行写明暂停原因：' + mid.aSub);
+    } else bad('沟通状态行缺信息', mid.aSub);
+    if (mid.aPaused) ok('暂停态有视觉区分（橙色）');
+    else bad('暂停态没有 paused 类');
+    if (mid.aBtn === '继续' && !mid.aBtnHidden) ok('按钮变成「继续」');
+    else bad('按钮文案不对', mid.aBtn + ' hidden=' + mid.aBtnHidden);
+
+    if (!mid.sHidden && mid.sText === 'AI 打分 8 / 20') ok('打分进度：' + mid.sText + ' · ' + mid.sPct);
+    else bad('打分进度不对', JSON.stringify(mid));
+    if (mid.sSub.indexOf('失败 1') >= 0 && mid.sSub.indexOf('跳过 3') >= 0 && mid.sSub.indexOf('QUOTA_402') >= 0) {
+      ok('打分状态行带失败/跳过/错误码：' + mid.sSub);
+    } else bad('打分状态行缺信息', mid.sSub);
+    // 三块进度同时在屏上时，日志区不能被挤没——否则「看进度」就把「看日志」牺牲了
+    if (mid.logH >= 96) ok('三块进度同屏时控制台仍有 ' + mid.logH + 'px');
+    else bad('控制台被挤扁了', mid.logH + 'px');
+
+    // idle 必须收起来，不然空进度条会长驻占屏
+    await panel.eval(`(async () => {
+      await chrome.storage.local.set({ applyTask: { status: 'idle' }, scoreTask: { status: 'idle' } });
+      return true;
+    })()`);
+    await sleep(400);
+    const idle = await panel.eval(`({
+      aHidden: document.getElementById('applyWrap').hidden,
+      sHidden: document.getElementById('scoreWrap').hidden
+    })`);
+    if (idle.aHidden && idle.sHidden) ok('无任务时两块自动收起');
+    else bad('idle 时还占着屏', JSON.stringify(idle));
+
+    // 按钮转发链路：面板点「暂停」→ 后台 applyPause 真把状态改掉（不靠导航）
+    await panel.eval(`(async () => {
+      await chrome.storage.local.set({ applyTask: {
+        id: 'e2e-fwd', status: 'running', tabId: null,
+        cursor: 0, queue: ['job-1', 'job-2'], result: {}, items: {},
+        counters: { greeted: 0, skipped: 0, failed: 0 }
+      }});
+      return true;
+    })()`);
+    await sleep(500);
+    await panel.eval(`document.getElementById('applyToggle').click()`);
+    await sleep(900);
+    const forwarded = await panel.eval(`(async () => {
+      const t = (await chrome.storage.local.get('applyTask')).applyTask || {};
+      return { status: t.status, reason: t.pauseReason, btn: document.getElementById('applyToggle').textContent };
+    })()`);
+    if (forwarded.status === 'paused') ok('侧栏点「暂停」→ 后台状态真的变成 paused（转发生效）');
+    else bad('暂停没转发到后台', JSON.stringify(forwarded));
+    if (forwarded.btn === '继续') ok('按钮跟着变成「继续」');
+    else bad('暂停后按钮没变', forwarded.btn);
+
+    // 失败不能静默：没配 key 时点「继续」要把原因落到状态行，否则就是「点了没反应」
+    await panel.eval(`(async () => {
+      await chrome.storage.local.set({ scoreTask: {
+        status: 'paused', total: 20, done: 7, failed: 1, skipped: 3, pauseReason: '手动暂停'
+      }});
+      return true;
+    })()`);
+    await sleep(500);
+    await panel.eval(`document.getElementById('scoreToggle').click()`);
+    await sleep(900);
+    const refused = await panel.eval(`document.getElementById('scoreSub').textContent`);
+    if (/key|Provider|画像|授权/i.test(refused)) ok('打分「继续」被拒时说明了原因：' + refused);
+    else bad('失败原因没落到界面', refused);
+
+    // 截图：这块屏就是这次改动的交付物，得能看见
+    await panel.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 900, deviceScaleFactor: 2, mobile: false });
+    await panel.eval(`(async () => {
+      await chrome.storage.local.set({
+        applyTask: {
+          id: 'e2e-shot', status: 'paused', pauseReason: '手动暂停', tabId: null,
+          cursor: 2, queue: ['a', 'b', 'c', 'd'], result: { a: {}, b: {} }, items: {},
+          counters: { greeted: 2, skipped: 1, failed: 0 }
+        },
+        scoreTask: { status: 'running', total: 20, done: 12, failed: 1, skipped: 3 }
+      });
+      return true;
+    })()`);
+    await sleep(700);
+    const panelShot = await panel.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(shotDir, 'panel-tasks.png'), Buffer.from(panelShot.data, 'base64'));
+    info('截图 → dev/shots/panel-tasks.png');
+
     console.log('\n' + (fails === 0 ? '全部通过' : fails + ' 项失败'));
   } catch (error) {
     bad('脚本异常', error && error.message);

@@ -314,6 +314,18 @@
     .progress .stale-note { color: #ffb454; margin-top: 3px; }
     .progress button { width: auto; margin: 6px 0 0; padding: 3px 10px; font-size: 11px; background: transparent; color: var(--console-dim); border: 1px solid var(--console-border); }
     .progress button:hover:not(:disabled) { color: var(--console-bright); }
+    /* 暂停态用橙色：一眼分清「在跑」和「卡住了等你点继续」 */
+    .progress.paused .fill { background: #ffb454; }
+    .progress.paused .meta .pct { color: #ffb454; }
+    /* 同一屏可能同时有补全 / 打分 / 沟通三块，靠前缀文字区分，别再叠边框 */
+    .progress + .progress { border-top: 1px solid var(--console-line); }
+    /* 后两块是「陪看」的，不能跟补全抢同样的高度：padding 收窄，空的 sub 不占行。
+       空 div 也会吃掉一整行（line-height 1.6），这是三块同屏时日志被挤没的主因 */
+    .progress.compact { padding: 6px 12px 7px; }
+    .progress.compact .meta { margin-top: 4px; }
+    .progress.compact .sub:empty { display: none; }
+    /* 日志是这块屏的本职工作，给个下限：宁可整页滚动，也不让它被进度块挤成一条缝 */
+    .console-body { min-height: 96px; }
 
     /* ---------- 岗位详情层：数据页点「详情」时覆盖整个面板 ---------- */
     .detail {
@@ -491,6 +503,27 @@
         任务已中断（页面被刷新或关闭），进度已停止更新
       </div>
       <button id="resetProgressBtn" hidden>复位进度</button>
+    </div>
+
+    <!-- AI 打分与批量沟通：只读订阅数据页写好的 scoreTask / applyTask，不新增数据 -->
+    <div class="progress compact" id="scoreWrap" hidden>
+      <div class="track"><div class="fill" id="scoreFill"></div></div>
+      <div class="meta">
+        <span id="scoreText">AI 打分 0 / 0</span>
+        <span class="pct" id="scorePct">0%</span>
+      </div>
+      <div class="sub" id="scoreSub"></div>
+      <button id="scoreToggle" hidden></button>
+    </div>
+
+    <div class="progress compact" id="applyWrap" hidden>
+      <div class="track"><div class="fill" id="applyFill"></div></div>
+      <div class="meta">
+        <span id="applyText">批量沟通 0 / 0</span>
+        <span class="pct" id="applyPct">0%</span>
+      </div>
+      <div class="sub" id="applySub"></div>
+      <button id="applyToggle" hidden></button>
     </div>
 
     <div class="console-hd">
