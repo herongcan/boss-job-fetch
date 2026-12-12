@@ -105,8 +105,9 @@ async function waitCdp() {
 
 // 伪造的详情页，行为对齐 2026-12 的 BOSS：点「立即沟通」由服务端直接发出
 // 预设招呼语，页面只弹「已向BOSS发送消息」确认框，**不给输入框**。
-// 这是本轮改动要覆盖的真实形态——按老假设（点开聊天框可填字）写的逻辑会在这里露馅。
-// __btnClicks 用来证明「扩展没有代点」，__presetText 可在测试里改，用于验证文案一致/不一致两条分支。
+// 两个开关用来覆盖不同分支：
+//   __btnClicks  点击计数——证明扩展代点了几次
+//   __noDialog   true 时不弹确认框，用来验「点了但没抓到确认」的 backup 路径
 const FAKE_HTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Java 后端 - 伪造详情页</title>
 <style>body{font:14px/1.6 sans-serif;padding:24px}
@@ -122,9 +123,17 @@ const FAKE_HTML = `<!DOCTYPE html>
   <script>
     window.__sentCount = 0;
     window.__btnClicks = 0;
-    window.__presetText = '您好，方便发一份简历给您看看吗';
+    // 允许测试在导航前注入，把预设语改成与任务话术一致
+    window.__presetText = window.__presetText || '您好，方便发一份简历给您看看吗';
     document.querySelector('.btn-startchat').addEventListener('click', function () {
       window.__btnClicks++;
+      // __silent：连按钮文案都不动，模拟「点了完全没反应」的最坏情况
+      if (window.__silent === true) return;
+      // 真实 BOSS 点完立刻把按钮改成「继续沟通」，这一步会挡住「读弹窗」的信号，
+      // 所以测试也要照这个顺序来，才能证明扩展没有提前收工
+      this.textContent = '继续沟通';
+      // __noDialog：按钮变了但不弹确认框，用来验「按钮状态」这条兜底信号
+      if (window.__noDialog === true) return;
       setTimeout(function () {
         var wrap = document.createElement('div');
         wrap.className = 'dialog-wrap';
@@ -287,55 +296,27 @@ const FAKE_HTML = `<!DOCTYPE html>
     if (pageState.hasBtn) ok('「立即沟通」按钮存在');
     else bad('按钮不存在');
 
-    console.log('\n== 2. 扩展只高亮，绝不代点 ==');
-    const idle = await page.eval(`(() => {
-      const btn = document.querySelector('.btn-startchat');
-      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
-      return {
-        clicks: window.__btnClicks || 0,
-        outline: btn ? btn.style.outline : '',
-        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
-        dialogs: document.querySelectorAll('.dialog-wrap').length
-      };
-    })()`);
-    if (idle.clicks === 0) ok('扩展没有代点「立即沟通」（发送动作留给真人）');
-    else bad('扩展代点了按钮', 'clicks=' + idle.clicks);
-    if (/rgb\(0,\s*179,\s*138\)|00b38a/i.test(idle.outline)) ok('按钮被高亮，指出该点哪里');
-    else bad('按钮没高亮', idle.outline);
-    if (idle.overlay.indexOf('轮到你点一下') >= 0) ok('右下角浮层：' + idle.overlay.replace(/\s+/g, ' ').trim().slice(0, 30));
-    else bad('浮层没有提示用户点击', idle.overlay);
-    if (idle.dialogs === 0) ok('没点之前没有任何发送动作');
-    else bad('还没点就有弹窗', 'dialogs=' + idle.dialogs);
-
-    console.log('\n== 3. 用户点一下 → 识别「已向BOSS发送消息」并读出正文 ==');
-    await page.eval(`document.querySelector('.btn-startchat').click()`);
-    await sleep(1600);
-    const afterClick = await page.eval(`(() => {
+    console.log('\n== 2. 单条全自动：扩展代点，且只点一次 ==');
+    const auto = await page.eval(`(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
       return {
         clicks: window.__btnClicks || 0,
         overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
-        dialogs: document.querySelectorAll('.dialog-wrap').length
+        dialogs: document.querySelectorAll('.dialog-wrap').length,
+        sent: window.__sentCount || 0
       };
     })()`);
-    if (afterClick.clicks === 1) ok('按钮只被点了 1 次（用户那一下）');
-    else bad('点击次数异常', 'clicks=' + afterClick.clicks);
-    // 任务里配的话术与预设语不同，应命中「不一致」分支
-    if (afterClick.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('识别出实际发出的是预设语，并提示不一致');
-    else bad('没识别出预设语', afterClick.overlay);
+    if (auto.clicks === 1) ok('代点「立即沟通」1 次，没有重复点击');
+    else bad('代点次数不对', 'clicks=' + auto.clicks);
+    // 任务里配的话术与预设语不同，应命中「不一致」分支——同时证明读到了真实文案
+    if (auto.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('读回实际发出的文案，并提示与配置话术不一致');
+    else bad('没识别出预设语', auto.overlay.replace(/\s+/g, ' '));
+    if (auto.dialogs === 0) ok('确认弹窗已自动关闭（不挡下一条）');
+    else bad('弹窗还挂着', 'dialogs=' + auto.dialogs);
+    if (auto.sent === 0) ok('扩展没有自己发消息，只点了按钮');
+    else bad('扩展发了消息', 'sent=' + auto.sent);
 
-    console.log('\n== 4. 弹窗被自动关掉，且仍然没有脚本发送 ==');
-    await sleep(1800);
-    const closed = await page.eval(`({
-      dialogs: document.querySelectorAll('.dialog-wrap').length,
-      sent: window.__sentCount || 0
-    })`);
-    if (closed.dialogs === 0) ok('确认弹窗已自动关闭（不挡下一条）');
-    else bad('弹窗还挂着', 'dialogs=' + closed.dialogs);
-    if (closed.sent === 0) ok('扩展发送次数 = 0');
-    else bad('扩展发了消息', 'sent=' + closed.sent);
-
-    console.log('\n== 5. 单条也只在真发出后才记「已联系」 ==');
+    console.log('\n== 3. 点完立刻落「已联系」，不再等确认 ==');
     // chrome.storage 只在扩展页 / content script 里可用，页面主世界查不到，得另开一页
     const check = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1200);
@@ -353,17 +334,122 @@ const FAKE_HTML = `<!DOCTYPE html>
     } else {
       bad('greeted 没如实记录', JSON.stringify(stored.hit));
     }
+    if (stored.hit && !stored.hit.unverified) ok('抓到弹窗的那次不算「待确认」');
+    else bad('确认过的也被标成待确认', JSON.stringify(stored.hit));
     check.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${check.targetId}`);
     await sleep(300);
 
-    console.log('\n== 6. 文案一致时不误报 ==');
-    // 重新种一条任务，把页面预设语设成与任务完全相同，应走「已发出」而不是警告
+    console.log('\n== 4a. 按钮翻成「继续沟通」但不弹窗 → 靠按钮状态判定已发 ==');
     const seed2 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1200);
     await seed2.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': { text: ${JSON.stringify(TEXT)}, at: Date.now() } } })`);
     seed2.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${seed2.targetId}`);
+    await sleep(300);
+
+    const page2 = await Cdp.openPage('about:blank');
+    page2.on('Fetch.requestPaused', async (p) => {
+      try {
+        await page2.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: Buffer.from(FAKE_HTML).toString('base64')
+        });
+      } catch (e) { /* ignore */ }
+    });
+    // 必须在导航之前注入，页面里才能拿到这个开关
+    await page2.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__noDialog = true;' });
+    await page2.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
+    await page2.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
+    // 按钮信号有 1.5 秒静默期（要让弹窗优先），留够 4 秒
+    await sleep(4200);
+    const byBtn = await page2.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
+      return {
+        clicks: window.__btnClicks || 0,
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
+      };
+    })()`);
+    if (byBtn.clicks === 1) ok('没有确认弹窗时代点照样只点一次');
+    else bad('代点次数不对', 'clicks=' + byBtn.clicks);
+    if (byBtn.overlay.indexOf('已发出') >= 0) ok('按钮状态兜底生效，并给了可见反馈');
+    else bad('没给反馈', byBtn.overlay.replace(/\s+/g, ' '));
+
+    const check2 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    const byBtnHit = await check2.eval(`(async () => {
+      const st = await chrome.storage.local.get('greeted');
+      return (st.greeted || {})['${JOB_ID}'] || null;
+    })()`);
+    if (byBtnHit && byBtnHit.at && !byBtnHit.unverified) ok('按按钮状态记成已联系（不算待确认）');
+    else bad('按钮兜底没落库', JSON.stringify(byBtnHit));
+    check2.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${check2.targetId}`);
+    await sleep(300);
+
+    console.log('\n== 4b. 点了完全没反应 → 记「待确认」，不静默丢弃 ==');
+    const seed2b = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    await seed2b.eval(`chrome.storage.local.get('greeted').then((st) => chrome.storage.local.set({
+      greeted: Object.assign({}, st.greeted || {}, { '${JOB_ID}': null }),
+      greetTasks: { '${JOB_ID}': { text: ${JSON.stringify(TEXT)}, at: Date.now() } }
+    }))`);
+    seed2b.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${seed2b.targetId}`);
+    await sleep(300);
+
+    const page2b = await Cdp.openPage('about:blank');
+    page2b.on('Fetch.requestPaused', async (p) => {
+      try {
+        await page2b.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: Buffer.from(FAKE_HTML).toString('base64')
+        });
+      } catch (e) { /* ignore */ }
+    });
+    // 连按钮文案都不动：这是「点了但毫无反馈」的最坏情况
+    await page2b.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__silent = true;' });
+    await page2b.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
+    await page2b.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
+    // 12 秒没有任何结果才落「待确认」，这里要等满再查
+    await sleep(14500);
+    const quiet = await page2b.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
+      return {
+        clicks: window.__btnClicks || 0,
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
+      };
+    })()`);
+    if (quiet.clicks === 1) ok('完全无反馈时也只点一次');
+    else bad('代点次数不对', 'clicks=' + quiet.clicks);
+    if (quiet.overlay.indexOf('待确认') >= 0) ok('浮层说明了为什么标待确认');
+    else bad('没提示待确认', quiet.overlay.replace(/\s+/g, ' '));
+
+    const check3 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    const relaxed = await check3.eval(`(async () => {
+      const st = await chrome.storage.local.get('greeted');
+      return (st.greeted || {})['${JOB_ID}'] || null;
+    })()`);
+    if (relaxed && relaxed.unverified === true) ok('仍记为已联系，但带了 unverified 标记（列表会标黄）');
+    else bad('被静默丢弃了', JSON.stringify(relaxed));
+    check3.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${check3.targetId}`);
+    await sleep(300);
+
+    console.log('\n== 5. 批量模式仍由人点，扩展不代点 ==');
+    const seed3 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    await seed3.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': {
+      text: ${JSON.stringify(TEXT)}, at: Date.now(),
+      batch: { jobId: '${JOB_ID}', taskId: 't1', index: 1, total: 3, company: '某科技', title: 'Java 后端开发工程师' }
+    } } })`);
+    seed3.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${seed3.targetId}`);
     await sleep(300);
 
     const page3 = await Cdp.openPage('about:blank');
@@ -380,17 +466,64 @@ const FAKE_HTML = `<!DOCTYPE html>
     await page3.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
     await page3.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
     await sleep(3000);
-    await page3.eval(`window.__presetText = ${JSON.stringify(TEXT)}; document.querySelector('.btn-startchat').click(); true`);
-    await sleep(1800);
-    const matched = await page3.eval(`(() => {
+    const batchState = await page3.eval(`(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
-      return hosts.map((el) => el.shadowRoot.textContent || '').join(' | ');
+      return {
+        clicks: window.__btnClicks || 0,
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
+      };
     })()`);
-    if (matched.indexOf('已发出') >= 0 && matched.indexOf('预设语') < 0) ok('文案一致时只报已发出，不误报');
-    else bad('一致场景判断不对', matched);
+    if (batchState.clicks === 0) ok('批量没有代点（连续脚本点击才是风控最认的特征）');
+    else bad('批量被代点了', 'clicks=' + batchState.clicks);
+    if (batchState.overlay.indexOf('轮到你点一下') >= 0) ok('批量浮层要求人工确认');
+    else bad('批量浮层文案不对', batchState.overlay.replace(/\s+/g, ' '));
+
+    console.log('\n== 6. 文案一致时不误报 ==');
+    // 重新种一条任务，把页面预设语设成与任务完全相同，应走「已发出」而不是警告
+    const seed4 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    await seed4.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': { text: ${JSON.stringify(TEXT)}, at: Date.now() } } })`);
+    seed4.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${seed4.targetId}`);
+    await sleep(300);
+
+    const page4 = await Cdp.openPage('about:blank');
+    page4.on('Fetch.requestPaused', async (p) => {
+      try {
+        await page4.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: Buffer.from(FAKE_HTML).toString('base64')
+        });
+      } catch (e) { /* ignore */ }
+    });
+    // 导航前把预设语改成与任务话术完全一致（FAKE_HTML 里用的是 `||` 兜底）
+    await page4.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `window.__presetText = ${JSON.stringify(TEXT)};`
+    });
+    await page4.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
+    await page4.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
+    await sleep(3200);
+    const matched = await page4.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
+      return {
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
+        clicks: window.__btnClicks || 0
+      };
+    })()`);
+    if (matched.overlay.indexOf('已发出') >= 0 && matched.overlay.indexOf('预设语') < 0) {
+      ok('文案一致时只报已发出，不误报');
+    } else {
+      bad('一致场景判断不对', matched.overlay.replace(/\s+/g, ' '));
+    }
+    if (matched.clicks === 1) ok('全程只点了一次，没有重复发送');
+    else bad('点击次数异常', 'clicks=' + matched.clicks);
 
     page.close();
-    page3.close();
+    page2.close();
+    page2b.close();
+    page4.close();
   } catch (error) {
     bad('执行中断：' + ((error && error.message) || error));
   }

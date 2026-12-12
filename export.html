@@ -282,6 +282,8 @@
     .icon-act.del:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
     /* 打过招呼的岗位：图标转品牌色，扫一眼就知道哪些已经联系过 */
     .icon-act.greet.done { color: var(--brand-fg); border-color: var(--brand); background: var(--brand-tint); }
+    /* 待确认：点了但没抓到 BOSS 的确认弹窗。不能算绿，也不能算没发——标黄让人自己核对 */
+    .icon-act.greet.pending { color: var(--warn-fg); border-color: var(--warn-border); background: var(--warn-bg); }
     /* 二次确认只换配色不换尺寸：一旦展开成文字会把整列撑宽，表格会抖一下 */
     .icon-act.confirming,
     .icon-act.confirming:hover {

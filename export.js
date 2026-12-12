@@ -924,6 +924,21 @@ async function startBulk() {
   }
 }
 
+// 已联系状态：done 是确认过的，pending 是「点了但没抓到 BOSS 确认」。
+// 早期版本直接把时间戳数字存进 greeted，这里要兼容，否则老数据会取属性报错。
+function greetState(id) {
+  const hit = greetedMap[id];
+  if (!hit) return '';
+  return typeof hit === 'object' && hit.unverified ? 'pending' : 'done';
+}
+
+function greetTitle(id) {
+  const state = greetState(id);
+  if (state === 'pending') return '已记录为联系过，但没抓到 BOSS 确认，建议去消息里核对这条';
+  if (state === 'done') return '已联系过，再点会重新打开岗位页';
+  return '打开岗位页并自动点「立即沟通」';
+}
+
 function rowHtml(job) {
   const desc = job.description ? `${job.description.length} 字` : '待补';
   let source;
@@ -962,9 +977,7 @@ function rowHtml(job) {
     <td class="dim len">${desc}</td>
     <td>${source}</td>
     <td class="act">
-      <button class="icon-act greet${greetedMap[id] ? ' done' : ''}" data-greet="${id}" title="${
-        greetedMap[id] ? '已联系过，再点会重新打开岗位页' : '打开岗位页并把打招呼话术填好（发送仍由你操作）'
-      }" aria-label="打招呼">${ICON_GREET}</button>
+      <button class="icon-act greet${greetState(id) ? ' ' + greetState(id) : ''}" data-greet="${id}" title="${greetTitle(id)}" aria-label="打招呼">${ICON_GREET}</button>
       <button class="icon-act" data-ai="${id}" title="用 AI 精判这一条（消耗你自己的 key）" aria-label="用 AI 精判这一条">${ICON_AI}</button>
       <button class="icon-act" data-copy="${id}" title="复制这条岗位的 JSON" aria-label="复制这条岗位的 JSON">${ICON_COPY}</button>
       <button class="icon-act del" data-del="${id}" title="从本地删除这条记录" aria-label="删除这条记录">${ICON_TRASH}</button>
@@ -1169,10 +1182,11 @@ function runDiagnostics() {
   body.innerHTML = parts.join('');
 }
 
-// ---- 打招呼：开页面 + 填话术，发送交给用户 ----
-// 为什么不做一键自动发送：主动联系是 BOSS 风控里权重最高的信号。
-// 2026-12-11 那次 24 小时限制就是这类行为的后果——脚本化发送一旦被识别，
-// 处罚是阶梯升级的。留一步人工确认，既避开这个特征，也避免把话说错人。
+// ---- 打招呼：开页面 + 代点 + 记录 ----
+// 边界：单条自动，批量人工。
+// 单条是「人已经在数据页逐条点了一次」，意图明确、一次点击对应一次发送、间隔由人控制，
+// 代点只是省掉在详情页再找一次按钮。批量连续脚本点击才是风控最认的特征，
+// 2026-12-11 那次 24 小时限制就是这类行为的结果，所以批量一定要留人工确认。
 
 async function greetJob(button) {
   const id = button.dataset.greet;
@@ -1198,12 +1212,12 @@ async function greetJob(button) {
     // 由后台落库，storage 变更会把图标刷绿。
     await chrome.storage.local.set({ greetTasks: tasks });
 
-    button.title = '已打开岗位页，按页面提示完成这一步';
+    button.title = '已打开岗位页，正在自动点「立即沟通」';
 
     // 岗位页必须开在当前窗口：无痕里点「打招呼」却在普通窗口打开，
     // 用的就是另一个账号的登录态，话术会发错人。
     await openInThisWindow(job.url, { active: true });
-    toast('已打开岗位页：按右下角提示完成那一步，别急着关标签页');
+    toast('已打开岗位页：会自动点「立即沟通」，发出后这一行会变绿（待确认的标黄）');
   } catch (error) {
     toast('打开失败：' + ((error && error.message) || error));
   } finally {

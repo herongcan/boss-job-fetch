@@ -980,6 +980,9 @@ async function handle(message, sender) {
     const stored = await chrome.storage.local.get(GREETED_KEY);
     const greeted = Object.assign({}, stored[GREETED_KEY] || {});
     greeted[jobId] = { at: Date.now() };
+    // unverified：点了「立即沟通」但没抓到 BOSS 的确认弹窗。仍然算已联系（避免重复打扰），
+    // 但要标出来让人自己去看一眼，不能和确认过的那批混在一起。
+    if (message.unverified) greeted[jobId].unverified = true;
     if (message.sent) greeted[jobId].sent = String(message.sent).slice(0, 200);
     await chrome.storage.local.set({ [GREETED_KEY]: greeted });
     return { success: true };

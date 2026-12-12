@@ -653,6 +653,22 @@
     return { box: box, text: sentTextOf(box) };
   }
 
+  // BOSS 拒绝发送时不会弹确认框，只在页面顶部飘一句提示。
+  // 这类提示必须认出来：点了按钮却没有确认弹窗，如果一律记成「已发」，
+  // 会把被拒的岗位算成联系过，后面再也不会重试。
+  const QUOTA_WORDS = ['已达上限', '次数已用完', '操作太频繁', '稍后再试', '无法沟通', '沟通失败'];
+
+  function findQuotaToast() {
+    const nodes = document.querySelectorAll('div, span, p');
+    for (const el of nodes) {
+      const text = (el.textContent || '').trim();
+      if (!text || text.length > 60) continue;
+      if (!QUOTA_WORDS.some((word) => text.indexOf(word) >= 0)) continue;
+      if (visible(el)) return text;
+    }
+    return '';
+  }
+
   // 弹窗里的正文 = 实际发出的内容。剔除标题、按钮与那行「如需修改…」提示。
   // 不能直接用整块 innerText：两个按钮在同一行时会被拼成「留在本页继续沟通」，
   // 混进正文里，导致与配置话术永远比对不一致。
@@ -909,12 +925,18 @@
   }
 
   /**
-   * 等用户把话发出去，再判定结果。
+   * 等话真的发出去，再判定结果。
    * 沟通不幂等：记错成"已发"用户会以为投过了，记错成"没发"会导致重复骚扰，
    * 所以输入框没清空时不猜，直接问人。
+   *
+   * programmatic=true 是脚本自己点的发送键——那种情况没有可信的 click/keydown 事件
+   * （脚本派发的事件 isTrusted=false，一路都会被页面忽略），只能靠输入框被清空来判定。
    */
-  function watchSend(editor, sendBtn, onDone) {
+  function watchSend(editor, sendBtn, onDone, programmatic, textPresent) {
     let settled = false;
+    const leftText = textPresent || (() =>
+      String(editor.value || '').trim() || (editor.textContent || '').trim());
+
     const finish = (status, reason) => {
       if (settled) return;
       settled = true;
@@ -935,8 +957,7 @@
     const afterAction = () => {
       // 发送有网络延迟，1.2 秒后再看输入框有没有被清空
       setTimeout(() => {
-        const left = String(editor.value || '').trim() || (editor.textContent || '').trim();
-        if (!left) return finish('greeted', '');
+        if (!leftText()) return finish('greeted', '');
         askUser();
       }, 1200);
     };
@@ -952,6 +973,24 @@
       if (event.target !== sendBtn && !sendBtn.contains(event.target)) return;
       afterAction();
     };
+
+    if (programmatic) {
+      // 没有可信事件可挂，直接盯输入框：发出去了框架会清空它
+      let waited = 0;
+      const poll = setInterval(() => {
+        if (settled) return clearInterval(poll);
+        waited += 300;
+        if (!leftText()) {
+          clearInterval(poll);
+          return finish('greeted', 'auto-send');
+        }
+        if (waited >= 9000) {
+          clearInterval(poll);
+          askUser();
+        }
+      }, 300);
+      return;
+    }
 
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('click', onClick, true);
@@ -1016,6 +1055,10 @@
       return;
     }
 
+    // 单条走全自动：人在数据页点过「打招呼」就是明确授权，且一次点击只对应一次发送。
+    // 批量必须留人工：连续脚本点击是最典型的风控特征。
+    const auto = !batch;
+
     const report = (status, reason, sent) => {
       if (batch) {
         reportGreet({
@@ -1029,9 +1072,16 @@
       }
       // 单条也要在「真的发出去」之后才落痕迹。数据页原来一点就写 greeted，
       // 会把没发的算成已发，去重就失效了。
+      // unverified 是「点了但没抓到 BOSS 确认」——仍要记，只是标黄，
+      // 静默丢弃会让同一家 HR 被重复打扰。
       if (status !== 'greeted' || !jobId) return;
       try {
-        const reply = chrome.runtime.sendMessage({ action: 'greetDone', jobId: jobId, sent: sent || '' });
+        const reply = chrome.runtime.sendMessage({
+          action: 'greetDone',
+          jobId: jobId,
+          sent: sent || '',
+          unverified: reason === 'unverified'
+        });
         if (reply && reply.catch) reply.catch(() => {});
       } catch (error) {
         // 后台不在也不影响页面提示
@@ -1043,11 +1093,12 @@
     // 「继续沟通」= 打开聊天面板，才有输入框可填。两者动作完全相反。
     const label = (button.textContent || '').trim();
     if (label === '立即沟通' || label === '打招呼') {
-      askUserToClick(button, task, report);
+      runImmediate(button, task, report, auto);
       return;
     }
 
-    // 已有会话：打开聊天面板填话术，发送仍旧交给人按 Enter
+    // 已有会话：点开聊天面板填话术。这一步只是开面板、不产生对外消息，
+    // 代点没有风控含义；发送那一步才由 auto 决定代不代。
     button.click();
     const editor = await waitFor(findEditor, 10000);
     if (!editor) {
@@ -1057,44 +1108,87 @@
       report('failed', 'no-editor');
       return;
     }
-    finishWithEditor(editor, task, report);
+    finishWithEditor(editor, task, report, auto);
   }
 
-  // 把话术填进聊天框，并等用户按 Enter；结果由 watchSend 回报
-  function finishWithEditor(editor, task, report) {
+  // 把话术填进聊天框。auto=true 时连发送键也一起点，结果仍由 watchSend 核实。
+  function finishWithEditor(editor, task, report, auto) {
     fillEditor(editor, task.text);
-    const send = findSendButton();
-    highlight(send);
-    overlay(
-      'ok',
-      '话术已填好',
-      send ? '检查一下措辞，按 Enter 或点绿色高亮的发送键。' : '检查一下措辞，按 Enter 发送。',
-      ''
-    );
-    watchSend(editor, send, (status, reason) => report(status, reason));
+    const filled = String(editor.value || '').trim() || (editor.textContent || '').trim();
+    const textPresent = () => String(editor.value || '').trim() || (editor.textContent || '').trim();
+
+    if (!filled) {
+      // 填不进去就别假装发了：直接交回给人，否则 watchSend 会把空输入框判成「已发送」
+      overlay('warn', '话术没填进去', 'BOSS 的输入框不认脚本写入。手动写一句再发，这里会继续帮你核实。', '复制话术', () =>
+        copyText(task.text)
+      );
+      watchSend(editor, findSendButton(), (status, reason) => report(status, reason), false, textPresent);
+      return;
+    }
+
+    if (!auto) {
+      const send = findSendButton();
+      highlight(send);
+      overlay(
+        'ok',
+        '话术已填好',
+        send ? '检查一下措辞，按 Enter 或点绿色高亮的发送键。' : '检查一下措辞，按 Enter 发送。',
+        ''
+      );
+      watchSend(editor, send, (status, reason) => report(status, reason), false, textPresent);
+      return;
+    }
+
+    overlay('ok', '话术已填好，正在发送', '发送键可能要零点几秒才亮起来，这里会自动点它。', '');
+    setTimeout(() => {
+      if (settledEditor(editor)) return;
+      const send = findSendButton();
+      if (send) {
+        highlight(send);
+        try {
+          send.click();
+        } catch (error) {
+          // 点不动就让 watchSend 的兜底轮询继续看，实在没发出去会问人
+        }
+      }
+      watchSend(editor, send, (status, reason) => report(status, reason), true, textPresent);
+    }, 700);
+  }
+
+  // 输入框为空说明话术根本没落进去，这时自动发送没有意义
+  function settledEditor(editor) {
+    const left = String(editor.value || '').trim() || (editor.textContent || '').trim();
+    return !left;
   }
 
   /**
-   * 让用户亲手点「立即沟通」。
+   * 处理「立即沟通」这一步，两种模式：
+   *   auto=true（单条）→ 代点。人已经在数据页主动点过「打招呼」，意图明确；
+   *     一次点击对应一次发送，间隔由人控制，和批量连续脚本点击不是一类特征。
+   *   auto=false（批量）→ 只高亮 + 挂监听，绝不代点。批量脚本点击是风控里最强的信号。
    *
-   * 发送是这个扩展里风控权重最高的动作：脚本 click 和真人 click 在服务端看起来完全不同，
-   * 而账号刚因同类行为被停用过，所以这里只高亮 + 挂监听，绝不代点。
-   * 点完之后两种结局都要接住：
-   *   a) 弹「已向BOSS发送消息」→ 消息已发出，读正文比对、关弹窗、如实记 greeted
-   *   b) 打开聊天面板 → 走填话术那条路（发送仍需人按 Enter）
+   * 判定不能只盯确认弹窗：弹窗会自己超时消失、文案也随版本改，
+   * 只认它就会出现「消息已经发出去、扩展以为没发」——然后重复骚扰同一家 HR。
+   * 所以这里并四个信号，任意一个成立都算已发。
    */
-  function askUserToClick(button, task, report) {
+  function runImmediate(button, task, report, auto) {
     let settled = false;
     let ticker = null;
     let glowTimer = null;
+    let observer = null;
     const startedId = currentJobId();
+    const startLabel = (button.textContent || '').trim();
+    // 代点发生的时刻：给「按钮文案变化」这个信号设一个静默期（详见 inspect）
+    let clickedAt = Date.now();
 
     const stopWatch = () => {
       document.removeEventListener('click', onClick, true);
       if (ticker) clearInterval(ticker);
       if (glowTimer) clearInterval(glowTimer);
+      if (observer) observer.disconnect();
       ticker = null;
       glowTimer = null;
+      observer = null;
     };
 
     const finish = (status, reason, sent) => {
@@ -1102,6 +1196,52 @@
       settled = true;
       stopWatch();
       report(status, reason, sent);
+    };
+
+    // 顺序即可信度：弹窗正文 > 按钮翻成「继续沟通」> 聊天框打开 > 整页跳走
+    const inspect = () => {
+      if (settled) return;
+
+      const dialog = findSentDialog();
+      if (dialog) {
+        const sent = dialog.text || '';
+        // 先让用户看清发出去的是什么，再替他关掉弹窗（关弹窗不涉及任何对外动作）
+        setTimeout(() => closeDialog(dialog.box), 1200);
+        if (task.text && sent && !sameText(task.text, sent)) {
+          overlay(
+            'warn',
+            'BOSS 发的是预设语',
+            '实际发出「' + sent.slice(0, 60) + '」，与你配的话术不一致。\n去 BOSS【消息通知-设置打招呼语】改成同一句再继续。',
+            ''
+          );
+          return finish('greeted', 'preset-mismatch', sent);
+        }
+        overlay('ok', '已发出', 'BOSS 已发送「' + (sent || '预设招呼语').slice(0, 60) + '」。', '');
+        return finish('greeted', 'auto-preset', sent);
+      }
+
+      // 按钮翻成「继续沟通」= 会话已建立 = 招呼语已在服务端发出。
+      // 这个信号比弹窗稳（弹窗会被关掉，按钮文案会一直在），但必须给它让路：
+      // BOSS 点完可能立刻改按钮文案，若当场采信就永远读不到弹窗里的实际话术。
+      // 所以点击后 1.5 秒内不认这个信号，先等弹窗。
+      const label = (button.textContent || '').trim();
+      if (Date.now() - clickedAt > 1500 && label && label !== startLabel && /继续沟通|已沟通|沟通中/.test(label)) {
+        // 这条路径没有弹窗正文可读，但结论是确定的：按钮变了 = 会话已建立 = 已发出。
+        // 必须给一句反馈，否则用户看到的就是「点了没反应」。
+        overlay('ok', '已发出', 'BOSS 已把按钮改成「继续沟通」，说明招呼语已经发出去了。', '');
+        return finish('greeted', 'btn-changed');
+      }
+
+      const editor = findEditor();
+      if (editor) {
+        settled = true;
+        stopWatch();
+        finishWithEditor(editor, task, (status, reason, sent) => report(status, reason, sent), auto);
+        return;
+      }
+
+      // 走了聊天页说明会话已建立，消息已经发出去了
+      if (currentJobId() !== startedId) finish('greeted', 'navigated');
     };
 
     highlight(button);
@@ -1113,73 +1253,72 @@
       highlight(button);
     }, 6000);
 
-    overlay(
-      'ok',
-      '轮到你点一下',
-      '点绿色高亮的「立即沟通」。BOSS 会发出你在【设置打招呼语】里配好的内容，扩展不代点。',
-      ''
-    );
+    if (auto) {
+      overlay('ok', '正在替你点', '发出后这里会显示 BOSS 实际发出的那句。', '');
+    } else {
+      overlay(
+        'ok',
+        '轮到你点一下',
+        '点绿色高亮的「立即沟通」。BOSS 会发出你在【设置打招呼语】里配好的内容，扩展不代点。',
+        ''
+      );
+    }
 
+    // 批量模式才需要等真人点击；代点模式没有可信的 click 事件
     const onClick = (event) => {
       const target = event.target;
       if (target !== button && !button.contains(target)) return;
       document.removeEventListener('click', onClick, true);
-
-      let waited = 0;
-      ticker = setInterval(() => {
-        if (settled) return clearInterval(ticker);
-
-        // 点了之后整页跳到聊天页，说明会话已建立（消息已经发出去）
-        if (currentJobId() !== startedId) return finish('greeted', 'navigated');
-
-        const dialog = findSentDialog();
-        if (dialog) {
-          clearInterval(ticker);
-          ticker = null;
-          const sent = dialog.text || '';
-          // 先让用户看清发出去的是什么，再替他关掉弹窗（关弹窗不涉及任何对外动作）
-          setTimeout(() => closeDialog(dialog.box), 1200);
-          if (task.text && sent && !sameText(task.text, sent)) {
-            overlay(
-              'warn',
-              'BOSS 发的是预设语',
-              '实际发出「' + sent.slice(0, 60) + '」，与你配的话术不一致。\n去 BOSS【消息通知-设置打招呼语】改成同一句再继续。',
-              ''
-            );
-            return finish('greeted', 'preset-mismatch', sent);
-          }
-          overlay('ok', '已发出', 'BOSS 已发送「' + (sent || '预设招呼语').slice(0, 60) + '」。', '');
-          return finish('greeted', 'auto-preset', sent);
-        }
-
-        const editor = findEditor();
-        if (editor) {
-          settled = true;
-          stopWatch();
-          finishWithEditor(editor, task, report);
-          return;
-        }
-
-        waited += 300;
-        if (waited >= 12000) {
-          clearInterval(ticker);
-          ticker = null;
-          overlayAsk('没检测到结果', '这条消息实际发出去了吗？', [
-            { label: '发出去了', cb: () => finish('greeted', 'manual-confirm') },
-            { label: '没反应', cb: () => finish('failed', 'uncertain') }
-          ]);
-          setTimeout(() => finish('failed', 'uncertain-timeout'), 15000);
-        }
-      }, 300);
+      ticker = setInterval(inspect, 300);
     };
 
-    document.addEventListener('click', onClick, true);
+    if (!auto) {
+      document.addEventListener('click', onClick, true);
+      // 30 秒没点只提示，不自动跳过也不自动发——漏发和误发都不可接受
+      setTimeout(() => {
+        if (settled) return;
+        overlay('warn', '这条还没点', '点绿色高亮的「立即沟通」，或按页面顶部【跳过这条】放弃它。', '');
+      }, 30000);
+      return;
+    }
 
-    // 30 秒没点只提示，不自动跳过也不自动发——漏发和误发都不可接受
+    // observer 负责第一时间，轮询负责兜底：有的弹窗异步渲染后原地替换，
+    // 单靠 observer 只看得到最终态，会漏掉中间出现的标题。
+    try {
+      observer = new MutationObserver(inspect);
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    } catch (error) {
+      observer = null;
+    }
+    ticker = setInterval(inspect, 400);
+
+    // 让点击排在当前渲染帧之后，免得和页面自己的挂载抢同一个 tick
     setTimeout(() => {
       if (settled) return;
-      overlay('warn', '这条还没点', '点绿色高亮的「立即沟通」，或按页面顶部【跳过这条】放弃它。', '');
-    }, 30000);
+      try {
+        button.click();
+      } catch (error) {
+        overlay('warn', '点击没生效', '按钮被页面拦住了，请自己点绿色高亮的「立即沟通」。', '');
+      }
+    }, 350);
+
+    // 12 秒没有任何可见结果：先查是不是被 BOSS 拒了。查不出就记「待确认」，
+    // 宁可标黄让人去看一眼，也不要静默丢掉——丢掉就会重复骚扰。
+    setTimeout(() => {
+      if (settled) return;
+      const quota = findQuotaToast();
+      if (quota) {
+        overlay('warn', 'BOSS 拒了这一条', quota, '');
+        return finish('failed', 'quota');
+      }
+      overlay(
+        'warn',
+        '点了但没抓到确认',
+        'BOSS 没弹确认框，先记为「待确认」。去【消息】里看一眼这条到底发出去没有。',
+        ''
+      );
+      finish('greeted', 'unverified');
+    }, 12000);
   }
 
   function copyText(text) {
