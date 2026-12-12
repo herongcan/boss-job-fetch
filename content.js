@@ -1126,7 +1126,10 @@
           action: 'greetDone',
           jobId: jobId,
           sent: sent || '',
-          unverified: reason === 'unverified'
+          unverified: reason === 'unverified',
+          // 「待确认」「BOSS 发的是预设语」这两个结论要人再看一眼，
+          // 页面别按默认节奏关，多留几秒。
+          hold: reason === 'unverified' || reason === 'preset-mismatch'
         });
         if (reply && reply.catch) reply.catch(() => {});
       } catch (error) {
@@ -1185,7 +1188,12 @@
       return;
     }
 
-    overlay('ok', '话术已填好，正在发送', '发送键可能要零点几秒才亮起来，这里会自动点它。', '');
+    overlay(
+      'ok',
+      '话术已填好，正在发送',
+      '发送键可能要零点几秒才亮起来，这里会自动点它。' + (task.closeOnDone ? '发出后本页自动关闭。' : ''),
+      ''
+    );
     setTimeout(() => {
       if (settledEditor(editor)) return;
       const send = findSendButton();
@@ -1313,7 +1321,12 @@
       ticker = setInterval(inspect, 400);
 
       if (way !== 'mouse') {
-        overlay('ok', '已替你点下', '发出后这里会显示 BOSS 实际发出的那句。', '');
+        overlay(
+          'ok',
+          '已替你点下',
+          '发出后这里会显示 BOSS 实际发出的那句。' + (task.closeOnDone ? '本页随后会自动关闭。' : ''),
+          ''
+        );
         dispatchClick(button);
       }
 

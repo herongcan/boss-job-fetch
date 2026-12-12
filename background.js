@@ -21,6 +21,13 @@ const APPLY_KEY = 'applyTask';
 const APPLY_LOG_KEY = 'applyLog';
 const GREETED_KEY = 'greeted';
 const APPLY_CONFIG_KEY = 'applyConfig';
+// 数据页为单条打招呼开的标签页。只用来判断「这个页面是不是我开的」，
+// 关的时候只认登记过的 id，用户自己打开的详情页永远不在这个表里。
+const GREET_TABS_KEY = 'greetTabs';
+// 发出去之后先让人看清浮层上的结果，再收页面。关太快会显得像闪退。
+const CLOSE_DELAY = 1800;
+// 需要人判断的结论（待确认、预设语不一致）留足阅读时间
+const HOLD_DELAY = 5000;
 
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
@@ -469,6 +476,31 @@ async function runScoreTick() {
 
 // ---- 批量沟通（B 档）：读状态、导航下一条 ----
 
+/**
+ * 关掉扩展自己开的那个标签页。
+ *
+ * 只接受明确属于扩展的 tabId（单条走 greetTabs 登记，批量走 task.tabId）。
+ * 不按 URL 关、也不找「当前活动标签」——同在 zhipin.com 上，用户自己开的
+ * 岗位页和扩展开的长得一模一样，按 URL 关迟早会关错。
+ * 标签页已经不在了不算失败：Chrome 会在重开/崩溃时清掉，没必要报警。
+ */
+async function closeTab(tabId) {
+  if (tabId === null || tabId === undefined) return false;
+  try {
+    await chrome.tabs.remove(tabId);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+// 关页面要排在回消息之后：handle 的返回值要送回那个页面，
+// 当场 remove 会把消息通道一起掐断，页面侧收到的是「消息端口已关闭」。
+function closeTabSoon(tabId) {
+  if (tabId === null || tabId === undefined) return;
+  setTimeout(() => closeTab(tabId), 600);
+}
+
 async function readApply() {
   const data = await chrome.storage.local.get([APPLY_KEY, APPLY_LOG_KEY, GREETED_KEY, APPLY_CONFIG_KEY]);
   return {
@@ -507,7 +539,13 @@ async function applyNavigate(task, options) {
   if (!next) {
     t.status = 'done';
     t.updatedAt = Date.now();
-    return { task: await writeApplyTask(t), done: true };
+    // 顺序不能反：先把 done 和空 tabId 落盘，再关页面。
+    // 先关的话 onRemoved 会读到上一条写的 waiting，把已完成的任务改成「已暂停」。
+    const staleTabId = t.tabId;
+    t.tabId = null;
+    const saved = await writeApplyTask(t);
+    closeTabSoon(staleTabId);
+    return { task: saved, done: true };
   }
 
   const item = t.items[next.id];
@@ -947,7 +985,11 @@ async function handle(message, sender) {
     if (ApplyQueue.isFinished(state.task)) {
       const done = state.task;
       done.status = 'done';
-      return { success: true, task: await writeApplyTask(done), summary: ApplyQueue.summarize(done) };
+      const staleTabId = done.tabId;
+      done.tabId = null;
+      const saved = await writeApplyTask(done);
+      closeTabSoon(staleTabId);
+      return { success: true, task: saved, summary: ApplyQueue.summarize(saved) };
     }
     const nav = await applyNavigate(state.task, { windowId: message.windowId });
     return Object.assign({ success: true, summary: ApplyQueue.summarize(nav.task) }, nav);
@@ -966,8 +1008,12 @@ async function handle(message, sender) {
   }
 
   if (action === 'applyReset') {
+    // 放弃本轮：队列页也没必要留着，否则会一直停在某个详情页上没人管
+    const state = await readApply();
+    const staleTabId = state.task.tabId;
     const task = ApplyQueue.normalizeTask({});
     await writeApplyTask(task);
+    closeTabSoon(staleTabId);
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
   }
 
@@ -985,6 +1031,21 @@ async function handle(message, sender) {
     if (message.unverified) greeted[jobId].unverified = true;
     if (message.sent) greeted[jobId].sent = String(message.sent).slice(0, 200);
     await chrome.storage.local.set({ [GREETED_KEY]: greeted });
+
+    // 单条：这个页面是数据页开的，发完就收工。
+    // 判定依据只有 greetTabs 里的登记——用户自己开着岗位页再看一眼时，
+    // 那条 tabId 不在表里，不会被顺手关掉。
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId !== null && tabId !== undefined) {
+      const owned = (await chrome.storage.local.get(GREET_TABS_KEY))[GREET_TABS_KEY];
+      const tabs = owned && typeof owned === 'object' ? Object.assign({}, owned) : {};
+      if (tabs[tabId]) {
+        delete tabs[tabId];
+        await chrome.storage.local.set({ [GREET_TABS_KEY]: tabs });
+        // 「待确认」「预设语不一致」这类结论要人读一眼，多留几秒再收页面
+        setTimeout(() => closeTab(tabId), message.hold ? HOLD_DELAY : CLOSE_DELAY);
+      }
+    }
     return { success: true };
   }
 
@@ -1011,7 +1072,11 @@ async function handle(message, sender) {
       task.status = 'done';
       task.note = '手动结束';
       task.updatedAt = Date.now();
-      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task) };
+      const staleTabId = task.tabId;
+      task.tabId = null;
+      const saved = await writeApplyTask(task);
+      closeTabSoon(staleTabId);
+      return { success: true, task: saved, summary: ApplyQueue.summarize(saved) };
     }
 
     task = ApplyQueue.commit(task, jobId, status, message.reason, message.sent);
@@ -1044,7 +1109,13 @@ async function handle(message, sender) {
     if (ApplyQueue.isFinished(task)) {
       task.status = 'done';
       task.updatedAt = Date.now();
-      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), done: true };
+      // 最后一条处理完就把队列页关掉，别留一个停在详情页的孤儿标签。
+      // 同样先落盘再关：让 onRemoved 看到一个没有 tabId 的已完成任务。
+      const staleTabId = task.tabId;
+      task.tabId = null;
+      const saved = await writeApplyTask(task);
+      closeTabSoon(staleTabId);
+      return { success: true, task: saved, summary: ApplyQueue.summarize(saved), done: true };
     }
 
     // 留 1.2 秒让用户看一眼刚才的结果再翻页，节奏也更接近真人

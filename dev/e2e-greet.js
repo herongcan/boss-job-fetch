@@ -340,6 +340,18 @@ const FAKE_HTML = `<!DOCTYPE html>
     await fetch(`http://127.0.0.1:${PORT}/json/close/${check.targetId}`);
     await sleep(300);
 
+    // 自动关页只认数据页登记过的 tabId。这个页面是测试脚本自己开的、没登记，
+    // 必须原样留着——否则用户正在读的岗位页会在发完一条后凭空消失。
+    await sleep(2500);
+    let survived = false;
+    try {
+      survived = (await page.eval('1 + 1')) === 2;
+    } catch (error) {
+      survived = false;
+    }
+    if (survived) ok('没登记过的详情页没被关闭（只关扩展自己开的那个）');
+    else bad('把不是自己开的页面关掉了');
+
     console.log('\n== 4a. 按钮翻成「继续沟通」但不弹窗 → 靠按钮状态判定已发 ==');
     const seed2 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1200);

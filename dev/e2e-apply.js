@@ -80,7 +80,15 @@ class Cdp {
   send(method, params = {}) {
     const id = ++this.id;
     this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((res, rej) => this.pending.set(id, { res, rej }));
+    const call = new Promise((res, rej) => this.pending.set(id, { res, rej }));
+    // 页面被导航/关闭时 CDP 可能既不回结果也不报错，没有超时就会一直挂着
+    const guard = new Promise((res, rej) => {
+      setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(method + ' 10s 无响应'));
+      }, 10000);
+    });
+    return Promise.race([call, guard]);
   }
   async eval(expr) {
     const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
@@ -411,6 +419,83 @@ function makeCert(dir) {
     await sleep(2500);
     if (jobHits.length === beforeCount) ok('暂停后没有继续导航');
     else bad('暂停后仍在导航', jobHits.join(' → '));
+
+    console.log('\n== 8. 最后一条处理完 → 队列标签页自动关闭 ==');
+    await seed.eval(`document.getElementById('applyResume').click()`);
+    await sleep(4500);
+    if (jobHits[jobHits.length - 1] === 'job-2') ok('恢复后导航到 job-2');
+    else bad('恢复后没导航', jobHits.join(' → '));
+
+    // 键盘流：空格是人按的，扩展照这个意图代点一次。
+    // 复用同一个 tab 导航后老的 ws 会话拿不到新文档的执行上下文，重连一次最干净。
+    const pages2 = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+    const job2Target = pages2.find((p) => p.url.indexOf('job_detail/job-2') >= 0);
+    if (!job2Target) {
+      bad('找不到 job-2 的 target', pages2.map((p) => p.url).join(', '));
+      throw new Error('无 job-2 页面');
+    }
+    const page2 = await Cdp.connect(job2Target.webSocketDebuggerUrl);
+    await page2.send('Runtime.enable');
+    await page2.send('Page.enable');
+    // 老连接别留着：同一个 target 挂两个会话时，evaluate 有时直接不给回结果
+    page.close();
+    await sleep(600);
+    const ready = await page2.eval(`({ url: location.pathname, btn: !!document.querySelector('.btn-startchat') })`);
+    if (ready.btn) ok('job-2 页面就绪：' + ready.url);
+    else bad('job-2 页面没渲染出按钮', JSON.stringify(ready));
+
+    // 按空格前先确认这条还没被处理：这样「done」才能归因到空格，而不是别的路径
+    const beforeKey = await seed.eval(`(async () => {
+      const t = (await chrome.storage.local.get('applyTask')).applyTask;
+      return { status: t.status, cursor: t.cursor, result: Object.keys(t.result || {}) };
+    })()`);
+    if (beforeKey.status === 'waiting' && beforeKey.result.indexOf('job-2') < 0) {
+      ok('按空格前这条仍是待处理（status=waiting）');
+    } else {
+      bad('按空格前的状态不对', JSON.stringify(beforeKey));
+    }
+
+    // 用 CDP 输入管线按空格：产生的是可信按键（isTrusted=true），
+    // 和人在页面上按一下没有区别，也顺带避开了「脚本派发事件」这个测试假象。
+    // 注意按下去之后这条就是最后一条，任务会立刻收尾并关页，
+    // 所以这里不再回读页面上的变量——页面很快就不在了，那正是要验的结果。
+    await page2.send('Page.bringToFront');
+    await page2.send('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32
+    });
+    await page2.send('Input.dispatchKeyEvent', {
+      type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32
+    });
+
+    // 等结果判定 + 延迟关页
+    await sleep(6000);
+    const finalState = await seed.eval(`(async () => (await chrome.storage.local.get('applyTask')).applyTask)()`);
+    if (finalState.status === 'done') ok('任务收尾为 done');
+    else bad('任务没收尾', finalState && finalState.status);
+    if (finalState.result && finalState.result['job-2'] && finalState.result['job-2'].status === 'greeted') {
+      ok('job-2 记为已发送（空格 → 代点 → 读回文案 → 记账）');
+    } else {
+      bad('job-2 结账不对', JSON.stringify(finalState && finalState.result));
+    }
+    if (finalState.tabId === null || finalState.tabId === undefined) ok('tabId 已清空');
+    else bad('tabId 还留着', String(finalState.tabId));
+
+    // 关页是真的关：CDP 的 target 列表里不该再有停在详情页的页面
+    const left = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+    const stray = left.filter((p) => p.url.indexOf('job_detail') >= 0);
+    if (stray.length === 0) ok('队列标签页已关闭，没留下停在详情页的孤儿');
+    else bad('标签页还开着', stray.map((p) => p.url).join(', '));
+
+    const doneUi = await seed.eval(`({
+      title: document.getElementById('applyTitle').textContent,
+      note: document.getElementById('applyNote').textContent,
+      boxHidden: document.getElementById('applyBox').hidden
+    })`);
+    if (!doneUi.boxHidden && doneUi.title.indexOf('已完成') >= 0) ok('数据页标题：' + doneUi.title);
+    else bad('数据页没显示完成', JSON.stringify(doneUi));
+    // done 之后 tabId 已空，onRemoved 不该把已完成的任务改回「已暂停」
+    if (doneUi.note.indexOf('已自动关闭') >= 0) ok('数据页说明了标签页已关闭');
+    else bad('没说明关闭', doneUi.note);
 
     // 截图留档
     const shotDir = path.join(__dirname, 'shots');

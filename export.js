@@ -1205,7 +1205,7 @@ async function greetJob(button) {
     for (const key of Object.keys(tasks)) {
       if (!tasks[key] || now - (tasks[key].at || 0) > 5 * 60 * 1000) delete tasks[key];
     }
-    tasks[id] = { text: text, at: now };
+    tasks[id] = { text: text, at: now, closeOnDone: true };
 
     // 先落 storage 再开标签页。反过来的话页面可能比任务先到，那一趟就白开了。
     // 注意这里**不写 greeted**：还没发出去。等页面确认发出后会回 greetDone，
@@ -1216,8 +1216,22 @@ async function greetJob(button) {
 
     // 岗位页必须开在当前窗口：无痕里点「打招呼」却在普通窗口打开，
     // 用的就是另一个账号的登录态，话术会发错人。
-    await openInThisWindow(job.url, { active: true });
-    toast('已打开岗位页：会自动点「立即沟通」，发出后这一行会变绿（待确认的标黄）');
+    const opened = await openInThisWindow(job.url, { active: true });
+
+    // 登记这个 tabId：后台收到 greetDone 后据此关掉它。
+    // 不能按 URL 关——用户自己开着的岗位页和扩展开的页面地址一模一样，
+    // 只有「我开的这个 id」才是可以动的。
+    if (opened && opened.tab && opened.tab.id !== null && opened.tab.id !== undefined) {
+      const saved = await chrome.storage.local.get('greetTabs');
+      const owned = saved.greetTabs && typeof saved.greetTabs === 'object' ? saved.greetTabs : {};
+      for (const key of Object.keys(owned)) {
+        if (now - (owned[key].at || 0) > 10 * 60 * 1000) delete owned[key];
+      }
+      owned[opened.tab.id] = { jobId: id, at: now };
+      await chrome.storage.local.set({ greetTabs: owned });
+    }
+
+    toast('已打开岗位页：自动点「立即沟通」，发出后这一行变绿，页面会自动关闭');
   } catch (error) {
     toast('打开失败：' + ((error && error.message) || error));
   } finally {
@@ -1381,11 +1395,15 @@ function paintApply(task) {
 
   const notes = [];
   if (t.status === 'waiting') {
-    notes.push('<div>当前页已就位：点绿色高亮的「立即沟通」或按 Enter，完成后自动跳下一条。</div>');
-    notes.push('<div>扩展不代点、不代发；等太久可点顶部【跳过这条】。</div>');
+    notes.push('<div>当前页已就位：按空格发送这一条，完成后自动跳下一条。</div>');
+    notes.push('<div>空格由扩展代点一次，不用再去鼠标找按钮；等太久可点顶部【跳过这条】。</div>');
   }
   else if (t.status === 'paused') notes.push(`<div class="warn">已暂停：${escapeHtml(t.pauseReason || '未知原因')}</div>`);
-  else if (t.status === 'done') notes.push(`<div>本轮结束：发送 ${s.greeted} 条，跳过 ${s.skipped} 条，失败 ${s.failed} 条。</div>`);
+  else if (t.status === 'done') {
+    notes.push(`<div>本轮结束：发送 ${s.greeted} 条，跳过 ${s.skipped} 条，失败 ${s.failed} 条。</div>`);
+    // 队列页在最后一条处理完就被关掉了，这里明说一下，免得以为页面崩了
+    notes.push('<div>队列标签页已自动关闭。</div>');
+  }
 
   const failedIds = Object.keys(t.result).filter((id) => t.result[id].status === 'failed');
   if (failedIds.length) notes.push(`<div>有 ${failedIds.length} 条没成功，可单独重试或稍后再说。</div>`);
