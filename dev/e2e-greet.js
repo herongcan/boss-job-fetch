@@ -441,7 +441,7 @@ const FAKE_HTML = `<!DOCTYPE html>
     await fetch(`http://127.0.0.1:${PORT}/json/close/${check3.targetId}`);
     await sleep(300);
 
-    console.log('\n== 5. 批量模式仍由人点，扩展不代点 ==');
+    console.log('\n== 5. 批量：不自动点，按空格才发 ==');
     const seed3 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1200);
     await seed3.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': {
@@ -473,10 +473,45 @@ const FAKE_HTML = `<!DOCTYPE html>
         overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
       };
     })()`);
-    if (batchState.clicks === 0) ok('批量没有代点（连续脚本点击才是风控最认的特征）');
-    else bad('批量被代点了', 'clicks=' + batchState.clicks);
-    if (batchState.overlay.indexOf('轮到你点一下') >= 0) ok('批量浮层要求人工确认');
+    if (batchState.clicks === 0) ok('批量没有自动代点（连续脚本点击才是风控最认的特征）');
+    else bad('批量被自动代点了', 'clicks=' + batchState.clicks);
+    if (batchState.overlay.indexOf('按空格发这条') >= 0) ok('浮层提示按空格发送');
     else bad('批量浮层文案不对', batchState.overlay.replace(/\s+/g, ' '));
+
+    // 焦点在输入框里时不能抢空格，否则用户在页面里打字会被吞
+    await page3.eval(`(() => {
+      const box = document.createElement('input');
+      box.id = '__probe';
+      document.body.appendChild(box);
+      box.focus();
+      box.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await sleep(400);
+    const typing = await page3.eval(`window.__btnClicks || 0`);
+    if (typing === 0) ok('焦点在输入框时空格不被抢');
+    else bad('输入框里的空格被抢走了', 'clicks=' + typing);
+
+    console.log('\n== 5b. 按一下空格 → 代点并把结果读回来 ==');
+    // 从 body 冒泡到 document，和真人按键的传播路径一致（capture 阶段命中）
+    await page3.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {
+      key: ' ', bubbles: true, cancelable: true
+    })), true`);
+    await sleep(2400);
+    const batchAfter = await page3.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
+      return {
+        clicks: window.__btnClicks || 0,
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
+        dialogs: document.querySelectorAll('.dialog-wrap').length
+      };
+    })()`);
+    if (batchAfter.clicks === 1) ok('按一次空格只点了 1 次');
+    else bad('空格触发次数不对', 'clicks=' + batchAfter.clicks);
+    if (batchAfter.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('批量也把实际发出的文案读回来了');
+    else bad('批量没读到文案', batchAfter.overlay.replace(/\s+/g, ' '));
+    if (batchAfter.dialogs === 0) ok('弹窗照样自动关闭，不挡下一条');
+    else bad('弹窗还挂着', 'dialogs=' + batchAfter.dialogs);
 
     console.log('\n== 6. 文案一致时不误报 ==');
     // 重新种一条任务，把页面预设语设成与任务完全相同，应走「已发出」而不是警告

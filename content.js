@@ -785,6 +785,45 @@
     }, 8000);
   }
 
+  /**
+   * 派发一次完整的鼠标点击序列。
+   *
+   * 不用 element.click() 是因为它只发一个 click：没有 pointerdown/mousedown 这些前置动作，
+   * 页面里任何「按下态」「防拖拽误触」的判断都会失真。补齐序列更接近一次真实点击。
+   *
+   * 必须清楚的是：这里面所有事件的 isTrusted 都是 false。
+   * 脚本派发的事件永远拿不到可信标记——唯一例外是走 chrome.debugger 的
+   * Input.dispatchMouseEvent，那个由浏览器输入管线生成，能拿到 true（代价是调试横幅）。
+   */
+  function dispatchClick(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+      button: 0,
+      view: window
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { buttons: 1 })));
+      el.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, base, { buttons: 1 })));
+      el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { buttons: 0 })));
+      el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, base, { buttons: 0 })));
+      el.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { buttons: 0 })));
+      return true;
+    } catch (error) {
+      try {
+        el.click();
+        return true;
+      } catch (inner) {
+        return false;
+      }
+    }
+  }
+
   // 浮层用 shadow root，避免和 BOSS 的全局样式互相污染
   function overlay(tone, title, detail, actionLabel, onAction) {
     const host = document.createElement('div');
@@ -881,7 +920,14 @@
     tools.appendChild(skip);
     tools.appendChild(pause);
     tools.appendChild(stop);
+
+    // 按键提示放在按钮左边：手不用离开键盘，比找鼠标点按钮快得多
+    const hint = document.createElement('div');
+    hint.style.cssText = 'flex:none;color:#8b98a5;font-size:12px;margin-right:4px';
+    hint.textContent = '空格发送';
+
     bar.appendChild(label);
+    bar.appendChild(hint);
     bar.appendChild(tools);
     shadow.appendChild(bar);
     document.documentElement.appendChild(host);
@@ -1182,7 +1228,8 @@
     let clickedAt = Date.now();
 
     const stopWatch = () => {
-      document.removeEventListener('click', onClick, true);
+      document.removeEventListener('click', onMouse, true);
+      document.removeEventListener('keydown', onKey, true);
       if (ticker) clearInterval(ticker);
       if (glowTimer) clearInterval(glowTimer);
       if (observer) observer.disconnect();
@@ -1244,6 +1291,69 @@
       if (currentJobId() !== startedId) finish('greeted', 'navigated');
     };
 
+    // 开始观察。way 表示「谁按下去的」：
+    //   auto  = 单条，扩展自己点
+    //   key   = 批量，人按了空格，扩展照他的意思点
+    //   mouse = 批量，人自己点的，扩展只围观
+    // 三者共用同一套判定，差别只在谁触发。
+    function begin(way) {
+      if (settled) return;
+      document.removeEventListener('click', onMouse, true);
+      document.removeEventListener('keydown', onKey, true);
+      clickedAt = Date.now();
+
+      // observer 负责第一时间，轮询负责兜底：有的弹窗异步渲染后原地替换，
+      // 单靠 observer 只看得到最终态，会漏掉中间出现的标题。
+      try {
+        observer = new MutationObserver(inspect);
+        observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      } catch (error) {
+        observer = null;
+      }
+      ticker = setInterval(inspect, 400);
+
+      if (way !== 'mouse') {
+        overlay('ok', '已替你点下', '发出后这里会显示 BOSS 实际发出的那句。', '');
+        dispatchClick(button);
+      }
+
+      // 12 秒没有任何可见结果：先查是不是被 BOSS 拒了。查不出就记「待确认」，
+      // 宁可标黄让人去看一眼，也不要静默丢掉——丢掉就会重复骚扰。
+      setTimeout(() => {
+        if (settled) return;
+        const quota = findQuotaToast();
+        if (quota) {
+          overlay('warn', 'BOSS 拒了这一条', quota, '');
+          return finish('failed', 'quota');
+        }
+        overlay(
+          'warn',
+          '点了但没抓到确认',
+          'BOSS 没弹确认框，先记为「待确认」。去【消息】里看一眼这条到底发出去没有。',
+          ''
+        );
+        finish('greeted', 'unverified');
+      }, 12000);
+    }
+
+    function onMouse(event) {
+      const target = event.target;
+      if (target !== button && !button.contains(target)) return;
+      begin('mouse');
+    }
+
+    // 批量模式：手不用离开键盘。空格或回车发这一条；焦点在输入框里时不抢，
+    // 否则用户想在页面搜索框里打个空格都会被拦掉。
+    function onKey(event) {
+      if (settled) return;
+      if (event.key !== ' ' && event.key !== 'Enter') return;
+      const target = event.target;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      begin('key');
+    }
+
     highlight(button);
     // 高亮 8 秒会褪色，用户可能要想一会儿，逐次补亮（最多 5 次）
     let glow = 0;
@@ -1255,70 +1365,25 @@
 
     if (auto) {
       overlay('ok', '正在替你点', '发出后这里会显示 BOSS 实际发出的那句。', '');
-    } else {
-      overlay(
-        'ok',
-        '轮到你点一下',
-        '点绿色高亮的「立即沟通」。BOSS 会发出你在【设置打招呼语】里配好的内容，扩展不代点。',
-        ''
-      );
-    }
-
-    // 批量模式才需要等真人点击；代点模式没有可信的 click 事件
-    const onClick = (event) => {
-      const target = event.target;
-      if (target !== button && !button.contains(target)) return;
-      document.removeEventListener('click', onClick, true);
-      ticker = setInterval(inspect, 300);
-    };
-
-    if (!auto) {
-      document.addEventListener('click', onClick, true);
-      // 30 秒没点只提示，不自动跳过也不自动发——漏发和误发都不可接受
-      setTimeout(() => {
-        if (settled) return;
-        overlay('warn', '这条还没点', '点绿色高亮的「立即沟通」，或按页面顶部【跳过这条】放弃它。', '');
-      }, 30000);
+      // 让点击排在当前渲染帧之后，免得和页面自己的挂载抢同一个 tick
+      setTimeout(() => begin('auto'), 350);
       return;
     }
 
-    // observer 负责第一时间，轮询负责兜底：有的弹窗异步渲染后原地替换，
-    // 单靠 observer 只看得到最终态，会漏掉中间出现的标题。
-    try {
-      observer = new MutationObserver(inspect);
-      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-    } catch (error) {
-      observer = null;
-    }
-    ticker = setInterval(inspect, 400);
+    overlay(
+      'ok',
+      '按空格发这条',
+      '按一下空格，我替你点「立即沟通」；也可以自己点绿色高亮的按钮。BOSS 会发出你在【设置打招呼语】里配好的内容。',
+      ''
+    );
+    document.addEventListener('click', onMouse, true);
+    document.addEventListener('keydown', onKey, true);
 
-    // 让点击排在当前渲染帧之后，免得和页面自己的挂载抢同一个 tick
+    // 30 秒没动只提示，不自动跳过也不自动发——漏发和误发都不可接受
     setTimeout(() => {
       if (settled) return;
-      try {
-        button.click();
-      } catch (error) {
-        overlay('warn', '点击没生效', '按钮被页面拦住了，请自己点绿色高亮的「立即沟通」。', '');
-      }
-    }, 350);
-
-    // 12 秒没有任何可见结果：先查是不是被 BOSS 拒了。查不出就记「待确认」，
-    // 宁可标黄让人去看一眼，也不要静默丢掉——丢掉就会重复骚扰。
-    setTimeout(() => {
-      if (settled) return;
-      const quota = findQuotaToast();
-      if (quota) {
-        overlay('warn', 'BOSS 拒了这一条', quota, '');
-        return finish('failed', 'quota');
-      }
-      overlay(
-        'warn',
-        '点了但没抓到确认',
-        'BOSS 没弹确认框，先记为「待确认」。去【消息】里看一眼这条到底发出去没有。',
-        ''
-      );
-      finish('greeted', 'unverified');
-    }, 12000);
+      overlay('warn', '这条还等着你', '按空格发这条，或按页面顶部【跳过这条】放弃它。', '');
+    }, 30000);
   }
 
   function copyText(text) {
