@@ -397,6 +397,74 @@ function makeJobs(n) {
     }
     if (afterResume.task.status === 'running' || afterResume.task.status === 'done') ok('状态回到可运行');
 
+    console.log('\n== 6b. 勾选 3 条就只打这 3 条 ==');
+    // 回归 bug：之前点「AI 批量打分」永远按 scope 跑全库，勾选形同虚设
+    await refreshSw();
+    await swCdp.eval(`(async () => {
+      await chrome.storage.local.set({
+        jobs: ${JSON.stringify(makeJobs(12))},
+        scores: {},
+        scoreTask: { status: 'idle' }
+      });
+    })()`);
+    await dash.eval(`location.reload()`);
+    await sleep(2000);
+
+    // 每勾一条都会重绘表格，旧节点脱离文档后再 click 不会冒泡到 document，
+    // 所以每次都要重新查一次（跟真人一条一条点等价）
+    const ticked = await dash.eval(`(() => {
+      const want = ['bulk-1', 'bulk-2', 'bulk-3'];
+      const hit = [];
+      want.forEach((id) => {
+        const box = document.querySelector('input[data-pick="' + id + '"]');
+        if (box && !box.checked) { box.click(); hit.push(id); }
+      });
+      return { hit: hit.length, rows: document.querySelectorAll('input[data-pick]').length };
+    })()`);
+    if (ticked.hit === 3) ok('勾上 3 条（列表共 ' + ticked.rows + ' 行）');
+    else bad('勾选没生效', JSON.stringify(ticked));
+
+    await dash.eval(`document.getElementById('btnBulkScore').click()`);
+    await sleep(800);
+    const pickedUi = await dash.eval(`({
+      title: document.getElementById('bulkTitle').textContent,
+      meta: document.getElementById('bulkMeta').textContent,
+      startText: document.getElementById('bulkStart').textContent,
+      scopeHidden: document.getElementById('bulkScope').hidden,
+      note: document.getElementById('bulkNote').textContent
+    })`);
+    if (/已勾选 3 条/.test(pickedUi.title)) ok('确认区标题标出勾选条数：' + pickedUi.title);
+    else bad('标题没标勾选条数', pickedUi.title);
+    if (/待精判 3 \/ 3/.test(pickedUi.meta)) ok('待精判按名单算：' + pickedUi.meta);
+    else bad('待精判条数不对（可能还是全库 12）', pickedUi.meta);
+    if (pickedUi.scopeHidden) ok('勾选模式下隐藏「全库范围」下拉，避免两套范围打架');
+    else bad('范围下拉还在，用户会以为能选全库');
+    if (/只打这 3 条/.test(pickedUi.startText)) ok('按钮文案改成「' + pickedUi.startText + '」');
+
+    await dash.eval(`document.getElementById('bulkStart').click()`);
+    await sleep(2500);
+    const pickedRun = await swCdp.eval(`(async () => {
+      const st = await chrome.storage.local.get(['scoreTask', 'scores']);
+      const sc = st.scores || {};
+      const task = st.scoreTask || {};
+      return {
+        scope: task.scope,
+        ids: task.ids || [],
+        done: task.done,
+        total: task.total,
+        aiIds: Object.keys(sc).filter(k => sc[k].by === 'ai').sort()
+      };
+    })()`);
+    if (pickedRun.scope === 'picked' && pickedRun.ids.length === 3) ok('任务记为 scope=picked，名单 3 条');
+    else bad('任务范围记错', JSON.stringify({ scope: pickedRun.scope, ids: pickedRun.ids }));
+    if (pickedRun.aiIds.join(',') === 'bulk-1,bulk-2,bulk-3') {
+      ok('只有勾选的 3 条拿到 AI 分：' + pickedRun.aiIds.join(','));
+    } else {
+      bad('AI 分打到了不该打的条上', pickedRun.aiIds.join(','));
+    }
+    if (pickedRun.total === 3 && pickedRun.done === 3) ok('进度按 3 条算，不是全库 12 条');
+    else bad('进度总数不对', 'done=' + pickedRun.done + ' total=' + pickedRun.total);
+
     console.log('\n== 7. 无异常 ==');
     const errors = await dash.eval(`window.__errs || 0`);
     if (!errors) ok('数据页无未捕获异常');

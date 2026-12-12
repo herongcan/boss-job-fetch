@@ -778,15 +778,19 @@ let applyPreview = null;
 let applyTask = ApplyQueue.normalizeTask(null);
 
 /** 本地数一遍「还没 AI 精判、且规则分够格」的条数。不改存储，只为了让确认面板有个准数 */
-function estimatePending(scope) {
+// 勾选模式下只算勾选的：勾了就是明确授权，不再按 60 分门槛二次筛选
+function estimatePending(scope, ids) {
   if (!profile || !(profile.titles || []).length) return 0;
+  const pickedSet = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
   let count = 0;
   for (const job of jobs) {
     if (!job || job.id == null) continue;
-    const rec = scores[String(job.id)];
+    const id = String(job.id);
+    if (pickedSet && !pickedSet.has(id)) continue;
+    const rec = scores[id];
     // 有规则分不算完成——AI 精判过才算
     if (rec && rec.v === profileVersion && rec.by === 'ai') continue;
-    if (scope === 'good') {
+    if (!pickedSet && scope === 'good') {
       const rule = rec && rec.v === profileVersion ? rec : ScoreRules.scoreJob(profile, job);
       if (!rule || rule.score < ScoreQueue.MIN_RULE_SCORE) continue;
     }
@@ -812,7 +816,12 @@ function renderBulk(raw) {
   const done = t.status === 'done';
   const setup = t.status === 'idle' || done;
 
-  $('bulkScope').hidden = !setup;
+  const setScope = $('bulkScope');
+  const pickedIds = Array.from(picked);
+  const pickedMode = pickedIds.length > 0;
+  // 勾选的优先级高于范围下拉：勾了 5 条却还按「全库规则分≥60」跑，是这一版修掉的 bug
+  setScope.hidden = !setup || pickedMode;
+
   $('bulkStart').hidden = !setup;
   $('bulkPause').hidden = !running;
   $('bulkResume').hidden = !paused;
@@ -829,32 +838,51 @@ function renderBulk(raw) {
   note.className = 'bulk-note';
 
   if (setup) {
-    const scope = $('bulkScope').value || 'good';
-    const n = estimatePending(scope);
+    const scope = pickedMode ? 'picked' : ($('bulkScope').value || 'good');
+    const n = estimatePending(scope, pickedIds);
     const cost = ScoreQueue.estimateCost(n);
-    $('bulkTitle').textContent = done ? 'AI 打分已完成' : 'AI 批量打分';
-    $('bulkMeta').textContent = done
-      ? p.done + ' 条' + (p.failed ? ' · 失败 ' + p.failed : '')
-      : '待精判 ' + n + ' 条';
+    if (done) {
+      $('bulkTitle').textContent = 'AI 打分已完成';
+      $('bulkMeta').textContent = p.done + ' 条' + (p.failed ? ' · 失败 ' + p.failed : '');
+    } else if (pickedMode) {
+      $('bulkTitle').textContent = 'AI 批量打分 · 已勾选 ' + pickedIds.length + ' 条';
+      $('bulkMeta').textContent = '待精判 ' + n + ' / ' + pickedIds.length + ' 条';
+    } else {
+      $('bulkTitle').textContent = 'AI 批量打分';
+      $('bulkMeta').textContent = '待精判 ' + n + ' 条';
+    }
     $('bulkStart').disabled = !n;
+    $('bulkStart').textContent = pickedMode ? '只打这 ' + n + ' 条' : '开始';
     if (done) {
       note.textContent = '可以按契合度排序看结果了；再点「开始」会补算新采集的岗位。';
     } else if (!n) {
-      note.textContent = '没有需要打分的岗位：要么都算过了，要么规则分都没到 ' +
-        ScoreQueue.MIN_RULE_SCORE + ' 分。';
+      note.textContent = pickedMode
+        ? '勾选的 ' + pickedIds.length + ' 条都已经是 AI 分了，不用再花一次钱。'
+        : '没有需要打分的岗位：要么都算过了，要么规则分都没到 ' +
+          ScoreQueue.MIN_RULE_SCORE + ' 分。';
+    } else if (pickedMode) {
+      note.textContent = '只跑勾选的 ' + pickedIds.length + ' 条，不再按规则分 ' +
+        ScoreQueue.MIN_RULE_SCORE + ' 分二次筛选（勾了就算授权）。预计 ¥' +
+        cost.low.toFixed(1) + '～' + cost.high.toFixed(1) + '。取消勾选可改回按范围跑全库。';
     } else {
-      note.textContent = '预计花费约 ¥' + cost.low.toFixed(1) + '～' + cost.high.toFixed(1) +
+      note.textContent = '当前按范围跑全库：预计花费约 ¥' + cost.low.toFixed(1) + '～' + cost.high.toFixed(1) +
         '（按你配置的模型计费，只是估算）。每 30 秒跑 5 条，中途可以随时暂停。';
     }
     return;
   }
 
   if (running) {
-    $('bulkTitle').textContent = 'AI 打分中';
+    // 这里读任务自己的名单而不是当前勾选：任务在跑时用户可能已经改了勾选，
+    // 标题要反映「正在跑的那批」，不能跟着复选框跳
+    $('bulkTitle').textContent = t.scope === 'picked'
+      ? 'AI 打分中 · 勾选 ' + t.ids.length + ' 条'
+      : 'AI 打分中';
     $('bulkMeta').textContent = p.done + ' / ' + p.total + (p.failed ? ' · 失败 ' + p.failed : '');
     note.textContent = '每 30 秒处理 5 条，关掉这个页面也会继续跑。';
   } else if (paused) {
-    $('bulkTitle').textContent = 'AI 打分已暂停';
+    $('bulkTitle').textContent = t.scope === 'picked'
+      ? 'AI 打分已暂停 · 勾选 ' + t.ids.length + ' 条'
+      : 'AI 打分已暂停';
     $('bulkMeta').textContent = p.done + ' / ' + p.total;
     note.className = 'bulk-note warn';
     note.textContent = t.pauseReason || '已暂停';
@@ -904,9 +932,13 @@ async function sendBulk(action, extra) {
 }
 
 async function startBulk() {
-  const scope = $('bulkScope').value || 'good';
-  const n = estimatePending(scope);
-  if (!n) return toast('没有需要打分的岗位');
+  // 勾了就跑勾选的，没勾才按范围下拉（全库）跑
+  const pickedIds = Array.from(picked);
+  const scope = pickedIds.length ? 'picked' : ($('bulkScope').value || 'good');
+  const n = estimatePending(scope, pickedIds);
+  if (!n) {
+    return toast(pickedIds.length ? '勾选的岗位都已经是 AI 分了' : '没有需要打分的岗位');
+  }
 
   // 权限申请必须是点击后的第一个异步动作：providerMeta 是预加载的，这里不读 storage
   if (providerMeta && providerMeta.baseUrl) {
@@ -920,7 +952,7 @@ async function startBulk() {
   const btn = $('bulkStart');
   btn.disabled = true;
   try {
-    await sendBulk('scoreQueueStart', { scope: scope });
+    await sendBulk('scoreQueueStart', { scope: scope, ids: pickedIds });
   } finally {
     btn.disabled = false;
   }
@@ -1262,6 +1294,8 @@ function togglePick(id, on) {
   if (on) picked.add(key);
   else picked.delete(key);
   render();
+  // 打分确认区开着的时候，勾选就是它的范围，必须跟着重算条数
+  if ($('bulkBox').dataset.open === '1') renderBulk(bulkTask);
 }
 
 async function openApplyConfirm() {
@@ -1752,7 +1786,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (on) picked.add(String(job.id));
         else picked.delete(String(job.id));
       });
-      return render();
+      render();
+      if ($('bulkBox').dataset.open === '1') renderBulk(bulkTask);
+      return;
     }
     const pickBox = event.target.closest('input[data-pick]');
     if (pickBox) return togglePick(event.target.dataset.pick, event.target.checked);
@@ -1856,14 +1892,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  $('btnBulkScore').addEventListener('click', async () => {    const box = $('bulkBox');
+  $('btnBulkScore').addEventListener('click', async () => {
+    const box = $('bulkBox');
     box.dataset.open = '1';
     await syncBulk();
     // 任务是 idle 且一条都不需要打分时，直接把原因说清楚，别让人对着禁用按钮发愣
-    if (bulkTask.status === 'idle' && !estimatePending($('bulkScope').value || 'good')) {
-      toast(profile && (profile.titles || []).length
-        ? '当前没有需要打分的岗位'
-        : '先填求职画像，没有目标方向算不出契合度');
+    const pickedIds = Array.from(picked);
+    const scope = pickedIds.length ? 'picked' : ($('bulkScope').value || 'good');
+    if (bulkTask.status === 'idle' && !estimatePending(scope, pickedIds)) {
+      if (!(profile && (profile.titles || []).length)) {
+        toast('先填求职画像，没有目标方向算不出契合度');
+      } else if (pickedIds.length) {
+        toast('勾选的 ' + pickedIds.length + ' 条都已经是 AI 分了');
+      } else {
+        toast('当前没有需要打分的岗位');
+      }
     }
   });
 

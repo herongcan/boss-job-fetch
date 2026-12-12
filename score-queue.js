@@ -30,6 +30,7 @@
   const MAX_CONSEC_FAIL = 3;   // 连续失败这么多条就整体暂停，避免一直烧钱
   const MIN_RULE_SCORE = 60;   // 默认只精判规则分达到及格线的岗位
   const COST_PER_ITEM = 0.02;  // 单条成本量级（元），只用于给用户一个预期，不是账单
+  const MAX_IDS = 5000;        // 勾选名单上限，防止把整页 id 当参数塞进来时失控
 
   function nowMs() {
     return Date.now();
@@ -38,8 +39,9 @@
   function emptyTask() {
     return {
       status: 'idle',                  // idle | running | paused | done
-      scope: 'good',                   // good = 只跑规则分达标 | all = 全部未评分
+      scope: 'good',                   // good = 只跑规则分达标 | all = 全部未评分 | picked = 只跑勾选的
       minRule: MIN_RULE_SCORE,
+      ids: [],                         // scope=picked 时的名单。空 = 不限（按 scope 走全库）
       total: 0,
       done: 0,
       failed: 0,
@@ -62,8 +64,21 @@
       out[k] = Number(out[k]) || 0;
     });
     if (['idle', 'running', 'paused', 'done'].indexOf(out.status) < 0) out.status = 'idle';
-    if (out.scope !== 'all') out.scope = 'good';
+    if (['good', 'all', 'picked'].indexOf(out.scope) < 0) out.scope = 'good';
     out.minRule = Number(out.minRule) || MIN_RULE_SCORE;
+    // ids 去重、转字符串、丢掉空值：storage 里可能是数字 id，也可能是别人手工写坏的数组
+    const rawIds = Array.isArray(out.ids) ? out.ids : [];
+    const seen = new Set();
+    out.ids = [];
+    for (const item of rawIds) {
+      const id = String(item == null ? '' : item).trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.ids.push(id);
+      if (out.ids.length >= MAX_IDS) break;
+    }
+    // 声明了 picked 却没名单，等价于没指定范围——退回去按 good 跑，不要把整库当成勾选
+    if (out.scope === 'picked' && !out.ids.length) out.scope = 'good';
     return out;
   }
 
@@ -111,11 +126,17 @@
     const eligible = [];   // 值得花 AI 钱的
     let aiDone = 0;        // 已经有 AI 精判的条数
     let skipped = 0;       // 规则分够不着、主动放弃的条数
+    let matched = 0;       // 名单里真正在本地列表命中几条（用来判断名单是否已失效）
     const started = nowMs();
+    // 名单非空 = 只在这几条里挑。这是「勾哪几条就打哪几条」的唯一依据，
+    // 不能让 scope 再参与一遍，否则勾了 3 条仍会按规则分把其中 1 条筛掉。
+    const pickedSet = task.ids.length ? new Set(task.ids) : null;
 
     for (const job of jobList) {
       if (!job || job.id == null) continue;
       const id = String(job.id);
+      if (pickedSet && !pickedSet.has(id)) continue;
+      if (pickedSet) matched++;
       const old = scores[id];
 
       // 关键区别：规则分只是「本地估算」，AI 精判才算这条岗完成。
@@ -123,7 +144,7 @@
       // 批量任务会一启动就判定全部做完——这是必须区分 by 的原因。
       if (old && old.v === pv) {
         if (old.by === 'ai') { aiDone++; continue; }
-        if (task.scope === 'good' && (Number(old.score) || 0) < task.minRule) { skipped++; continue; }
+        if (!pickedSet && task.scope === 'good' && (Number(old.score) || 0) < task.minRule) { skipped++; continue; }
       }
 
       let rule = old && old.v === pv ? old : null;
@@ -134,8 +155,18 @@
         scores[id] = rule;
       }
 
-      if (task.scope === 'good' && rule.score < task.minRule) { skipped++; continue; }
+      // 勾选模式下不做 60 分门槛：人已经逐条挑过了，再替他筛一遍只会让
+      // 「勾了 10 条只打出 6 条」，比多花几分钱更难解释。
+      if (!pickedSet && task.scope === 'good' && rule.score < task.minRule) { skipped++; continue; }
       eligible.push({ job: job, rule: rule });
+    }
+
+    // 名单里的岗位全都不在本地列表了（被清空/清理过），不该静默跑成「已完成 0 条」
+    if (pickedSet && matched === 0) {
+      task.status = 'paused';
+      task.pauseReason = '勾选的 ' + task.ids.length + ' 个岗位已不在本地列表（可能被清空或清理过），重新勾选再试';
+      task.updatedAt = nowMs();
+      return { skip: true, run: false, scores: scores, batch: [], task: task };
     }
 
     // done 用「实际已有 AI 分条数」推导，而不是跨轮累加：
@@ -259,7 +290,7 @@
 
   return {
     QUEUE_KEY, ALARM_NAME,
-    BATCH, TICK_MS, MAX_CONSEC_FAIL, MIN_RULE_SCORE, COST_PER_ITEM,
+    BATCH, TICK_MS, MAX_CONSEC_FAIL, MIN_RULE_SCORE, COST_PER_ITEM, MAX_IDS,
     emptyTask, normalizeTask, planBatch, executeBatch, progressOf, estimateCost
   };
 });

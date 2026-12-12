@@ -923,17 +923,22 @@ async function handle(message, sender) {
     }
 
     // 继续（paused → running）要保留已有计数，否则进度会从 0 重来；
-    // 新开任务才清空统计并采用调用方给的范围。
+    // 新开任务才清空统计并采用调用方给的范围/名单。
     const resuming = action === 'scoreQueueResume' && state.task.status === 'paused';
-    const task = ScoreQueue.normalizeTask(state.task);
+    let task = ScoreQueue.normalizeTask(state.task);
     if (!resuming) {
+      // 勾了哪几条就只打哪几条：名单为空才退回按 scope 扫全库
+      const pickedIds = Array.isArray(message.ids) ? message.ids : [];
       task.done = 0;
       task.failed = 0;
       task.skipped = 0;
       task.total = 0;
-      task.scope = message.scope === 'all' ? 'all' : 'good';
+      task.ids = pickedIds;
+      task.scope = pickedIds.length ? 'picked' : (message.scope === 'all' ? 'all' : 'good');
       task.minRule = Number(message.minRule) || ScoreQueue.MIN_RULE_SCORE;
       task.startedAt = Date.now();
+      // 交给 normalizeTask 去重/转字符串/截断，写回 storage 的永远是干净名单
+      task = ScoreQueue.normalizeTask(task);
     }
     task.status = 'running';
     task.pauseReason = '';

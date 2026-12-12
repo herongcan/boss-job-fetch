@@ -159,8 +159,54 @@ const runningTask = (over) => Q.normalizeTask(Object.assign({
   check(!afterF.run, 'done 之后不再挑任务');
   check(afterF.task.consecutiveFailures === 0, '完成时把连续失败计数清零，避免下次一上来就暂停');
 
-  console.log('\n== 6. 进度与成本预期 ==');
-  const p = Q.progressOf({ status: 'running', total: 100, done: 40, failed: 10 });
+  console.log('\n== 5b. 勾选名单（只打勾的那几条）==');
+  // 3 条高分 + 3 条低分，名单只勾 1 条高分 + 1 条低分：
+  // 低分那条必须被打，因为「勾了」= 明确授权，不再走 60 分门槛
+  const mixed = goodJobs.concat(badJobs);
+  const pickedPlan = Q.planBatch({
+    jobs: mixed, scores: {}, profile: PROFILE, profileVersion: 1,
+    task: runningTask({ scope: 'picked', ids: ['2', '102'] })
+  });
+  const pickedIds = pickedPlan.batch.map((x) => String(x.job.id)).sort();
+  check(pickedIds.join(',') === '102,2', '只挑名单里的 2 条，全库其余 8 条不碰（实际 ' + pickedIds.join(',') + '）');
+  check(pickedPlan.task.total === 2, '总数按名单算成 2，不按全库（实际 ' + pickedPlan.task.total + '）');
+  check(pickedPlan.task.skipped === 0, '勾选模式不再按规则分 60 分跳过');
+
+  // 名单外的高分岗不能被顺手带上——这是本次 bug 的核心
+  const onlyGood = Q.planBatch({
+    jobs: mixed, scores: {}, profile: PROFILE, profileVersion: 1,
+    task: runningTask({ scope: 'picked', ids: ['3'] })
+  });
+  check(onlyGood.batch.length === 1 && String(onlyGood.batch[0].job.id) === '3', '勾 1 条就只挑 1 条');
+
+  // 名单里的岗位已被清空：要暂停并说清原因，而不是「已完成 0 条」
+  const stalePlan = Q.planBatch({
+    jobs: goodJobs, scores: {}, profile: PROFILE, profileVersion: 1,
+    task: runningTask({ scope: 'picked', ids: ['9999'] })
+  });
+  check(!stalePlan.run && stalePlan.task.status === 'paused', '名单全失效时暂停，不静默跑成已完成');
+  check(/不在本地列表/.test(stalePlan.task.pauseReason), '暂停原因写明「已不在本地列表」：' + stalePlan.task.pauseReason);
+
+  // 已打过 AI 分的不重复花钱，但算进名单进度
+  const oneScored = { 2: { score: 88, by: 'ai', v: 1, dims: {} } };
+  const halfPlan = Q.planBatch({
+    jobs: mixed, scores: oneScored, profile: PROFILE, profileVersion: 1,
+    task: runningTask({ scope: 'picked', ids: ['2', '102'] })
+  });
+  check(halfPlan.task.done === 1 && halfPlan.batch.length === 1, '名单里已打分的只计数不重跑（done=1，剩 1 条）');
+
+  // 脏名单：重复、数字 id、空值、非数组
+  const dirty = Q.normalizeTask({ scope: 'picked', ids: [2, '2', '', null, ' 102 ', '102'] });
+  check(dirty.ids.join(',') === '2,102', '名单去重+转字符串+去空白（实际 ' + JSON.stringify(dirty.ids) + '）');
+  const noIds = Q.normalizeTask({ scope: 'picked', ids: [] });
+  check(noIds.scope === 'good', '声明 picked 却没名单 → 退回 good，不把整库当勾选');
+  const junkIds = Q.normalizeTask({ scope: 'picked', ids: 'not-an-array' });
+  check(junkIds.scope === 'good' && junkIds.ids.length === 0, 'ids 不是数组时按无名单处理');
+  const capIds = Q.normalizeTask({ scope: 'picked', ids: Array.from({ length: 6000 }, (_, i) => i) });
+  check(capIds.ids.length === Q.MAX_IDS, '名单超长时截到 ' + Q.MAX_IDS + ' 条');
+  check(Q.emptyTask().ids.length === 0, '重置出的空任务不带名单');
+
+  console.log('\n== 6. 进度与成本预期 ==');  const p = Q.progressOf({ status: 'running', total: 100, done: 40, failed: 10 });
   check(p.pct === 50, '处理过半给 50%（实际 ' + p.pct + '）');
   check(Q.progressOf({}).pct === 0, 'total 为 0 时给 0，不出 NaN');
   check(Q.progressOf({ total: 10, done: 10 }).pct === 100, '封顶 100%');
