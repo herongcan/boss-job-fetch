@@ -906,6 +906,16 @@ async function handle(message, sender) {
     if (state.task.status === 'waiting' || state.task.status === 'running') {
       return { success: false, reason: '已有批量沟通在进行中，先去数据页结束它', task: state.task };
     }
+
+    // 补全 JD 与批量沟通会抢同一个标签页，而且两者都是高危动作（补全是带 cookie
+    // 高速直连详情页）。同时跑等于风险叠加，这里直接拦住，不做「自动帮你停」这种越权操作。
+    const backfill = (await chrome.storage.local.get(PROGRESS_KEY))[PROGRESS_KEY];
+    if (backfill && backfill.status === 'running') {
+      return {
+        success: false,
+        reason: `补全 JD 还在跑（${backfill.done || 0}/${backfill.total || 0}），先停掉它再开始批量沟通`
+      };
+    }
     const quota = ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit });
     if (quota.exhausted) {
       return { success: false, reason: `今日额度已用完（本地计数 ${quota.used}/${quota.limit}）` };
@@ -962,6 +972,19 @@ async function handle(message, sender) {
   }
 
   // 内容脚本回报一条结果：推进游标，决定是下一条还是停下
+  // 单条打招呼确认发出。数据页原来在「打开页面」时就写 greeted，
+  // 那条根本没发出去也会显示成已联系，去重形同失效——改成由页面回报真实结果。
+  if (action === 'greetDone') {
+    const jobId = String(message.jobId || '');
+    if (!jobId) return { success: false, reason: '缺少岗位 ID' };
+    const stored = await chrome.storage.local.get(GREETED_KEY);
+    const greeted = Object.assign({}, stored[GREETED_KEY] || {});
+    greeted[jobId] = { at: Date.now() };
+    if (message.sent) greeted[jobId].sent = String(message.sent).slice(0, 200);
+    await chrome.storage.local.set({ [GREETED_KEY]: greeted });
+    return { success: true };
+  }
+
   if (action === 'greetResult') {
     const state = await readApply();
     let task = state.task;
@@ -988,7 +1011,7 @@ async function handle(message, sender) {
       return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task) };
     }
 
-    task = ApplyQueue.commit(task, jobId, status, message.reason);
+    task = ApplyQueue.commit(task, jobId, status, message.reason, message.sent);
 
     let limitHit = null;
     if (status === 'greeted') {

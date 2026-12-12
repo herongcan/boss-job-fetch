@@ -139,11 +139,14 @@
     return null;
   }
 
-  function commit(task, jobId, status, reason) {
+  function commit(task, jobId, status, reason, sent) {
     const t = normalizeTask(task);
     const id = String(jobId || '');
     if (!id) return t;
+    // sent 是弹窗里读回的实际文案：BOSS 走「立即沟通」直发预设语时，
+    // 这一条才说得清到底发出去了什么
     t.result[id] = { status: status, reason: reason || '', at: Date.now() };
+    if (sent) t.result[id].sent = String(sent).slice(0, 200);
     if (status === 'greeted') t.counters.greeted += 1;
     else if (status === 'skipped') t.counters.skipped += 1;
     else if (status === 'failed') t.counters.failed += 1;

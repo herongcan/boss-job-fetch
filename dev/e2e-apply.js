@@ -101,11 +101,19 @@ async function waitCdp() {
   throw new Error('CDP 未就绪');
 }
 
-// 伪造详情页：按钮先在，聊天框点开 400ms 后才插入，顺便验证 waitFor 真在等
+// 伪造详情页，行为对齐 2026-12 的 BOSS：「立即沟通」由服务端直接发出预设招呼语，
+// 页面只弹「已向BOSS发送消息」确认框，不给输入框。扩展的正确反应是——
+// 高亮按钮、等人点、点完读弹窗正文、如实记账，全程不代点不代发。
 function pageHtml(jobId) {
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>伪造详情页 ${jobId}</title>
-<style>body{font:14px/1.6 sans-serif;padding:24px}</style></head>
+<style>body{font:14px/1.6 sans-serif;padding:24px}
+.dialog-wrap{position:fixed;inset:0;background:rgba(0,0,0,.35)}
+.dialog{position:absolute;left:50%;top:28%;transform:translateX(-50%);background:#fff;padding:20px;width:380px;border-radius:8px}
+.dialog-title{font-size:16px;font-weight:600;margin-bottom:12px}
+.dialog-body{background:#f5f7fa;padding:10px;border-radius:4px}
+.dialog-tip{color:#888;font-size:12px;margin-top:8px}
+.dialog-foot{margin-top:14px;text-align:right}</style></head>
 <body>
   <h1>${jobId}</h1>
   <div class="job-op"><a class="btn btn-startchat" href="javascript:void 0">立即沟通</a></div>
@@ -117,17 +125,14 @@ function pageHtml(jobId) {
       window.__btnClicks++;
       setTimeout(function () {
         var wrap = document.createElement('div');
-        wrap.className = 'chat-input';
-        var editor = document.createElement('div');
-        editor.setAttribute('contenteditable', 'true');
-        editor.style.cssText = 'min-height:40px;border:1px solid #ccc;padding:8px';
-        wrap.appendChild(editor);
-        var send = document.createElement('button');
-        send.className = 'send-message';
-        send.textContent = '发送';
-        // 只有真人（或脚本代按）才会触发；扩展自己不该碰这里
-        send.addEventListener('click', function () { window.__sentCount++; });
-        wrap.appendChild(send);
+        wrap.className = 'dialog-wrap';
+        wrap.innerHTML = '<div class="dialog">' +
+          '<div class="dialog-title">已向BOSS发送消息</div>' +
+          '<div class="dialog-body">您好，方便发一份简历给您看看吗</div>' +
+          '<div class="dialog-tip">如需修改打招呼内容，请在【消息通知-设置打招呼语】页面修改</div>' +
+          '<div class="dialog-foot"><button class="btn-cancel">留在本页</button><button class="btn-ok">继续沟通</button></div>' +
+          '</div>';
+        wrap.querySelector('.btn-cancel').addEventListener('click', function () { wrap.remove(); });
         document.body.appendChild(wrap);
       }, 400);
     });
@@ -269,10 +274,26 @@ function makeCert(dir) {
     else bad('待处理数量不对', confirm.meta);
     if (confirm.note.indexOf('已自动跳过 2 条') >= 0) ok('列出了自动跳过的条数');
     else bad('没列跳过条数', confirm.note);
-    if (confirm.note.indexOf('发送要你自己按 Enter') >= 0) ok('明确告知发送由用户完成');
-    else bad('没有说明发送方式', confirm.note);
+    if (confirm.note.indexOf('点击由你完成') >= 0) ok('明确告知点击由用户完成');
+    else bad('没有说明执行方式', confirm.note);
 
-    console.log('\n== 3. 开始后自动打开第一个岗位 ==');
+    console.log('\n== 3. 补全 JD 在跑时拒绝启动（两个高危动作不许叠加）==');
+    const blocked = await seed.eval(`(async () => {
+      await chrome.storage.local.set({ progress: { status: 'running', total: 200, done: 60 } });
+      const r = await chrome.runtime.sendMessage({
+        action: 'applyStart',
+        items: [{ id: 'job-1', url: 'https://www.zhipin.com/job_detail/job-1.html' }]
+      });
+      await chrome.storage.local.set({ progress: { status: 'idle' } });
+      return r;
+    })()`);
+    if (blocked && blocked.success === false && String(blocked.reason || '').indexOf('补全') >= 0) {
+      ok('被拦住：' + blocked.reason);
+    } else {
+      bad('没拦住并行任务', JSON.stringify(blocked));
+    }
+
+    console.log('\n== 4. 开始后自动打开第一个岗位 ==');
     await seed.eval(`document.getElementById('applyStart').click()`);
     await sleep(4000);
     if (jobHits[0] === 'job-1') ok('本地服务收到第一条请求：' + jobHits.join(' → '));
@@ -285,36 +306,52 @@ function makeCert(dir) {
     await page.send('Runtime.enable');
     ok('岗位页 target 已连上');
 
-    console.log('\n== 4. 页面被填好，且没有替用户发送 ==');
+    console.log('\n== 4. 每页只高亮「立即沟通」，等真人点 ==');
     await sleep(1500);
     const filled = await page.eval(`(() => {
-      const editor = document.querySelector('[contenteditable="true"]');
+      const btn = document.querySelector('.btn-startchat');
       // 进度条挂在 documentElement 下（不是 body），用 shadow root 找，避免被页面样式污染
       const hosts = Array.from(document.documentElement.children).filter((el) => el.shadowRoot);
       const hit = hosts.find((el) => (el.shadowRoot.textContent || '').indexOf('第 ') >= 0);
       const banner = hit ? hit.shadowRoot.textContent : '';
+      const overlay = hosts.map((el) => (el.shadowRoot.textContent || '')).join(' | ');
       return {
-        text: editor ? editor.textContent : '',
-        sent: window.__sentCount || 0,
         clicks: window.__btnClicks || 0,
-        banner: banner
+        sent: window.__sentCount || 0,
+        outline: btn ? btn.style.outline : '',
+        banner: banner,
+        overlay: overlay,
+        dialogs: document.querySelectorAll('.dialog-wrap').length
       };
     })()`);
-    if (filled.text && filled.text.indexOf('Java 后端开发工程师') >= 0) ok('话术已填：' + filled.text.slice(0, 26) + '…');
-    else bad('话术没填进输入框', JSON.stringify(filled.text));
+    if (filled.clicks === 0) ok('扩展没有代点「立即沟通」');
+    else bad('扩展代点了按钮', 'clicks=' + filled.clicks);
     if (filled.sent === 0) ok('发送次数 = 0（扩展没有代发）');
     else bad('扩展替用户发了', 'sent=' + filled.sent);
+    if (/rgb\(0,\s*179,\s*138\)|00b38a/i.test(filled.outline)) ok('按钮被高亮');
+    else bad('按钮没高亮', filled.outline);
     // 队列是 job-1 / job-2 两条（job-3 同公司、job-4 已关闭被跳过）
     if (filled.banner.indexOf('第 1/2') >= 0) ok('顶部进度条：' + filled.banner.replace(/\s+/g, ' ').trim().slice(0, 28));
     else bad('进度条文案不对', filled.banner);
 
-    console.log('\n== 5. 模拟用户按 Enter → 自动推进下一条 ==');
-    await page.eval(`(() => {
-      const editor = document.querySelector('[contenteditable="true"]');
-      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-      // 真人按回车后 BOSS 会把输入框清空，这里模拟同样效果
-      setTimeout(() => { editor.textContent = ''; }, 200);
+    console.log('\n== 5. 用户点一下 → 读回实际文案 → 推进下一条 ==');
+    await page.eval(`document.querySelector('.btn-startchat').click()`);
+    await sleep(1500);
+    const clicked = await page.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el.shadowRoot);
+      return {
+        clicks: window.__btnClicks || 0,
+        sent: window.__sentCount || 0,
+        overlay: hosts.map((el) => (el.shadowRoot.textContent || '')).join(' | ')
+      };
     })()`);
+    if (clicked.clicks === 1) ok('按钮只被点了 1 次（用户那一下）');
+    else bad('点击次数异常', 'clicks=' + clicked.clicks);
+    if (clicked.overlay.indexOf('预设语') >= 0) ok('识别出 BOSS 发的是预设语并提示不一致');
+    else bad('没识别出预设语', clicked.overlay);
+    if (clicked.sent === 0) ok('点完之后发送次数仍为 0（发送由 BOSS 服务端完成）');
+    else bad('扩展碰了发送按钮', 'sent=' + clicked.sent);
+
     await sleep(4500);
 
     const advanced = await seed.eval(`(async () => {
@@ -324,6 +361,12 @@ function makeCert(dir) {
     const t = advanced.task;
     if (t && t.result['job-1'] && t.result['job-1'].status === 'greeted') ok('job-1 记为 greeted');
     else bad('job-1 结果不对', JSON.stringify(t && t.result));
+    // 实际发出的文案要能回溯，否则事后分不清「发的是你的话术」还是「BOSS 的预设语」
+    if (t && t.result['job-1'] && String(t.result['job-1'].sent || '').indexOf('方便发一份简历') >= 0) {
+      ok('job-1 记下了实际发出的文案');
+    } else {
+      bad('没记实际文案', JSON.stringify(t && t.result && t.result['job-1']));
+    }
     if (t && t.cursor === 1) ok('游标推进到 1');
     else bad('游标没推进', String(t && t.cursor));
     if (advanced.greeted && advanced.greeted['job-1']) ok('greeted 表已写入（防重复骚扰）');

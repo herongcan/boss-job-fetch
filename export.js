@@ -1192,19 +1192,18 @@ async function greetJob(button) {
       if (!tasks[key] || now - (tasks[key].at || 0) > 5 * 60 * 1000) delete tasks[key];
     }
     tasks[id] = { text: text, at: now };
-    const greeted = Object.assign({}, greetedMap, { [id]: now });
 
     // 先落 storage 再开标签页。反过来的话页面可能比任务先到，那一趟就白开了。
-    await chrome.storage.local.set({ greetTasks: tasks, greeted: greeted });
+    // 注意这里**不写 greeted**：还没发出去。等页面确认发出后会回 greetDone，
+    // 由后台落库，storage 变更会把图标刷绿。
+    await chrome.storage.local.set({ greetTasks: tasks });
 
-    greetedMap = greeted;
-    button.classList.add('done');
-    button.title = '已联系过，再点会重新打开岗位页';
+    button.title = '已打开岗位页，按页面提示完成这一步';
 
     // 岗位页必须开在当前窗口：无痕里点「打招呼」却在普通窗口打开，
     // 用的就是另一个账号的登录态，话术会发错人。
     await openInThisWindow(job.url, { active: true });
-    toast('已打开岗位页，话术会自动填进聊天框，按 Enter 发送');
+    toast('已打开岗位页：按右下角提示完成那一步，别急着关标签页');
   } catch (error) {
     toast('打开失败：' + ((error && error.message) || error));
   } finally {
@@ -1221,8 +1220,8 @@ function syncApplyButton() {
   btn.disabled = n === 0;
   btn.textContent = n === 0 ? '批量沟通' : `批量沟通（${n}）`;
   btn.title = n === 0
-    ? '先勾选岗位。扩展只负责打开页面和填好话术，发送由你按 Enter'
-    : `逐条打开这 ${n} 个岗位并填好话术，每条都需要你按 Enter 发送`;
+    ? '先勾选岗位。扩展负责打开页面并高亮「立即沟通」，点击由你完成'
+    : `逐条打开这 ${n} 个岗位并高亮「立即沟通」，每条都要你亲手点一下（${n} 次）`;
 }
 
 function togglePick(id, on) {
@@ -1257,11 +1256,11 @@ async function openApplyConfirm() {
 
     const notes = [];
     if (skipList.length) notes.push(`<div>已自动跳过 ${preview.skipped.length} 条：</div>${skipList.join('')}`);
-    notes.push('<div>每一页都会打开岗位详情并填好话术，<b>发送要你自己按 Enter</b>。</div>');
+    notes.push('<div>每一页会打开岗位详情并高亮「立即沟通」，<b>点击由你完成</b>：BOSS 会发出你在【设置打招呼语】里配的内容。</div>');
     notes.push(
       preview.quota.left < preview.queue.length
         ? `<div class="warn">今日额度只够 ${preview.quota.left} 条，超出部分会停在上限处。</div>`
-        : '<div>单条约 5–10 秒。中途可随时「暂停」或「放弃」。</div>'
+        : '<div>扩展不代点、也不代发。单条约 4–6 秒，含你点一下的时间；随时可「暂停」或「结束」。</div>'
     );
     $('applyConfirmNote').innerHTML = notes.join('');
 
@@ -1367,7 +1366,10 @@ function paintApply(task) {
   $('applyAbort').hidden = t.status === 'done';
 
   const notes = [];
-  if (t.status === 'waiting') notes.push('<div>当前页已填好话术，<b>按 Enter 发送</b>后会自动跳下一条。</div>');
+  if (t.status === 'waiting') {
+    notes.push('<div>当前页已就位：点绿色高亮的「立即沟通」或按 Enter，完成后自动跳下一条。</div>');
+    notes.push('<div>扩展不代点、不代发；等太久可点顶部【跳过这条】。</div>');
+  }
   else if (t.status === 'paused') notes.push(`<div class="warn">已暂停：${escapeHtml(t.pauseReason || '未知原因')}</div>`);
   else if (t.status === 'done') notes.push(`<div>本轮结束：发送 ${s.greeted} 条，跳过 ${s.skipped} 条，失败 ${s.failed} 条。</div>`);
 
