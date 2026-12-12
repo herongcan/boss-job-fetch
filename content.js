@@ -7,6 +7,35 @@
   const CHANNEL = '__bzpCollector';
   const MAX_SEEN = 5000;
 
+  // ---- 沟通行为日志 ----
+  // 单独包一层的原因：① 统一前缀，控制台里按「BOSS助手」一筛就是全部沟通链路；
+  // ② 有些站点会重写 console，直接调用一旦抛错会把主流程带崩，这里吞掉异常。
+  // 日志只写「做了什么、结果如何」，不打印完整话术（截断到 40 字），避免刷屏。
+  const LOG_TAG = '[BOSS助手]';
+  function glog() {
+    try {
+      const args = Array.prototype.slice.call(arguments);
+      console.log.apply(console, ['%c' + LOG_TAG, 'background:#00b38a;color:#fff;padding:1px 5px;border-radius:3px'].concat(args));
+    } catch (error) {
+      /* 日志失败不影响任何业务 */
+    }
+  }
+  function gwarn() {
+    try {
+      const args = Array.prototype.slice.call(arguments);
+      console.warn.apply(console, ['%c' + LOG_TAG, 'background:#c98b00;color:#fff;padding:1px 5px;border-radius:3px'].concat(args));
+    } catch (error) {
+      /* 同上 */
+    }
+  }
+  function gsec(ms) {
+    return (Math.round(Number(ms) / 100) / 10) + 's';
+  }
+  function gcut(text, n) {
+    const s = String(text || '').replace(/\s+/g, ' ').trim();
+    return s.length > n ? s.slice(0, n) + '…' : s;
+  }
+
   // 节奏控制：比 v4 更慢，避免触发频控
   const DELAY_MIN = 700;
   const DELAY_MAX = 1500;
@@ -912,16 +941,19 @@
 
     const skip = mk('跳过这条', '#ffb454', () => {
       halt();
+      gwarn('人工干预 · 跳过这条（不会发送）');
       label.textContent = '已跳过，正在切下一条…';
       reportGreet({ jobId: jobId, status: 'skipped', reason: 'manual', taskId: batch.taskId });
     });
     const pause = mk('暂停', '#8b98a5', () => {
       halt();
+      gwarn('人工干预 · 暂停本轮（取消本条自动发送）');
       label.textContent = '已暂停。回数据页可以继续。';
       reportGreet({ jobId: jobId, status: 'paused', reason: 'manual', taskId: batch.taskId });
     });
     const stop = mk('结束', '#ff6b6b', () => {
       halt();
+      gwarn('人工干预 · 结束本轮');
       label.textContent = '已结束本轮。';
       reportGreet({ jobId: jobId, status: 'stopped', reason: 'manual', taskId: batch.taskId });
     });
@@ -1001,10 +1033,12 @@
       settled = true;
       document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('click', onClick, true);
+      glog('输入框判定 = ' + status + (reason ? '/' + reason : ' · 输入框已清空') + '（这条文案由 BOSS 服务端发出，扩展没代发）');
       onDone(status, reason);
     };
 
     const askUser = () => {
+      gwarn('发送后输入框仍有文字 → 无法判定，交给人工确认（15 秒不答按未发出算）');
       overlayAsk('没检测到发送成功', '这条消息实际发出去了吗？', [
         { label: '发出去了', cb: () => finish('greeted', 'manual-confirm') },
         { label: '没反应', cb: () => finish('failed', 'uncertain') }
@@ -1105,8 +1139,16 @@
     const jobId = batch ? String(batch.jobId || id) : String(id || '');
     if (batch) batchBanner(batch, jobId);
 
+    glog(
+      (batch
+        ? '──── 批量 ' + (batch.index || '?') + '/' + (batch.total || '?') + ' · ' + (batch.company || '未知公司') + ' · ' + (batch.title || '')
+        : '──── 单条打招呼 · ' + location.pathname) +
+        ' · jobId=' + jobId + ' · 话术 ' + String(task.text || '').length + ' 字'
+    );
+
     const button = await waitFor(findChatButton, 10000);
     if (!button) {
+      gwarn('未找到沟通按钮，本条放弃 · reason=no-button（页面可能改版）');
       overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
         copyText(task.text)
       );
@@ -1123,6 +1165,7 @@
 
     const report = (status, reason, sent) => {
       if (batch) {
+        glog('回传后台 · ' + status + (reason ? '/' + reason : '') + ' · 游标前进到下一条');
         reportGreet({
           jobId: jobId,
           status: status,
@@ -1136,7 +1179,10 @@
       // 会把没发的算成已发，去重就失效了。
       // unverified 是「点了但没抓到 BOSS 确认」——仍要记，只是标黄，
       // 静默丢弃会让同一家 HR 被重复打扰。
-      if (status !== 'greeted' || !jobId) return;
+      if (status !== 'greeted' || !jobId) {
+        glog('不记「已联系」· status=' + status + (reason ? '/' + reason : '') + '（单条只在真发出后落库）');
+        return;
+      }
       try {
         const reply = chrome.runtime.sendMessage({
           action: 'greetDone',
@@ -1147,9 +1193,24 @@
           // 页面别按默认节奏关，多留几秒。
           hold: reason === 'unverified' || reason === 'preset-mismatch'
         });
-        if (reply && reply.catch) reply.catch(() => {});
+        glog('回传后台 greetDone · ' + (sent ? '「' + gcut(sent, 40) + '」' : '未读到正文') +
+          (reason ? ' · reason=' + reason : ''));
+        // 落库结果在后台，这里顺带把它带回控制台，省得再去开 Service Worker 面板
+        if (reply && reply.then) {
+          reply.then((res) => {
+            if (res && res.success) {
+              glog('已记「已联系」· ' + (reason === 'unverified'
+                ? '没抓到确认，列表标黄待核对'
+                : reason === 'preset-mismatch'
+                  ? '内容与话术不一致，列表标绿（去 BOSS 改预设语）'
+                  : '已确认，列表标绿'));
+            } else {
+              gwarn('记账失败 · ' + ((res && res.reason) || '后台无响应'));
+            }
+          }).catch(() => gwarn('记账失败 · 后台未响应'));
+        }
       } catch (error) {
-        // 后台不在也不影响页面提示
+        gwarn('记账失败 · ' + (error && error.message ? error.message : error));
       }
     };
 
@@ -1157,6 +1218,9 @@
     // 「立即沟通」= 服务端直接发出预设招呼语，不打开输入框；
     // 「继续沟通」= 打开聊天面板，才有输入框可填。两者动作完全相反。
     const label = (button.textContent || '').trim();
+    glog('找到按钮「' + label + '」· ' + (label === '立即沟通' || label === '打招呼'
+      ? '走「立即沟通」，' + (dwell > 0 ? '停留 ' + gsec(dwell) + ' 后自动发送' : '立即发送（单条不等）')
+      : '已有会话，走填话术'));
     if (label === '立即沟通' || label === '打招呼') {
       runImmediate(button, task, report, dwell);
       return;
@@ -1167,6 +1231,7 @@
     button.click();
     const editor = await waitFor(findEditor, 10000);
     if (!editor) {
+      gwarn('聊天输入框 10 秒未出现 · reason=no-editor（可能被安全验证拦了）');
       overlay('warn', '聊天框没打开', '可能被安全验证拦了，或新版把聊天开在了新标签页。话术已复制。', '复制话术', () =>
         copyText(task.text)
       );
@@ -1184,15 +1249,18 @@
 
     if (!filled) {
       // 填不进去就别假装发了：直接交回给人，否则 watchSend 会把空输入框判成「已发送」
+      gwarn('话术没填进输入框（BOSS 不认脚本写入）→ 交回人工');
       overlay('warn', '话术没填进去', 'BOSS 的输入框不认脚本写入。手动写一句再发，这里会继续帮你核实。', '复制话术', () =>
         copyText(task.text)
       );
       watchSend(editor, findSendButton(), (status, reason) => report(status, reason), false, textPresent);
       return;
     }
+    glog('话术已填入输入框（' + filled.length + ' 字）');
 
     if (!auto) {
       const send = findSendButton();
+      glog('等人按 Enter 或点发送键');
       highlight(send);
       overlay(
         'ok',
@@ -1204,6 +1272,7 @@
       return;
     }
 
+    glog('自动点发送键（700ms 后，等它亮起来）');
     overlay(
       'ok',
       '话术已填好，正在发送',
@@ -1211,15 +1280,20 @@
       ''
     );
     setTimeout(() => {
-      if (settledEditor(editor)) return;
+      if (settledEditor(editor)) {
+        glog('点发送前发现输入框已空 → 认为已发出去');
+        return;
+      }
       const send = findSendButton();
       if (send) {
         highlight(send);
         try {
           send.click();
         } catch (error) {
-          // 点不动就让 watchSend 的兜底轮询继续看，实在没发出去会问人
+          gwarn('点发送键失败 · ' + (error && error.message ? error.message : error) + '，改为只等输入框清空');
         }
+      } else {
+        gwarn('没找到发送键，只能靠输入框是否清空来判定');
       }
       watchSend(editor, send, (status, reason) => report(status, reason), true, textPresent);
     }, 700);
@@ -1303,6 +1377,14 @@
       if (settled) return;
       settled = true;
       stopWatch();
+      // 结果统一在这里落一条：不管走哪路信号，控制台都能看到「最终判成了什么、凭什么」
+      const cost = begun ? ' · 点击后 ' + gsec(Date.now() - clickedAt) : '';
+      if (status === 'greeted') {
+        glog('结果 = 已发出 · 依据=' + (reason || '输入框已清空') + cost +
+          (sent ? ' · 实际发出「' + gcut(sent, 40) + '」' : ' · 未读到正文'));
+      } else {
+        gwarn('结果 = ' + status + ' · reason=' + (reason || '无') + cost);
+      }
       report(status, reason, sent);
     };
 
@@ -1313,9 +1395,11 @@
       const dialog = findSentDialog();
       if (dialog) {
         const sent = dialog.text || '';
+        glog('命中信号 = 「已向BOSS发送消息」弹窗' + (sent ? ' · 正文「' + gcut(sent, 40) + '」' : ' · 但正文为空'));
         // 先让用户看清发出去的是什么，再替他关掉弹窗（关弹窗不涉及任何对外动作）
         setTimeout(() => closeDialog(dialog.box), 1200);
         if (task.text && sent && !sameText(task.text, sent)) {
+          gwarn('实际发出的是 BOSS 预设语，与配的话术不一致');
           overlay(
             'warn',
             'BOSS 发的是预设语',
@@ -1334,6 +1418,7 @@
       // 所以点击后 1.5 秒内不认这个信号，先等弹窗。
       const label = (button.textContent || '').trim();
       if (Date.now() - clickedAt > 1500 && label && label !== startLabel && /继续沟通|已沟通|沟通中/.test(label)) {
+        glog('命中信号 = 按钮翻成「' + label + '」');
         // 这条路径没有弹窗正文可读，但结论是确定的：按钮变了 = 会话已建立 = 已发出。
         // 必须给一句反馈，否则用户看到的就是「点了没反应」。
         overlay('ok', '已发出', 'BOSS 已把按钮改成「继续沟通」，说明招呼语已经发出去了。', '');
@@ -1342,6 +1427,7 @@
 
       const editor = findEditor();
       if (editor) {
+        glog('命中信号 = 聊天输入框出现 → 转填话术');
         settled = true;
         stopWatch();
         finishWithEditor(editor, task, (status, reason, sent) => report(status, reason, sent), auto);
@@ -1349,14 +1435,19 @@
       }
 
       // 走了聊天页说明会话已建立，消息已经发出去了
-      if (currentJobId() !== startedId) finish('greeted', 'navigated');
+      if (currentJobId() !== startedId) {
+        glog('命中信号 = 页面跳转到聊天页（会话已建立）');
+        finish('greeted', 'navigated');
+      }
     };
 
     // 开始观察。way 表示「谁按下去的」：
     //   auto  = 单条，扩展自己点
-    //   key   = 批量，人按了空格，扩展照他的意思点
-    //   mouse = 批量，人自己点的，扩展只围观
-    // 三者共用同一套判定，差别只在谁触发。
+    //   timer = 批量，倒计时到点，扩展自己点
+    //   key   = 批量，人按了空格/回车，扩展照他的意思点
+    //   mouse = 人自己点的，扩展只围观
+    // 四者共用同一套判定，差别只在谁触发。
+    const WAY_NAME = { auto: '自动 · 单条立即', timer: '自动 · 倒计时到点', key: '键盘提前', mouse: '人工点击' };
     function begin(way) {
       // begun 防重复：倒计时到点会自动调一次，人在这之前按了空格又会调一次，
       // 没有这个门就会连点两下——那是最容易被看成脚本的行为
@@ -1365,6 +1456,8 @@
       document.removeEventListener('click', onMouse, true);
       document.removeEventListener('keydown', onKey, true);
       clickedAt = Date.now();
+
+      glog('点击「' + startLabel + '」· 触发=' + (WAY_NAME[way] || way) + (way === 'mouse' ? ' · 扩展只围观，不代点' : ' · 事件 isTrusted=false'));
 
       // observer 负责第一时间，轮询负责兜底：有的弹窗异步渲染后原地替换，
       // 单靠 observer 只看得到最终态，会漏掉中间出现的标题。
@@ -1392,9 +1485,11 @@
         if (settled) return;
         const quota = findQuotaToast();
         if (quota) {
+          gwarn('BOSS 拒了这一条 · 页面提示「' + gcut(quota, 40) + '」');
           overlay('warn', 'BOSS 拒了这一条', quota, '');
           return finish('failed', 'quota');
         }
+        gwarn('点击后 12 秒没等到任何信号（无弹窗 / 按钮未变 / 无输入框 / 未跳转）→ 记「待确认」');
         overlay(
           'warn',
           '点了但没抓到确认',
@@ -1450,6 +1545,7 @@
     // 批量：按这一条自己的随机时长停一会儿。停的这段时间是有用的——
     // 服务端比对的就是「详情页请求」到「打招呼请求」的间隔，秒点等于自报身份。
     const until = Date.now() + wait;
+    glog('停留 ' + gsec(wait) + ' 后自动发送 · 期间按空格/回车可提前，横幅上可跳过或暂停');
     const paintHint = () => {
       const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
       if (!bannerHint) return;
@@ -1462,13 +1558,15 @@
       // 取消意味着人喊停了（跳过 / 暂停 / 结束），这条不能再自动发出去
       settled = true;
       stopWatch();
+      gwarn('已取消自动发送 · 本条不会再发出去');
       if (bannerHint) bannerHint.textContent = '已取消自动发送';
     };
     const startNow = () => {
       if (countdownTimer) clearInterval(countdownTimer);
       countdownTimer = null;
       if (cancelScheduled === cancelWait) cancelScheduled = null;
-      begin('auto');
+      glog('倒计时结束 · 开始发送（已停 ' + gsec(wait) + '）');
+      begin('timer');
     };
     cancelScheduled = cancelWait;
 
@@ -1494,9 +1592,16 @@
 
     // 用「到点判断」而不是纯 setTimeout：后台标签页会把定时器节流到 1 秒一次，
     // 单靠 setTimeout 在切走窗口后会拖慢很多，这里每次 tick 都对一次时间。
+    let lastMark = -1;
     countdownTimer = setInterval(() => {
       if (settled) return;
       if (Date.now() >= until) return startNow();
+      // 每 5 秒留一条即可，逐秒打印会把控制台刷满
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      if (left > 0 && left % 5 === 0 && left !== lastMark) {
+        lastMark = left;
+        glog('倒计时 ' + left + 's');
+      }
       paintHint();
     }, 500);
   }

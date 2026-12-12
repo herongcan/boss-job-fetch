@@ -103,6 +103,25 @@ async function waitCdp() {
   throw new Error('CDP 未就绪');
 }
 
+// content script 打在隔离世界的 console 也会走 Runtime.consoleAPICalled，
+// 所以能在这里把「用户看到的那份日志」原样收下来做断言。
+// %c 与紧跟的样式串要剔掉，否则断言会被 CSS 文本干扰。
+function watchLogs(page) {
+  const lines = [];
+  page.on('Runtime.consoleAPICalled', (p) => {
+    if (p.type !== 'log' && p.type !== 'warning' && p.type !== 'error') return;
+    const all = (p.args || []).map((a) => (a && a.value !== undefined ? String(a.value) : ''));
+    if (all.join(' ').indexOf('BOSS助手') < 0) return;
+    const text = all
+      .filter((s) => s && s.indexOf('%c') !== 0 && s.indexOf('background:') !== 0)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text) lines.push(text);
+  });
+  return lines;
+}
+
 // 伪造的详情页，行为对齐 2026-12 的 BOSS：点「立即沟通」由服务端直接发出
 // 预设招呼语，页面只弹「已向BOSS发送消息」确认框，**不给输入框**。
 // 两个开关用来覆盖不同分支：
@@ -268,6 +287,7 @@ const FAKE_HTML = `<!DOCTYPE html>
 
     // ---- 接管 fake 详情页 ----
     const page = await Cdp.openPage('about:blank');
+    const singleLogs = watchLogs(page);
     page.on('Fetch.requestPaused', async (p) => {
       try {
         await page.send('Fetch.fulfillRequest', {
@@ -315,6 +335,14 @@ const FAKE_HTML = `<!DOCTYPE html>
     else bad('弹窗还挂着', 'dialogs=' + auto.dialogs);
     if (auto.sent === 0) ok('扩展没有自己发消息，只点了按钮');
     else bad('扩展发了消息', 'sent=' + auto.sent);
+
+    console.log('\n== 2b. 控制台留下完整沟通日志 ==');
+    const singleJoined = singleLogs.join('\n');
+    const need = ['单条打招呼', '找到按钮「立即沟通」', '点击「立即沟通」', '命中信号', '结果 = 已发出', '回传后台 greetDone'];
+    const missing = need.filter((k) => singleJoined.indexOf(k) < 0);
+    if (!missing.length) ok('单条日志齐全：任务 / 按钮 / 点击 / 信号 / 结果 / 回传（共 ' + singleLogs.length + ' 条）');
+    else bad('日志缺项', '缺 ' + missing.join('、') + '｜实收 ' + singleLogs.length + ' 条：' + singleJoined.replace(/\n/g, ' ⏎ ').slice(0, 300));
+    singleLogs.forEach((l) => info('  ' + l));
 
     console.log('\n== 3. 点完立刻落「已联系」，不再等确认 ==');
     // chrome.storage 只在扩展页 / content script 里可用，页面主世界查不到，得另开一页
@@ -465,6 +493,7 @@ const FAKE_HTML = `<!DOCTYPE html>
     await sleep(300);
 
     const page3 = await Cdp.openPage('about:blank');
+    const batchLogs = watchLogs(page3);
     page3.on('Fetch.requestPaused', async (p) => {
       try {
         await page3.send('Fetch.fulfillRequest', {
@@ -514,6 +543,15 @@ const FAKE_HTML = `<!DOCTYPE html>
     else bad('弹窗还挂着', 'dialogs=' + autoDone.dialogs);
     if (autoDone.sent === 0) ok('扩展没有代发消息，只点了按钮');
     else bad('扩展替用户发了', 'sent=' + autoDone.sent);
+
+    console.log('\n== 5b2. 批量也在控制台留日志（含序号、停留、触发方式）==');
+    const batchJoined = batchLogs.join('\n');
+    const bneed = ['批量 1/3', '停留', '找到按钮「立即沟通」', '点击「立即沟通」', '结果 = 已发出', '回传后台'];
+    const bmiss = bneed.filter((k) => batchJoined.indexOf(k) < 0);
+    if (!bmiss.length) ok('批量日志齐全：序号 / 停留 / 点击触发 / 结果 / 回传（共 ' + batchLogs.length + ' 条）');
+    else bad('批量日志缺项', '缺 ' + bmiss.join('、') + '｜实收 ' + batchLogs.length + ' 条：' + batchJoined.replace(/\n/g, ' ⏎ ').slice(0, 300));
+    if (batchJoined.indexOf('触发=自动 · 倒计时到点') >= 0) ok('日志标明是「倒计时到点」触发的，不是秒点');
+    else bad('没标出触发方式', batchJoined.replace(/\n/g, ' ⏎ ').slice(0, 200));
 
     console.log('\n== 5c. 停留期间仍然可以按空格提前发 ==');
     const seed3b = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);

@@ -29,6 +29,29 @@ const CLOSE_DELAY = 1800;
 // 需要人判断的结论（待确认、预设语不一致）留足阅读时间
 const HOLD_DELAY = 5000;
 
+// ---- 后台日志 ----
+// Service Worker 有独立控制台（chrome://extensions → 本扩展 → 检查视图 Service Worker）。
+// 页面控制台只能看到内容脚本那一侧，而「游标怎么走、配额怎么算、什么时候熔断、关了哪个 tab」
+// 这些决策全发生在这里，排查问题时两边都要看。
+const BLOG_TAG = '[BOSS助手·后台]';
+const BLOG_STYLE = 'background:#2b6cb0;color:#fff;padding:1px 5px;border-radius:3px';
+function blog() {
+  try {
+    const args = Array.prototype.slice.call(arguments);
+    console.log.apply(console, ['%c' + BLOG_TAG, BLOG_STYLE].concat(args));
+  } catch (error) {
+    /* 日志失败不影响业务 */
+  }
+}
+function bwarn() {
+  try {
+    const args = Array.prototype.slice.call(arguments);
+    console.warn.apply(console, ['%c' + BLOG_TAG, 'background:#c05621;color:#fff;padding:1px 5px;border-radius:3px'].concat(args));
+  } catch (error) {
+    /* 同上 */
+  }
+}
+
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
@@ -559,6 +582,7 @@ async function applyNavigate(task, options) {
     const staleTabId = t.tabId;
     t.tabId = null;
     const saved = await writeApplyTask(t);
+    blog('队列跑完 · 关掉队列页 tab#' + staleTabId + ' · ' + JSON.stringify(ApplyQueue.summarize(saved)));
     closeTabSoon(staleTabId);
     return { task: saved, done: true };
   }
@@ -605,6 +629,8 @@ async function applyNavigate(task, options) {
 
   t.status = 'waiting';
   t.updatedAt = Date.now();
+  blog('打开第 ' + batch.index + '/' + batch.total + ' 条 · ' + next.id + ' · ' + (item.company || '') +
+    ' · 停留 ' + Math.round(batch.dwellMs / 1000) + 's · ' + (moved ? '复用 tab#' + t.tabId : '新开 tab#' + t.tabId));
   return { task: await writeApplyTask(t), next: next };
 }
 
@@ -1000,6 +1026,8 @@ async function handle(message, sender) {
       updatedAt: Date.now()
     });
 
+    blog('批量开始 · ' + items.length + ' 条 · 今日已用 ' + quota.used + '/' + quota.limit +
+      ' · 停留区间 ' + Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + 's');
     const nav = await applyNavigate(task, { windowId: message.windowId });
     return Object.assign({ success: true, started: true, quota: quota, summary: ApplyQueue.summarize(nav.task) }, nav);
   }
@@ -1007,6 +1035,7 @@ async function handle(message, sender) {
   if (action === 'applyResume') {
     const state = await readApply();
     if (state.task.status !== 'paused') return { success: true, task: state.task, summary: ApplyQueue.summarize(state.task) };
+    blog('从暂停恢复 · 游标 ' + state.task.cursor + '/' + state.task.queue.length);
     if (ApplyQueue.isFinished(state.task)) {
       const done = state.task;
       done.status = 'done';
@@ -1028,6 +1057,7 @@ async function handle(message, sender) {
       task.pauseReason = '手动暂停';
       task.updatedAt = Date.now();
       await writeApplyTask(task);
+      blog('数据页点了暂停');
     }
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
   }
@@ -1037,6 +1067,7 @@ async function handle(message, sender) {
     const state = await readApply();
     const staleTabId = state.task.tabId;
     const task = ApplyQueue.normalizeTask({});
+    blog('放弃本轮 · 队列已清空 · 关队列页 tab#' + staleTabId);
     await writeApplyTask(task);
     closeTabSoon(staleTabId);
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
@@ -1056,6 +1087,8 @@ async function handle(message, sender) {
     if (message.unverified) greeted[jobId].unverified = true;
     if (message.sent) greeted[jobId].sent = String(message.sent).slice(0, 200);
     await chrome.storage.local.set({ [GREETED_KEY]: greeted });
+    blog('单条已记账 · ' + jobId + (message.unverified ? ' · 待确认(标黄)' : ' · 已确认(标绿)') +
+      ' · 累计 ' + Object.keys(greeted).length + ' 条');
 
     // 单条：这个页面是数据页开的，发完就收工。
     // 判定依据只有 greetTabs 里的登记——用户自己开着岗位页再看一眼时，
@@ -1068,7 +1101,11 @@ async function handle(message, sender) {
         delete tabs[tabId];
         await chrome.storage.local.set({ [GREET_TABS_KEY]: tabs });
         // 「待确认」「预设语不一致」这类结论要人读一眼，多留几秒再收页面
-        setTimeout(() => closeTab(tabId), message.hold ? HOLD_DELAY : CLOSE_DELAY);
+        const delay = message.hold ? HOLD_DELAY : CLOSE_DELAY;
+        blog('关掉本条岗位页 tab#' + tabId + ' · ' + delay + 'ms 后' + (message.hold ? '（结论要人看一眼）' : ''));
+        setTimeout(() => closeTab(tabId), delay);
+      } else {
+        blog('tab#' + tabId + ' 不在 greetTabs 登记里，不关（可能是你自己开的页）');
       }
     }
     return { success: true };
@@ -1086,6 +1123,8 @@ async function handle(message, sender) {
 
     const jobId = String(message.jobId || '');
     const status = String(message.status || '');
+    blog('批量结果 · ' + jobId + ' → ' + status + (message.reason ? '/' + message.reason : '') +
+      (message.sent ? ' · 「' + String(message.sent).slice(0, 30) + '」' : ''));
 
     if (status === 'paused') {
       task.status = 'paused';
@@ -1120,6 +1159,7 @@ async function handle(message, sender) {
     if (limitHit) {
       task.status = 'paused';
       task.pauseReason = `今日已达上限（本地计数 ${limitHit.used} 次，可明天继续）`;
+      bwarn('今日配额用完 · 本地计数 ' + limitHit.used + '/' + limitHit.limit + ' → 暂停队列');
       task.updatedAt = Date.now();
       return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
     }
@@ -1127,6 +1167,7 @@ async function handle(message, sender) {
     if (ApplyQueue.consecutiveFailed(task, 3)) {
       task.status = 'paused';
       task.pauseReason = '连续 3 条没找到沟通按钮，BOSS 页面可能已改版';
+      bwarn('连续 3 条失败（no-button）→ 熔断暂停，先确认页面结构');
       task.updatedAt = Date.now();
       return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
     }
