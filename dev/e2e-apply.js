@@ -109,6 +109,35 @@ async function waitCdp() {
   throw new Error('CDP 未就绪');
 }
 
+// 等某个 target 出现。批量自动发送后时序由页面自己掌握，
+// 固定 sleep 很容易踩在「点了」和「还没点」中间，所以改成轮询。
+async function findTarget(match, timeout = 12000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+    const hit = list.find((p) => p.url.indexOf(match) >= 0);
+    if (hit) return hit;
+    await sleep(200);
+  }
+  return null;
+}
+
+// 轮询页面上某个表达式，直到它返回真值
+async function waitFor(page, expr, timeout = 12000) {
+  const deadline = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      last = await page.eval(expr);
+      if (last) return last;
+    } catch (e) {
+      last = null;
+    }
+    await sleep(200);
+  }
+  return null;
+}
+
 // 伪造详情页，行为对齐 2026-12 的 BOSS：「立即沟通」由服务端直接发出预设招呼语，
 // 页面只弹「已向BOSS发送消息」确认框，不给输入框。扩展的正确反应是——
 // 高亮按钮、等人点、点完读弹窗正文、如实记账，全程不代点不代发。
@@ -225,7 +254,10 @@ function makeCert(dir) {
         greetTemplate: '',
         greeted: {},
         scores: {},
-        applyLog: {}
+        applyLog: {},
+        // 测试把随机停留压到 5 秒：默认 18–45 秒是为了真实场景打散时间差，
+        // 在测试里只会白等，但也不能设成 0——0 就走「立刻点」的分支，测不到倒计时
+        applyConfig: { dailyLimit: 15, allowSameCompany: false, dwellMin: 6000, dwellMax: 6200 }
       });
       return true;
     })()`);
@@ -282,8 +314,11 @@ function makeCert(dir) {
     else bad('待处理数量不对', confirm.meta);
     if (confirm.note.indexOf('已自动跳过 2 条') >= 0) ok('列出了自动跳过的条数');
     else bad('没列跳过条数', confirm.note);
-    if (confirm.note.indexOf('点击由你完成') >= 0) ok('明确告知点击由用户完成');
-    else bad('没有说明执行方式', confirm.note);
+    if (confirm.note.indexOf('自动点') >= 0 && confirm.note.indexOf('不需要你操作') >= 0) {
+      ok('明确告知会随机停留后自动发送，不需要人工');
+    } else {
+      bad('没有说明执行方式', confirm.note);
+    }
 
     console.log('\n== 3. 补全 JD 在跑时拒绝启动（两个高危动作不许叠加）==');
     const blocked = await seed.eval(`(async () => {
@@ -303,48 +338,56 @@ function makeCert(dir) {
 
     console.log('\n== 4. 开始后自动打开第一个岗位 ==');
     await seed.eval(`document.getElementById('applyStart').click()`);
-    await sleep(4000);
+    // 本地服务很快，但新 tab + content script 注入还是要时间，轮询等它出现
+    const jobPage = await findTarget('job_detail/job-1', 12000);
     if (jobHits[0] === 'job-1') ok('本地服务收到第一条请求：' + jobHits.join(' → '));
     else bad('没打开 job-1', jobHits.join(' → '));
-
-    const pages = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
-    const jobPage = pages.find((p) => p.url.indexOf('job_detail/job-1') >= 0);
     if (!jobPage) { bad('没找到岗位页 target'); throw new Error('无岗位页'); }
     const page = await Cdp.connect(jobPage.webSocketDebuggerUrl);
     await page.send('Runtime.enable');
     ok('岗位页 target 已连上');
 
-    console.log('\n== 4. 每页只高亮「立即沟通」，等真人点 ==');
-    await sleep(1500);
-    const filled = await page.eval(`(() => {
-      const btn = document.querySelector('.btn-startchat');
-      // 进度条挂在 documentElement 下（不是 body），用 shadow root 找，避免被页面样式污染
+    console.log('\n== 4. 随机停留期间不点，横幅走倒计时 ==');
+    // 横幅出现 = content script 已接管、倒计时开始
+    const bannerText = await waitFor(page, `(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el.shadowRoot);
       const hit = hosts.find((el) => (el.shadowRoot.textContent || '').indexOf('第 ') >= 0);
-      const banner = hit ? hit.shadowRoot.textContent : '';
-      const overlay = hosts.map((el) => (el.shadowRoot.textContent || '')).join(' | ');
+      return hit ? hit.shadowRoot.textContent : '';
+    })()`, 10000);
+    if (bannerText) ok('顶部进度条：' + bannerText.replace(/\s+/g, ' ').trim().slice(0, 40));
+    else bad('没出现进度条');
+
+    const waiting = await page.eval(`(() => {
+      const btn = document.querySelector('.btn-startchat');
+      const hosts = Array.from(document.documentElement.children).filter((el) => el.shadowRoot);
       return {
         clicks: window.__btnClicks || 0,
         sent: window.__sentCount || 0,
         outline: btn ? btn.style.outline : '',
-        banner: banner,
-        overlay: overlay,
-        dialogs: document.querySelectorAll('.dialog-wrap').length
+        overlay: hosts.map((el) => (el.shadowRoot.textContent || '')).join(' | ')
       };
     })()`);
-    if (filled.clicks === 0) ok('扩展没有代点「立即沟通」');
-    else bad('扩展代点了按钮', 'clicks=' + filled.clicks);
-    if (filled.sent === 0) ok('发送次数 = 0（扩展没有代发）');
-    else bad('扩展替用户发了', 'sent=' + filled.sent);
-    if (/rgb\(0,\s*179,\s*138\)|00b38a/i.test(filled.outline)) ok('按钮被高亮');
-    else bad('按钮没高亮', filled.outline);
-    // 队列是 job-1 / job-2 两条（job-3 同公司、job-4 已关闭被跳过）
-    if (filled.banner.indexOf('第 1/2') >= 0) ok('顶部进度条：' + filled.banner.replace(/\s+/g, ' ').trim().slice(0, 28));
-    else bad('进度条文案不对', filled.banner);
+    // 停留时间（测试里 5 秒）才刚起步，此时绝不能已经点过
+    if (waiting.clicks === 0) ok('停留期间还没点（不是秒点）');
+    else bad('没等就点了', 'clicks=' + waiting.clicks);
+    if (waiting.sent === 0) ok('发送次数 = 0（扩展不代发消息）');
+    else bad('扩展替用户发了', 'sent=' + waiting.sent);
+    if (/rgb\(0,\s*179,\s*138\)|00b38a/i.test(waiting.outline)) ok('按钮被高亮，指出会自动点哪里');
+    else bad('按钮没高亮', waiting.outline);
+    if (/秒后自动发送|正在发送/.test(waiting.overlay) || /秒后自动发送/.test(bannerText || '')) {
+      ok('横幅/浮层给出了倒计时');
+    } else {
+      bad('没显示倒计时', waiting.overlay.replace(/\s+/g, ' '));
+    }
 
-    console.log('\n== 5. 用户点一下 → 读回实际文案 → 推进下一条 ==');
-    await page.eval(`document.querySelector('.btn-startchat').click()`);
-    await sleep(1500);
+    console.log('\n== 5. 到点自动点 → 读回实际文案 → 推进下一条 ==');
+    // 到点会自己点，不需要任何人工动作
+    const autoClicked = await waitFor(page, `(window.__btnClicks || 0) > 0 ? (window.__btnClicks || 0) : 0`, 12000);
+    if (autoClicked === 1) ok('倒计时结束后自动点了 1 次（不用人工）');
+    else bad('自动点击次数异常', 'clicks=' + autoClicked);
+
+    // 判定几秒后就会翻页，这里必须抢在导航前读，否则读到的是新页面（计数归零）
+    await sleep(700);
     const clicked = await page.eval(`(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el.shadowRoot);
       return {
@@ -353,7 +396,7 @@ function makeCert(dir) {
         overlay: hosts.map((el) => (el.shadowRoot.textContent || '')).join(' | ')
       };
     })()`);
-    if (clicked.clicks === 1) ok('按钮只被点了 1 次（用户那一下）');
+    if (clicked.clicks === 1) ok('全程只点了 1 次（没有重复发送）');
     else bad('点击次数异常', 'clicks=' + clicked.clicks);
     if (clicked.overlay.indexOf('预设语') >= 0) ok('识别出 BOSS 发的是预设语并提示不一致');
     else bad('没识别出预设语', clicked.overlay);
@@ -416,14 +459,34 @@ function makeCert(dir) {
     else bad('没有暂停', paused.status);
     // 暂停后不应该继续导航新页面
     const beforeCount = jobHits.length;
-    await sleep(2500);
+    // 等过这一条的停留时间：页面必须真的停下来，而不是倒计时照走、到点照发
+    await sleep(8000);
     if (jobHits.length === beforeCount) ok('暂停后没有继续导航');
     else bad('暂停后仍在导航', jobHits.join(' → '));
 
+    const afterPause = await seed.eval(`(async () => {
+      const t = (await chrome.storage.local.get('applyTask')).applyTask;
+      return { status: t.status, result: Object.keys(t.result || {}) };
+    })()`);
+    if (afterPause.result.indexOf('job-2') < 0) ok('暂停期间页面没有偷偷把这条发出去');
+    else bad('暂停后仍然自动发送了', JSON.stringify(afterPause));
+    if (afterPause.status === 'paused') ok('状态仍是 paused');
+    else bad('状态被改掉了', afterPause.status);
+
     console.log('\n== 8. 最后一条处理完 → 队列标签页自动关闭 ==');
+    const beforeResume = await seed.eval(`(async () => {
+      const t = (await chrome.storage.local.get('applyTask')).applyTask;
+      return { status: t.status, tabId: t.tabId, result: Object.keys(t.result || {}) };
+    })()`);
+    info('恢复前状态：' + JSON.stringify(beforeResume));
+    const hitsBefore = jobHits.length;
     await seed.eval(`document.getElementById('applyResume').click()`);
-    await sleep(4500);
-    if (jobHits[jobHits.length - 1] === 'job-2') ok('恢复后导航到 job-2');
+    await sleep(1500);
+    const t1 = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+    info('恢复 1.5s 的页面：' + t1.filter((p) => p.url.indexOf('job_detail') >= 0).map((p) => p.url).join(' | ') || '（没有详情页）');
+    await sleep(3000);
+    // jobHits 是累积的，必须和恢复前比增量，否则「还在 job-2」会给出假阳性
+    if (jobHits.length > hitsBefore && jobHits[jobHits.length - 1] === 'job-2') ok('恢复后重新打开了 job-2');
     else bad('恢复后没导航', jobHits.join(' → '));
 
     // 键盘流：空格是人按的，扩展照这个意图代点一次。
@@ -444,31 +507,26 @@ function makeCert(dir) {
     if (ready.btn) ok('job-2 页面就绪：' + ready.url);
     else bad('job-2 页面没渲染出按钮', JSON.stringify(ready));
 
-    // 按空格前先确认这条还没被处理：这样「done」才能归因到空格，而不是别的路径
+    // 这一条同样由页面自己倒计时发送，不需要任何按键。
+    // 先确认它还没被处理，这样「done」才能归因到自动发送这条路径。
     const beforeKey = await seed.eval(`(async () => {
       const t = (await chrome.storage.local.get('applyTask')).applyTask;
       return { status: t.status, cursor: t.cursor, result: Object.keys(t.result || {}) };
     })()`);
     if (beforeKey.status === 'waiting' && beforeKey.result.indexOf('job-2') < 0) {
-      ok('按空格前这条仍是待处理（status=waiting）');
+      ok('自动发送前这条仍是待处理（status=waiting）');
     } else {
-      bad('按空格前的状态不对', JSON.stringify(beforeKey));
+      bad('自动发送前的状态不对', JSON.stringify(beforeKey));
     }
 
-    // 用 CDP 输入管线按空格：产生的是可信按键（isTrusted=true），
-    // 和人在页面上按一下没有区别，也顺带避开了「脚本派发事件」这个测试假象。
-    // 注意按下去之后这条就是最后一条，任务会立刻收尾并关页，
-    // 所以这里不再回读页面上的变量——页面很快就不在了，那正是要验的结果。
-    await page2.send('Page.bringToFront');
-    await page2.send('Input.dispatchKeyEvent', {
-      type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32
-    });
-    await page2.send('Input.dispatchKeyEvent', {
-      type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32
-    });
+    // 按下去之后这条就是最后一条，任务会立刻收尾并关页，
+    // 所以这里不再回读页面变量——页面很快就不在了，那正是要验的结果。
+    const autoHit = await waitFor(page2, `(window.__btnClicks || 0) > 0 ? 1 : 0`, 14000);
+    if (autoHit === 1) ok('到点后自动点了 1 次，全程没有人工按键');
+    else info('页面已关闭，没来得及回读点击计数（下面的 done 与关页才是证据）');
 
     // 等结果判定 + 延迟关页
-    await sleep(6000);
+    await sleep(7000);
     const finalState = await seed.eval(`(async () => (await chrome.storage.local.get('applyTask')).applyTask)()`);
     if (finalState.status === 'done') ok('任务收尾为 done');
     else bad('任务没收尾', finalState && finalState.status);

@@ -453,12 +453,12 @@ const FAKE_HTML = `<!DOCTYPE html>
     await fetch(`http://127.0.0.1:${PORT}/json/close/${check3.targetId}`);
     await sleep(300);
 
-    console.log('\n== 5. 批量：不自动点，按空格才发 ==');
+    console.log('\n== 5. 批量：随机停留后自动点，不需要按键 ==');
     const seed3 = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1200);
     await seed3.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': {
       text: ${JSON.stringify(TEXT)}, at: Date.now(),
-      batch: { jobId: '${JOB_ID}', taskId: 't1', index: 1, total: 3, company: '某科技', title: 'Java 后端开发工程师' }
+      batch: { jobId: '${JOB_ID}', taskId: 't1', index: 1, total: 3, company: '某科技', title: 'Java 后端开发工程师', dwellMs: 5000 }
     } } })`);
     seed3.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${seed3.targetId}`);
@@ -477,21 +477,73 @@ const FAKE_HTML = `<!DOCTYPE html>
     });
     await page3.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
     await page3.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
-    await sleep(3000);
+    await sleep(2600);
     const batchState = await page3.eval(`(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
       return {
         clicks: window.__btnClicks || 0,
+        sent: window.__sentCount || 0,
         overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
       };
     })()`);
-    if (batchState.clicks === 0) ok('批量没有自动代点（连续脚本点击才是风控最认的特征）');
-    else bad('批量被自动代点了', 'clicks=' + batchState.clicks);
-    if (batchState.overlay.indexOf('按空格发这条') >= 0) ok('浮层提示按空格发送');
-    else bad('批量浮层文案不对', batchState.overlay.replace(/\s+/g, ' '));
+    // 停留时间 5 秒，2.6 秒时还没到点
+    if (batchState.clicks === 0) ok('停留期间还没点（不是秒点）');
+    else bad('没等就点了', 'clicks=' + batchState.clicks);
+    if (batchState.overlay.indexOf('秒后自动发送') >= 0 || batchState.overlay.indexOf('先看一会儿') >= 0) {
+      ok('浮层说明会稍后自动发送');
+    } else {
+      bad('批量浮层文案不对', batchState.overlay.replace(/\s+/g, ' '));
+    }
+
+    console.log('\n== 5b. 到点自动点，把结果读回来 ==');
+    await sleep(4800);
+    const autoDone = await page3.eval(`(() => {
+      const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
+      return {
+        clicks: window.__btnClicks || 0,
+        sent: window.__sentCount || 0,
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
+        dialogs: document.querySelectorAll('.dialog-wrap').length
+      };
+    })()`);
+    if (autoDone.clicks === 1) ok('倒计时结束后自动点了 1 次（全程没有人工按键）');
+    else bad('自动点击次数不对', 'clicks=' + autoDone.clicks);
+    if (autoDone.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('批量也把实际发出的文案读回来了');
+    else bad('批量没读到文案', autoDone.overlay.replace(/\s+/g, ' '));
+    if (autoDone.dialogs === 0) ok('弹窗照样自动关闭，不挡下一条');
+    else bad('弹窗还挂着', 'dialogs=' + autoDone.dialogs);
+    if (autoDone.sent === 0) ok('扩展没有代发消息，只点了按钮');
+    else bad('扩展替用户发了', 'sent=' + autoDone.sent);
+
+    console.log('\n== 5c. 停留期间仍然可以按空格提前发 ==');
+    const seed3b = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1200);
+    // 20 秒的停留，够测试从容做完「输入框不抢键」和「按空格提前」
+    await seed3b.eval(`chrome.storage.local.set({ greetTasks: { '${JOB_ID}': {
+      text: ${JSON.stringify(TEXT)}, at: Date.now(),
+      batch: { jobId: '${JOB_ID}', taskId: 't1', index: 1, total: 3, company: '某科技', title: 'Java 后端开发工程师', dwellMs: 20000 }
+    } } })`);
+    seed3b.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${seed3b.targetId}`);
+    await sleep(300);
+
+    const page3b = await Cdp.openPage('about:blank');
+    page3b.on('Fetch.requestPaused', async (p) => {
+      try {
+        await page3b.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: Buffer.from(FAKE_HTML).toString('base64')
+        });
+      } catch (e) { /* ignore */ }
+    });
+    await page3b.send('Fetch.enable', { patterns: [{ urlPattern: 'https://www.zhipin.com/*', requestStage: 'Request' }] });
+    await page3b.send('Page.navigate', { url: `https://www.zhipin.com/job_detail/${JOB_ID}.html` });
+    await sleep(2600);
 
     // 焦点在输入框里时不能抢空格，否则用户在页面里打字会被吞
-    await page3.eval(`(() => {
+    await page3b.eval(`(() => {
       const box = document.createElement('input');
       box.id = '__probe';
       document.body.appendChild(box);
@@ -500,30 +552,26 @@ const FAKE_HTML = `<!DOCTYPE html>
       return true;
     })()`);
     await sleep(400);
-    const typing = await page3.eval(`window.__btnClicks || 0`);
+    const typing = await page3b.eval(`window.__btnClicks || 0`);
     if (typing === 0) ok('焦点在输入框时空格不被抢');
     else bad('输入框里的空格被抢走了', 'clicks=' + typing);
 
-    console.log('\n== 5b. 按一下空格 → 代点并把结果读回来 ==');
     // 从 body 冒泡到 document，和真人按键的传播路径一致（capture 阶段命中）
-    await page3.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {
+    await page3b.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {
       key: ' ', bubbles: true, cancelable: true
     })), true`);
     await sleep(2400);
-    const batchAfter = await page3.eval(`(() => {
+    const early = await page3b.eval(`(() => {
       const hosts = Array.from(document.documentElement.children).filter((el) => el && el.shadowRoot);
       return {
         clicks: window.__btnClicks || 0,
-        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | '),
-        dialogs: document.querySelectorAll('.dialog-wrap').length
+        overlay: hosts.map((el) => el.shadowRoot.textContent || '').join(' | ')
       };
     })()`);
-    if (batchAfter.clicks === 1) ok('按一次空格只点了 1 次');
-    else bad('空格触发次数不对', 'clicks=' + batchAfter.clicks);
-    if (batchAfter.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('批量也把实际发出的文案读回来了');
-    else bad('批量没读到文案', batchAfter.overlay.replace(/\s+/g, ' '));
-    if (batchAfter.dialogs === 0) ok('弹窗照样自动关闭，不挡下一条');
-    else bad('弹窗还挂着', 'dialogs=' + batchAfter.dialogs);
+    if (early.clicks === 1) ok('倒计时没走完，按空格照样只点了 1 次（提前发）');
+    else bad('空格提前发失败', 'clicks=' + early.clicks);
+    if (early.overlay.indexOf('BOSS 发的是预设语') >= 0) ok('提前发也把实际文案读回来了');
+    else bad('提前发没读到文案', early.overlay.replace(/\s+/g, ' '));
 
     console.log('\n== 6. 文案一致时不误报 ==');
     // 重新种一条任务，把页面预设语设成与任务完全相同，应走「已发出」而不是警告
@@ -570,6 +618,8 @@ const FAKE_HTML = `<!DOCTYPE html>
     page.close();
     page2.close();
     page2b.close();
+    page3.close();
+    page3b.close();
     page4.close();
   } catch (error) {
     bad('执行中断：' + ((error && error.message) || error));

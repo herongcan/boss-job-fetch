@@ -767,7 +767,9 @@ let bulkTask = ScoreQueue.normalizeTask(null);
 let lastBulkDone = -1;
 
 // ---- 批量沟通（B 档）----
-// 用户勾选若干岗位 → 扩展逐条打开、填话术，发送永远是用户按 Enter。
+// 用户勾选若干岗位 → 扩展逐条打开、随机停留、自动点「立即沟通」并记账。
+// 用户明确要求全自动（v1.30）：随机停留是为了打散「详情页请求 → 打招呼请求」的时间差，
+// 但脚本点击的 isTrusted 仍是 false，这一层改变不了。
 // 勾选集合只存内存：刷新页面就清空，避免"看不见的残留选择"被误投。
 const picked = new Set();
 // 最近一次确认面板的预演结果（哪些会被跳过、今日还剩多少额度）
@@ -1248,8 +1250,8 @@ function syncApplyButton() {
   btn.disabled = n === 0;
   btn.textContent = n === 0 ? '批量沟通' : `批量沟通（${n}）`;
   btn.title = n === 0
-    ? '先勾选岗位。扩展负责打开页面并高亮「立即沟通」，按空格发送'
-    : `逐条打开这 ${n} 个岗位，每到一个就按一下空格发送（共 ${n} 次），节奏由你掌握`;
+    ? '先勾选岗位。扩展会逐条打开岗位页，随机停留十几秒后自动发送招呼语'
+    : `逐条打开这 ${n} 个岗位并自动发送：每条先随机停留 18–45 秒再点「立即沟通」，全程不用你操作`;
 }
 
 function togglePick(id, on) {
@@ -1284,16 +1286,17 @@ async function openApplyConfirm() {
 
     const notes = [];
     if (skipList.length) notes.push(`<div>已自动跳过 ${preview.skipped.length} 条：</div>${skipList.join('')}`);
-    notes.push('<div>每一页会打开岗位详情并高亮「立即沟通」，<b>点击由你完成</b>：BOSS 会发出你在【设置打招呼语】里配的内容。</div>');
+    notes.push('<div>每一页会打开岗位详情，<b>随机停留 18–45 秒后自动点「立即沟通」</b>，然后自己翻下一条。BOSS 发出的是你在【设置打招呼语】里配的内容。</div>');
+    notes.push('<div class="warn">全程不需要你操作。想停就点页面顶部的【暂停】，想放弃这条点【跳过这条】。</div>');
     notes.push(
       preview.quota.left < preview.queue.length
         ? `<div class="warn">今日额度只够 ${preview.quota.left} 条，超出部分会停在上限处。</div>`
-        : '<div>扩展不代点、也不代发。单条约 4–6 秒，含你点一下的时间；随时可「暂停」或「结束」。</div>'
+        : '<div>每条都由扩展自动发送，你不用留在页面前；随时可「暂停」或「结束」。</div>'
     );
     $('applyConfirmNote').innerHTML = notes.join('');
 
     const startBtn = $('applyStart');
-    startBtn.textContent = `开始（${preview.queue.length} 条）`;
+    startBtn.textContent = `开始自动发送（${preview.queue.length} 条）`;
     startBtn.disabled = preview.queue.length === 0;
     if (preview.queue.length === 0) {
       $('applyConfirmNote').innerHTML += '<div class="warn">勾选的岗位都已被跳过，没有可处理的项。</div>';
@@ -1350,7 +1353,7 @@ async function startApply() {
     picked.clear();
     render();
     await refreshApplyState();
-    toast('已开始，按提示逐条发送');
+    toast('已开始，会自动逐条发送；每条随机停留一段时间再点发送');
   } catch (error) {
     btn.disabled = false;
     toast('启动失败：' + ((error && error.message) || error));
@@ -1395,8 +1398,8 @@ function paintApply(task) {
 
   const notes = [];
   if (t.status === 'waiting') {
-    notes.push('<div>当前页已就位：按空格发送这一条，完成后自动跳下一条。</div>');
-    notes.push('<div>空格由扩展代点一次，不用再去鼠标找按钮；等太久可点顶部【跳过这条】。</div>');
+    notes.push('<div>正在自动发送：当前这一条会在详情页随机停留一段时间再点「立即沟通」，发完自动翻下一条。</div>');
+    notes.push('<div>想停就点页面顶部【暂停】，想放弃这条点【跳过这条】；全程不用你操作。</div>');
   }
   else if (t.status === 'paused') notes.push(`<div class="warn">已暂停：${escapeHtml(t.pauseReason || '未知原因')}</div>`);
   else if (t.status === 'done') {

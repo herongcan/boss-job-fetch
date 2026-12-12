@@ -519,6 +519,21 @@ async function writeApplyTask(task) {
   return task;
 }
 
+// 每条在详情页停留多久才点「立即沟通」。
+// 真人看 JD 要几十秒；脚本秒点的话，服务端只要比对「详情页请求 → 打招呼请求」
+// 的时间差就能认出来，这比前端 isTrusted 更难掩盖。所以随机，而且每条不同。
+// 区间可以在 applyConfig 里改（测试把值调得很短，好让整轮跑快）。
+const DWELL_MIN = 18000;
+const DWELL_MAX = 45000;
+
+function dwellFor(config) {
+  const lo = Number(config && config.dwellMin);
+  const hi = Number(config && config.dwellMax);
+  const min = Number.isFinite(lo) && lo > 0 ? lo : DWELL_MIN;
+  const max = Number.isFinite(hi) && hi > min ? hi : Math.max(min, DWELL_MAX);
+  return Math.round(min + Math.random() * (max - min));
+}
+
 /**
  * 导航到下一条。
  * 顺序不能反：必须先把话术写进 greetTasks，再导航。页面 600ms 就会去找任务，
@@ -555,7 +570,10 @@ async function applyNavigate(task, options) {
     index: next.index + 1,
     total: t.queue.length,
     company: item.company || '',
-    title: item.title || ''
+    title: item.title || '',
+    // 这一条在详情页停多久再自动点，由页面按这个秒数倒计时。
+    // 每条都重算，避免所有条目停留在同一个时长上。
+    dwellMs: dwellFor((await readApply()).config)
   };
   await chrome.storage.local.set({
     greetTasks: { [next.id]: { text: item.text || '', at: Date.now(), batch: batch } }
@@ -565,7 +583,14 @@ async function applyNavigate(task, options) {
   let moved = false;
   if (t.tabId !== null && t.tabId !== undefined) {
     try {
-      await chrome.tabs.update(t.tabId, { url: item.url, active: true });
+      // 暂停后继续，页面常常还停在这一条上：update 到相同 URL 不一定触发导航，
+      // content script 就不会重跑，任务会永远卡在 waiting。相同地址直接 reload。
+      const cur = await chrome.tabs.get(t.tabId);
+      if (cur && cur.url === item.url) {
+        await chrome.tabs.reload(t.tabId);
+      } else {
+        await chrome.tabs.update(t.tabId, { url: item.url, active: true });
+      }
       moved = true;
     } catch (error) {
       moved = false;

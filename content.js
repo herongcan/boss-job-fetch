@@ -904,15 +904,24 @@
       return btn;
     };
 
+    // 人喊停时，正在等的那次自动发送必须先取消：否则页面停在某条岗位上，
+    // 倒计时到点照样把招呼发出去，暂停等于没暂停
+    const halt = () => {
+      if (cancelScheduled) cancelScheduled();
+    };
+
     const skip = mk('跳过这条', '#ffb454', () => {
+      halt();
       label.textContent = '已跳过，正在切下一条…';
       reportGreet({ jobId: jobId, status: 'skipped', reason: 'manual', taskId: batch.taskId });
     });
     const pause = mk('暂停', '#8b98a5', () => {
+      halt();
       label.textContent = '已暂停。回数据页可以继续。';
       reportGreet({ jobId: jobId, status: 'paused', reason: 'manual', taskId: batch.taskId });
     });
     const stop = mk('结束', '#ff6b6b', () => {
+      halt();
       label.textContent = '已结束本轮。';
       reportGreet({ jobId: jobId, status: 'stopped', reason: 'manual', taskId: batch.taskId });
     });
@@ -921,10 +930,14 @@
     tools.appendChild(pause);
     tools.appendChild(stop);
 
-    // 按键提示放在按钮左边：手不用离开键盘，比找鼠标点按钮快得多
+    // 倒计时文案由 runImmediate 接管；默认先占个位，避免横幅右边空一块
     const hint = document.createElement('div');
     hint.style.cssText = 'flex:none;color:#8b98a5;font-size:12px;margin-right:4px';
-    hint.textContent = '空格发送';
+    hint.textContent = '准备发送…';
+    bannerHint = hint;
+    // 新页面还清掉上一页残留的取消回调：它闭包里的 DOM 已经不在了，
+    // 留着会让「跳过」误改新横幅的文案
+    cancelScheduled = null;
 
     bar.appendChild(label);
     bar.appendChild(hint);
@@ -1101,9 +1114,12 @@
       return;
     }
 
-    // 单条走全自动：人在数据页点过「打招呼」就是明确授权，且一次点击只对应一次发送。
-    // 批量必须留人工：连续脚本点击是最典型的风控特征。
-    const auto = !batch;
+    // 单条与批量都代点。差别只剩「等多久才点」：
+    //   单条 = 人在数据页主动点的，意图明确，立刻点；
+    //   批量 = 连续自动发送，必须让页面先停一段随机时间，
+    //          否则「详情页请求 → 打招呼请求」的时间差整齐得一眼就看出来。
+    const auto = true;
+    const dwell = batch ? dwellOf(batch) : 0;
 
     const report = (status, reason, sent) => {
       if (batch) {
@@ -1142,7 +1158,7 @@
     // 「继续沟通」= 打开聊天面板，才有输入框可填。两者动作完全相反。
     const label = (button.textContent || '').trim();
     if (label === '立即沟通' || label === '打招呼') {
-      runImmediate(button, task, report, auto);
+      runImmediate(button, task, report, dwell);
       return;
     }
 
@@ -1216,20 +1232,50 @@
   }
 
   /**
-   * 处理「立即沟通」这一步，两种模式：
-   *   auto=true（单条）→ 代点。人已经在数据页主动点过「打招呼」，意图明确；
-   *     一次点击对应一次发送，间隔由人控制，和批量连续脚本点击不是一类特征。
-   *   auto=false（批量）→ 只高亮 + 挂监听，绝不代点。批量脚本点击是风控里最强的信号。
+   * 批量自动发送：这条在详情页停多久再点「立即沟通」。
+   *
+   * 秒数由后台按条算好塞进 batch.dwellMs（每条都不一样，随机区间在后台配）。
+   * 缺这个字段时退回默认区间，不返回 0——秒点是最不需要掩盖的特征，
+   * 一个「忘了传参」就退化成秒点太不值。
+   */
+  const DWELL_MIN = 18000;
+  const DWELL_MAX = 45000;
+  function dwellOf(batch) {
+    const ms = Number(batch && batch.dwellMs);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+    return Math.round(DWELL_MIN + Math.random() * (DWELL_MAX - DWELL_MIN));
+  }
+
+  // 顶部横幅的倒计时文案与「取消本次自动发送」入口，由 runImmediate 接管。
+  // 暂停 / 跳过 / 结束时必须先取消排期，否则页面会停在那条岗位上、
+  // 倒计时到点照样把招呼发出去——人已经喊停了，消息还是出去了。
+  let bannerHint = null;
+  let cancelScheduled = null;
+
+  /**
+   * 处理「立即沟通」这一步。单条与批量都代点，区别只在点击时机：
+   *   单条 → 立刻点（人在数据页主动点的，一次点击对应一次发送）
+   *   批量 → 先随机停留 dwell 毫秒再点（把「详情页请求 → 打招呼请求」的时间差打散）
+   * 倒计时期间按空格仍然可以提前发：自动是默认，人想插队也随时能插。
    *
    * 判定不能只盯确认弹窗：弹窗会自己超时消失、文案也随版本改，
    * 只认它就会出现「消息已经发出去、扩展以为没发」——然后重复骚扰同一家 HR。
    * 所以这里并四个信号，任意一个成立都算已发。
    */
-  function runImmediate(button, task, report, auto) {
+  function runImmediate(button, task, report, dwell) {
     let settled = false;
+    let begun = false;
     let ticker = null;
     let glowTimer = null;
     let observer = null;
+    let countdownTimer = null;
+    // 必须在 stopWatch 之前声明：单条（dwell=0）根本不会走到倒计时那段，
+    // 用 const 在后面定义会被 stopWatch 提前引用，触发 TDZ 报错，
+    // 结果就是「按钮点了、浮层也提示了，但 report 没执行」——消息发了却不记账。
+    let cancelWait = null;
+    // 数据页上的暂停/结束不经过这个页面，只能靠任务状态变化得知
+    let taskWatch = null;
+    const batchId = task.batch && task.batch.taskId ? String(task.batch.taskId) : '';
     const startedId = currentJobId();
     const startLabel = (button.textContent || '').trim();
     // 代点发生的时刻：给「按钮文案变化」这个信号设一个静默期（详见 inspect）
@@ -1241,9 +1287,16 @@
       if (ticker) clearInterval(ticker);
       if (glowTimer) clearInterval(glowTimer);
       if (observer) observer.disconnect();
+      if (countdownTimer) clearInterval(countdownTimer);
+      if (cancelScheduled === cancelWait) cancelScheduled = null;
+      if (taskWatch) {
+        chrome.storage.onChanged.removeListener(taskWatch);
+        taskWatch = null;
+      }
       ticker = null;
       glowTimer = null;
       observer = null;
+      countdownTimer = null;
     };
 
     const finish = (status, reason, sent) => {
@@ -1305,7 +1358,10 @@
     //   mouse = 批量，人自己点的，扩展只围观
     // 三者共用同一套判定，差别只在谁触发。
     function begin(way) {
-      if (settled) return;
+      // begun 防重复：倒计时到点会自动调一次，人在这之前按了空格又会调一次，
+      // 没有这个门就会连点两下——那是最容易被看成脚本的行为
+      if (settled || begun) return;
+      begun = true;
       document.removeEventListener('click', onMouse, true);
       document.removeEventListener('keydown', onKey, true);
       clickedAt = Date.now();
@@ -1376,27 +1432,73 @@
       highlight(button);
     }, 6000);
 
-    if (auto) {
-      overlay('ok', '正在替你点', '发出后这里会显示 BOSS 实际发出的那句。', '');
+    // 现在单条和批量都会自动点，差别只在「等多久」：
+    //   dwell = 0（单条）→ 立刻点；
+    //   dwell > 0（批量）→ 先在页面上停一会儿，倒计时显示在顶部横幅。
+    // 两种情况下都挂着空格/点击监听：人可以随时插队，不用等倒计时。
+    document.addEventListener('click', onMouse, true);
+    document.addEventListener('keydown', onKey, true);
+
+    const wait = Math.max(0, Number(dwell) || 0);
+    if (wait < 800) {
+      overlay('ok', '正在替你点', '发出后这里会显示 BOSS 实际发出的那句。' + (task.closeOnDone ? '本页随后会自动关闭。' : ''), '');
       // 让点击排在当前渲染帧之后，免得和页面自己的挂载抢同一个 tick
       setTimeout(() => begin('auto'), 350);
       return;
     }
 
+    // 批量：按这一条自己的随机时长停一会儿。停的这段时间是有用的——
+    // 服务端比对的就是「详情页请求」到「打招呼请求」的间隔，秒点等于自报身份。
+    const until = Date.now() + wait;
+    const paintHint = () => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      if (!bannerHint) return;
+      bannerHint.textContent = left > 0 ? left + ' 秒后自动发送 · 空格可提前' : '正在发送…';
+    };
+    cancelWait = () => {
+      if (countdownTimer) clearInterval(countdownTimer);
+      countdownTimer = null;
+      if (cancelScheduled === cancelWait) cancelScheduled = null;
+      // 取消意味着人喊停了（跳过 / 暂停 / 结束），这条不能再自动发出去
+      settled = true;
+      stopWatch();
+      if (bannerHint) bannerHint.textContent = '已取消自动发送';
+    };
+    const startNow = () => {
+      if (countdownTimer) clearInterval(countdownTimer);
+      countdownTimer = null;
+      if (cancelScheduled === cancelWait) cancelScheduled = null;
+      begin('auto');
+    };
+    cancelScheduled = cancelWait;
+
+    // 数据页点「暂停 / 结束 / 放弃」不会经过这个页面，页面自己不会知道。
+    // 少了这条监听，暂停之后倒计时照样走完、消息照样发出去，等于没暂停。
+    if (batchId) {
+      taskWatch = (changes) => {
+        if (!changes.applyTask || !changes.applyTask.newValue) return;
+        const t = changes.applyTask.newValue;
+        if (t.id && String(t.id) !== batchId) return cancelWait();
+        if (t.status === 'paused' || t.status === 'done' || t.status === 'idle') return cancelWait();
+      };
+      chrome.storage.onChanged.addListener(taskWatch);
+    }
+
+    paintHint();
     overlay(
       'ok',
-      '按空格发这条',
-      '按一下空格，我替你点「立即沟通」；也可以自己点绿色高亮的按钮。BOSS 会发出你在【设置打招呼语】里配好的内容。',
+      '这条先看一会儿',
+      '稍后自动发送（约 ' + Math.round(wait / 1000) + ' 秒）。想提前就按空格，或直接点绿色高亮的按钮。',
       ''
     );
-    document.addEventListener('click', onMouse, true);
-    document.addEventListener('keydown', onKey, true);
 
-    // 30 秒没动只提示，不自动跳过也不自动发——漏发和误发都不可接受
-    setTimeout(() => {
+    // 用「到点判断」而不是纯 setTimeout：后台标签页会把定时器节流到 1 秒一次，
+    // 单靠 setTimeout 在切走窗口后会拖慢很多，这里每次 tick 都对一次时间。
+    countdownTimer = setInterval(() => {
       if (settled) return;
-      overlay('warn', '这条还等着你', '按空格发这条，或按页面顶部【跳过这条】放弃它。', '');
-    }, 30000);
+      if (Date.now() >= until) return startNow();
+      paintHint();
+    }, 500);
   }
 
   function copyText(text) {
