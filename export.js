@@ -1207,7 +1207,9 @@ async function greetJob(button) {
     for (const key of Object.keys(tasks)) {
       if (!tasks[key] || now - (tasks[key].at || 0) > 5 * 60 * 1000) delete tasks[key];
     }
-    tasks[id] = { text: text, at: now, closeOnDone: true };
+    // company/title 只为侧边栏控制台那三行日志服务：批量日志带公司名，
+    // 单条若只有 jobId，一轮几十行全是数字，人在面板上分不清谁是谁
+    tasks[id] = { text: text, at: now, closeOnDone: true, company: job.company || '', title: job.title || '' };
 
     // 先落 storage 再开标签页。反过来的话页面可能比任务先到，那一趟就白开了。
     // 注意这里**不写 greeted**：还没发出去。等页面确认发出后会回 greetDone，

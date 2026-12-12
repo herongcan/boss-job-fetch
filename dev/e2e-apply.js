@@ -544,6 +544,27 @@ function makeCert(dir) {
     if (stray.length === 0) ok('队列标签页已关闭，没留下停在详情页的孤儿');
     else bad('标签页还开着', stray.map((p) => p.url).join(', '));
 
+    console.log('\n== 9. 侧边栏控制台：批量全程留痕（这才是人真正会看的那块屏）==');
+    // 面板读的是 storage 的 logs 键。批量是「开着就不用管」的动作，
+    // 全程有没有推进、停在哪、为什么停，必须能在侧边栏复盘出来。
+    const panelLogs = await seed.eval(`(async () => {
+      const st = await chrome.storage.local.get('logs');
+      return (st.logs || []).map((item) => String(item.m || ''));
+    })()`);
+    const panelNeed = [
+      ['开头：开始 + 条数', /^批量 · 开始 · 2 条/],
+      ['第 1 条：就绪 + 停留时长', /^沟通 1\/2 · .*详情页已就绪，停留 .*后自动发送/],
+      ['第 1 条：结果', /^沟通 1\/2 · 已发送/],
+      ['中段：暂停', /^批量 · 暂停/],
+      ['中段：继续', /^批量 · 继续/],
+      ['第 2 条：进程推进到第 2 条', /^沟通 2\/2 · /],
+      ['收尾：结束 + 三个计数', /^批量 · 结束 · 发出 2/]
+    ];
+    const panelMiss = panelNeed.filter(([, re]) => !panelLogs.some((l) => re.test(l)));
+    if (!panelMiss.length) ok('侧边栏复盘完整：开始 / 逐条就绪 / 结果 / 暂停 / 继续 / 结束（共 ' + panelLogs.length + ' 行）');
+    else bad('侧边栏缺关键节点', '缺 ' + panelMiss.map(([name]) => name).join('、'));
+    panelLogs.filter((l) => /^批量 · |^沟通 /.test(l)).forEach((l) => info('  ' + l));
+
     const doneUi = await seed.eval(`({
       title: document.getElementById('applyTitle').textContent,
       note: document.getElementById('applyNote').textContent,

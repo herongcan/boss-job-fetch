@@ -344,6 +344,30 @@ const FAKE_HTML = `<!DOCTYPE html>
     else bad('日志缺项', '缺 ' + missing.join('、') + '｜实收 ' + singleLogs.length + ' 条：' + singleJoined.replace(/\n/g, ' ⏎ ').slice(0, 300));
     singleLogs.forEach((l) => info('  ' + l));
 
+    console.log('\n== 2c. 侧边栏控制台也留三行（日常真正会看的那块屏）==');
+    // 侧边栏那个「控制台」读的是 storage 的 logs 键，跟详情页 DevTools 不是同一条线。
+    // 人跑批量时只盯侧边栏，所以这条链必须单独断言——否则「DevTools 有日志、
+    // 侧边栏空空」这种半成品会被误判为做完了。
+    const logPage = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1000);
+    const panelLines = await logPage.eval(`(async () => {
+      const st = await chrome.storage.local.get('logs');
+      return (st.logs || []).map((item) => String(item.m || ''));
+    })()`);
+    logPage.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${logPage.targetId}`);
+    await sleep(200);
+    const mine = panelLines.filter((l) => l.indexOf('单条沟通') === 0);
+    const missPanel = ['详情页已就绪', '已点「立即沟通」', '已发送'].filter(
+      (k) => !mine.some((l) => l.indexOf(k) >= 0)
+    );
+    if (!missPanel.length) ok('侧边栏三行齐全：就绪 / 已点 / 已发送（共 ' + mine.length + ' 行）');
+    else bad('侧边栏没写全', '缺 ' + missPanel.join('、') + '｜实收：' + mine.join(' ⏎ ').slice(0, 240));
+    // 面板只有 200 行，细节留在 DevTools；这里兜住「有人手滑把全量灌进来」
+    if (mine.every((l) => l.length < 90 && l.indexOf('倒计时 ') < 0)) ok('只留关键节点，没有倒计时/命中信号刷屏');
+    else bad('侧边栏被细节刷屏了', mine.filter((l) => l.length >= 90 || l.indexOf('倒计时 ') >= 0).slice(0, 2).join(' ⏎ '));
+    mine.forEach((l) => info('  ' + l));
+
     console.log('\n== 3. 点完立刻落「已联系」，不再等确认 ==');
     // chrome.storage 只在扩展页 / content script 里可用，页面主世界查不到，得另开一页
     const check = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
@@ -552,6 +576,27 @@ const FAKE_HTML = `<!DOCTYPE html>
     else bad('批量日志缺项', '缺 ' + bmiss.join('、') + '｜实收 ' + batchLogs.length + ' 条：' + batchJoined.replace(/\n/g, ' ⏎ ').slice(0, 300));
     if (batchJoined.indexOf('触发=自动 · 倒计时到点') >= 0) ok('日志标明是「倒计时到点」触发的，不是秒点');
     else bad('没标出触发方式', batchJoined.replace(/\n/g, ' ⏎ ').slice(0, 200));
+
+    console.log('\n== 5b3. 批量也在侧边栏控制台留三行（带序号，不用猜是哪条）==');
+    const blogPage = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1000);
+    const bpanel = await blogPage.eval(`(async () => {
+      const st = await chrome.storage.local.get('logs');
+      return (st.logs || []).map((item) => String(item.m || ''));
+    })()`);
+    blogPage.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${blogPage.targetId}`);
+    await sleep(200);
+    const bmine = bpanel.filter((l) => l.indexOf('沟通 1/3') === 0);
+    const bmissPanel = ['详情页已就绪', '已点「立即沟通」', '已发送'].filter(
+      (k) => !bmine.some((l) => l.indexOf(k) >= 0)
+    );
+    if (!bmissPanel.length) ok('侧边栏三行齐全，且都带「沟通 1/3」序号（共 ' + bmine.length + ' 行）');
+    else bad('批量没写进侧边栏', '缺 ' + bmissPanel.join('、') + '｜实收：' + bmine.join(' ⏎ ').slice(0, 240));
+    // 停留时长要写进第一行：人看到 30 秒没动静时，得能确认「是在等，不是卡住」
+    if (bmine.some((l) => /停留 .*后自动发送/.test(l))) ok('第一行写明了这条要等多久（不是干等也无从判断）');
+    else bad('没写停留时长', bmine[0] || '（空）');
+    bmine.forEach((l) => info('  ' + l));
 
     console.log('\n== 5c. 停留期间仍然可以按空格提前发 ==');
     const seed3b = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);

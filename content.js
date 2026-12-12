@@ -36,6 +36,47 @@
     return s.length > n ? s.slice(0, n) + '…' : s;
   }
 
+  // ---- 侧边栏「控制台」----
+  // glog/gwarn 打的是岗位详情页的 DevTools 控制台，人得先想起「右键检查」才看得到；
+  // 侧边栏那个常驻控制台读的是 storage 的 logs 键（和补全进度同一份）。
+  // 所以沟通行为要另走这条线：批量跑起来之后，人只在侧边栏看，不会去翻 DevTools。
+  //
+  // 粒度按「关键节点」：一条沟通最多三行（就绪 / 按下 / 结果）。
+  // 不把倒计时、命中信号这些细节塞进来——面板只留 200 行，
+  // 25 条 × 20 行的写法会把一轮批量自己挤掉。细节仍在 DevTools 里。
+  function gpanel(text) {
+    const line = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    if (!line) return;
+    try {
+      chrome.runtime.sendMessage({ action: 'log', text: line }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (error) {
+      /* 面板日志失败不影响发送本身 */
+    }
+  }
+  // 日志前缀：批量带序号，单条不带——则一眼能分清「这一行属于第几条」
+  function gtag(batch) {
+    return batch ? '沟通 ' + (batch.index || '?') + '/' + (batch.total || '?') : '单条沟通';
+  }
+  // 一条沟通的结论翻成面板上那一行。顺序按「要不要人去处理」排：
+  // 待确认 / 失败 要人看，已发送 不用管（侧边栏按关键词上色，见 panel.js lineClass）
+  function gresult(status, reason, sent) {
+    const say = gcut(sent, 30);
+    if (status === 'greeted') {
+      if (reason === 'unverified') return '待确认 · 点了但 12 秒没等到确认，去【消息】看一眼';
+      if (reason === 'preset-mismatch') return '已发送（BOSS 发的是预设语，不是你配的话术）';
+      return '已发送' + (say ? ' · 「' + say + '」' : '');
+    }
+    if (status === 'skipped') return '已跳过 · 你这轮不要它了';
+    if (status === 'paused') return '已取消 · 暂停本轮（本条不会再发出去）';
+    if (status === 'stopped') return '已取消 · 结束本轮';
+    if (reason === 'quota') return '失败 · BOSS 拒了（配额或频控），今天先停手';
+    if (reason === 'no-editor') return '失败 · 聊天框没打开（可能被安全验证拦了）';
+    if (reason === 'no-button') return '失败 · 没找到「立即沟通」按钮';
+    return '失败' + (reason ? ' · ' + reason : '');
+  }
+
   // 节奏控制：比 v4 更慢，避免触发频控
   const DELAY_MIN = 700;
   const DELAY_MAX = 1500;
@@ -943,18 +984,21 @@
       halt();
       gwarn('人工干预 · 跳过这条（不会发送）');
       label.textContent = '已跳过，正在切下一条…';
+      gpanel(gtag(batch) + ' · 已跳过 · 你在这条横幅上点了「跳过这条」');
       reportGreet({ jobId: jobId, status: 'skipped', reason: 'manual', taskId: batch.taskId });
     });
     const pause = mk('暂停', '#8b98a5', () => {
       halt();
       gwarn('人工干预 · 暂停本轮（取消本条自动发送）');
       label.textContent = '已暂停。回数据页可以继续。';
+      gpanel(gtag(batch) + ' · 已暂停 · 本条取消，队列停在当前位置');
       reportGreet({ jobId: jobId, status: 'paused', reason: 'manual', taskId: batch.taskId });
     });
     const stop = mk('结束', '#ff6b6b', () => {
       halt();
       gwarn('人工干预 · 结束本轮');
       label.textContent = '已结束本轮。';
+      gpanel(gtag(batch) + ' · 已结束 · 剩下的不发了');
       reportGreet({ jobId: jobId, status: 'stopped', reason: 'manual', taskId: batch.taskId });
     });
 
@@ -1139,6 +1183,16 @@
     const jobId = batch ? String(batch.jobId || id) : String(id || '');
     if (batch) batchBanner(batch, jobId);
 
+    // 单条与批量都代点。差别只剩「等多久才点」：
+    //   单条 = 人在数据页主动点的，意图明确，立刻点；
+    //   批量 = 连续自动发送，必须让页面先停一段随机时间，
+    //          否则「详情页请求 → 打招呼请求」的时间差整齐得一眼就看出来。
+    // dwellOf 里有随机兜底，只能算一次——算两次就会「打印 27s、实际停 41s」。
+    const auto = true;
+    const dwell = batch ? dwellOf(batch) : 0;
+    const tag = gtag(batch);
+    const who = gcut((batch && batch.company) || task.company || '', 18);
+
     glog(
       (batch
         ? '──── 批量 ' + (batch.index || '?') + '/' + (batch.total || '?') + ' · ' + (batch.company || '未知公司') + ' · ' + (batch.title || '')
@@ -1149,6 +1203,7 @@
     const button = await waitFor(findChatButton, 10000);
     if (!button) {
       gwarn('未找到沟通按钮，本条放弃 · reason=no-button（页面可能改版）');
+      gpanel(tag + (who ? ' · ' + who : '') + ' · 失败 · 没找到「立即沟通」按钮');
       overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
         copyText(task.text)
       );
@@ -1156,14 +1211,16 @@
       return;
     }
 
-    // 单条与批量都代点。差别只剩「等多久才点」：
-    //   单条 = 人在数据页主动点的，意图明确，立刻点；
-    //   批量 = 连续自动发送，必须让页面先停一段随机时间，
-    //          否则「详情页请求 → 打招呼请求」的时间差整齐得一眼就看出来。
-    const auto = true;
-    const dwell = batch ? dwellOf(batch) : 0;
+    // 第一行：详情页已就绪。批量还得把「这条让我等多久」写出来——
+    // 人看到 30 秒没动静时，得能从日志里确认「是在等，不是卡住了」
+    gpanel(
+      tag + (who ? ' · ' + who : '') + ' · 详情页已就绪，' +
+        (dwell > 0 ? '停留 ' + gsec(dwell) + ' 后自动发送' : '立即自动发送')
+    );
 
     const report = (status, reason, sent) => {
+      // 第二/三行：结论只在这里落一次（单条、批量、填话术路径最后都汇到 report）
+      gpanel(tag + ' · ' + gresult(status, reason, sent));
       if (batch) {
         glog('回传后台 · ' + status + (reason ? '/' + reason : '') + ' · 游标前进到下一条');
         reportGreet({
@@ -1352,6 +1409,8 @@
     const batchId = task.batch && task.batch.taskId ? String(task.batch.taskId) : '';
     const startedId = currentJobId();
     const startLabel = (button.textContent || '').trim();
+    // 面板日志的前缀与这条任务绑定（runImmediate 里也要用，单独算一次）
+    const tag = gtag(task.batch || null);
     // 代点发生的时刻：给「按钮文案变化」这个信号设一个静默期（详见 inspect）
     let clickedAt = Date.now();
 
@@ -1448,6 +1507,8 @@
     //   mouse = 人自己点的，扩展只围观
     // 四者共用同一套判定，差别只在谁触发。
     const WAY_NAME = { auto: '自动 · 单条立即', timer: '自动 · 倒计时到点', key: '键盘提前', mouse: '人工点击' };
+    // 侧边栏那一行用更短的写法：面板窄，一行太长会被截掉尾巴
+    const WAY_SHORT = { auto: '自动（单条立即）', timer: '自动（倒计时到点）', key: '你按空格提前', mouse: '你自己点的' };
     function begin(way) {
       // begun 防重复：倒计时到点会自动调一次，人在这之前按了空格又会调一次，
       // 没有这个门就会连点两下——那是最容易被看成脚本的行为
@@ -1458,6 +1519,11 @@
       clickedAt = Date.now();
 
       glog('点击「' + startLabel + '」· 触发=' + (WAY_NAME[way] || way) + (way === 'mouse' ? ' · 扩展只围观，不代点' : ' · 事件 isTrusted=false'));
+      // 第二行：真按下去了。人从侧边栏该看到「谁按的」——自动就写自动，
+      // 自己按空格就写键盘，别让两者看起来一样（否则「到底代没代点」说不清）
+      gpanel(tag + ' · ' + (way === 'mouse'
+        ? '你自己点了「' + startLabel + '」，扩展只负责核实'
+        : '已点「' + startLabel + '」· ' + (WAY_SHORT[way] || way)));
 
       // observer 负责第一时间，轮询负责兜底：有的弹窗异步渲染后原地替换，
       // 单靠 observer 只看得到最终态，会漏掉中间出现的标题。

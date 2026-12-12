@@ -52,6 +52,45 @@ function bwarn() {
   }
 }
 
+// ---- 侧边栏「控制台」日志 ----
+// blog 写到 Service Worker 控制台，只有排查的人才会去开；侧边栏那个常驻控制台
+// 读的是 storage 的 logs 键（和补全进度共用一份）。沟通是「开着就不用管」的动作，
+// 它的关键节点必须落到人真正会看的那一块屏上，否则等于没记录。
+//
+// 为什么要攒一下再写：一条沟通会连着产出几行（就绪/按下/结果），逐行 get+set 会把
+// storage 写成串行的长队；这里按 120ms 合并，一轮批量的几十行只多花几次写入。
+const PANEL_QUEUE = [];
+let panelTimer = null;
+function plog(text) {
+  const line = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  if (!line) return;
+  PANEL_QUEUE.push(line.slice(0, LOG_TEXT_LIMIT));
+  if (panelTimer) return;
+  panelTimer = setTimeout(flushPanelLog, 120);
+}
+async function flushPanelLog() {
+  panelTimer = null;
+  if (!PANEL_QUEUE.length) return;
+  const lines = PANEL_QUEUE.splice(0, PANEL_QUEUE.length);
+  try {
+    // 走同一把锁：logs 键同时被补全进度、内容脚本上报写着，
+    // 不排队就会互相覆盖，出现「日志里少了几行」这种查不清的怪事
+    await withLock(async () => {
+      const stored = await chrome.storage.local.get(LOG_KEY);
+      let list = stored[LOG_KEY];
+      for (const line of lines) list = appendLog(list, line);
+      await chrome.storage.local.set({ [LOG_KEY]: list });
+    });
+  } catch (error) {
+    /* 面板日志失败不影响业务 */
+  }
+}
+// 一轮批量收尾的那一行：三个计数是用户唯一会回头看的数字
+function summaryLine(task) {
+  const s = ApplyQueue.summarize(task);
+  return '发出 ' + s.greeted + ' · 跳过 ' + s.skipped + ' · 失败 ' + s.failed + '（共 ' + s.total + ' 条）';
+}
+
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
@@ -1028,6 +1067,8 @@ async function handle(message, sender) {
 
     blog('批量开始 · ' + items.length + ' 条 · 今日已用 ' + quota.used + '/' + quota.limit +
       ' · 停留区间 ' + Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + 's');
+    plog('批量 · 开始 · ' + items.length + ' 条 · 今日已用 ' + quota.used + '/' + quota.limit +
+      ' · 每条停留 ' + Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + ' 秒');
     const nav = await applyNavigate(task, { windowId: message.windowId });
     return Object.assign({ success: true, started: true, quota: quota, summary: ApplyQueue.summarize(nav.task) }, nav);
   }
@@ -1036,6 +1077,7 @@ async function handle(message, sender) {
     const state = await readApply();
     if (state.task.status !== 'paused') return { success: true, task: state.task, summary: ApplyQueue.summarize(state.task) };
     blog('从暂停恢复 · 游标 ' + state.task.cursor + '/' + state.task.queue.length);
+    plog('批量 · 继续 · 从第 ' + (state.task.cursor + 1) + ' 条接着发');
     if (ApplyQueue.isFinished(state.task)) {
       const done = state.task;
       done.status = 'done';
@@ -1043,6 +1085,7 @@ async function handle(message, sender) {
       done.tabId = null;
       const saved = await writeApplyTask(done);
       closeTabSoon(staleTabId);
+      plog('批量 · 结束 · ' + summaryLine(saved));
       return { success: true, task: saved, summary: ApplyQueue.summarize(saved) };
     }
     const nav = await applyNavigate(state.task, { windowId: message.windowId });
@@ -1058,6 +1101,7 @@ async function handle(message, sender) {
       task.updatedAt = Date.now();
       await writeApplyTask(task);
       blog('数据页点了暂停');
+      plog('批量 · 暂停 · 停在第 ' + (task.cursor + 1) + '/' + task.queue.length + ' 条，回数据页可继续');
     }
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
   }
@@ -1068,6 +1112,7 @@ async function handle(message, sender) {
     const staleTabId = state.task.tabId;
     const task = ApplyQueue.normalizeTask({});
     blog('放弃本轮 · 队列已清空 · 关队列页 tab#' + staleTabId);
+    plog('批量 · 已放弃 · 队列清空，没发出去的不作数');
     await writeApplyTask(task);
     closeTabSoon(staleTabId);
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
@@ -1160,6 +1205,7 @@ async function handle(message, sender) {
       task.status = 'paused';
       task.pauseReason = `今日已达上限（本地计数 ${limitHit.used} 次，可明天继续）`;
       bwarn('今日配额用完 · 本地计数 ' + limitHit.used + '/' + limitHit.limit + ' → 暂停队列');
+      plog('批量 · 暂停 · 今日配额用完（本地计数 ' + limitHit.used + '/' + limitHit.limit + '），明天再继续');
       task.updatedAt = Date.now();
       return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
     }
@@ -1168,6 +1214,7 @@ async function handle(message, sender) {
       task.status = 'paused';
       task.pauseReason = '连续 3 条没找到沟通按钮，BOSS 页面可能已改版';
       bwarn('连续 3 条失败（no-button）→ 熔断暂停，先确认页面结构');
+      plog('批量 · 熔断暂停 · 连续 3 条没找到「立即沟通」按钮，页面可能改版，先别继续');
       task.updatedAt = Date.now();
       return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
     }
@@ -1181,6 +1228,7 @@ async function handle(message, sender) {
       task.tabId = null;
       const saved = await writeApplyTask(task);
       closeTabSoon(staleTabId);
+      plog('批量 · 结束 · ' + summaryLine(saved));
       return { success: true, task: saved, summary: ApplyQueue.summarize(saved), done: true };
     }
 
@@ -1206,6 +1254,7 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
         task.status = 'paused';
         task.pauseReason = '标签页已关闭';
         task.updatedAt = Date.now();
+        plog('批量 · 已暂停 · 队列页被关掉了，回数据页点继续能接着发');
         return chrome.storage.local.set({ [APPLY_KEY]: task });
       })
       .catch(() => {
