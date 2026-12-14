@@ -11,6 +11,9 @@ const DETAIL_KEY = 'detailJob';
 // 打分队列与批量沟通任务：数据页和后台已经在写，面板只读订阅，不产生新数据
 const SCORE_KEY = 'scoreTask';
 const APPLY_KEY = 'applyTask';
+// 收藏（jobId → 收藏时间戳）。独立成键而不是写进 job 上：
+// 岗位会被重新采集覆盖，写在 job 里的标记迟早丢；独立键还能跟着备份走。
+const FAV_KEY = 'favorites';
 // 内容脚本每秒至少上报一次；超过这个时长没动静说明页面已刷新/关闭
 const STALE_MS = 12000;
 
@@ -77,6 +80,7 @@ let logs = [];
 let detailJob = null;
 let scoreTask = null;
 let applyTask = null;
+let favMap = {};
 let statsTimer = null;
 let tickTimer = null;
 
@@ -634,13 +638,45 @@ function renderDetail(job) {
   $('detailBody').scrollTop = 0;
   $('detailCopy').disabled = !hasJd;
   $('detailCopy').textContent = '复制 JD';
+  renderFavBtn();
+}
+
+// 收藏按钮的状态永远从 favMap 推导，不靠「上次点过」这类临时标记，
+// 这样数据页那边取消收藏、或 storage 被别处改写，回来都还是对的
+function renderFavBtn() {
+  const btn = $('detailFav');
+  if (!btn) return;
+  const id = detailJob && detailJob.id != null ? String(detailJob.id) : '';
+  const on = !!(id && favMap[id]);
+  btn.textContent = on ? '★ 已收藏' : '☆ 收藏';
+  btn.classList.toggle('on', on);
+  btn.title = on ? '再点一下取消收藏' : '收藏这条岗位，可在数据页筛出';
+  btn.disabled = !id;
+}
+
+async function toggleFav() {
+  if (!detailJob || detailJob.id == null) return;
+  const id = String(detailJob.id);
+  const prev = favMap;
+  const next = Object.assign({}, prev);
+  if (next[id]) delete next[id];
+  else next[id] = Date.now();
+  favMap = next;
+  // 先动 UI：storage 往返有几十毫秒，不先变会像「点了没反应」
+  renderFavBtn();
+  try {
+    await chrome.storage.local.set({ [FAV_KEY]: next });
+  } catch (error) {
+    // 写失败必须回滚，否则界面说已收藏、实际没存，下次打开就没了
+    favMap = prev;
+    renderFavBtn();
+  }
 }
 
 function hideDetail() {
   detailJob = null;
   $('detailLayer').hidden = true;
 }
-
 function closeDetail() {
   hideDetail();
   chrome.storage.local.remove(DETAIL_KEY);
@@ -649,11 +685,13 @@ function closeDetail() {
 // ---------------- 状态同步 ----------------
 
 async function loadState() {
-  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY, SCORE_KEY, APPLY_KEY]);
+  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY, SCORE_KEY, APPLY_KEY, FAV_KEY]);
   progress = data[PROGRESS_KEY] || null;
   logs = Array.isArray(data[LOG_KEY]) ? data[LOG_KEY] : [];
   scoreTask = data[SCORE_KEY] || null;
   applyTask = data[APPLY_KEY] || null;
+  // 必须在 renderDetail 之前读好，否则首屏按钮会先画成「未收藏」再跳一次
+  favMap = data[FAV_KEY] && typeof data[FAV_KEY] === 'object' ? data[FAV_KEY] : {};
   const picked = data[DETAIL_KEY];
   if (picked && picked.job) renderDetail(picked.job);
   renderProgress();
@@ -681,6 +719,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes[LOG_KEY]) {
     logs = changes[LOG_KEY].newValue || [];
     renderLogs();
+  }
+  if (changes[FAV_KEY]) {
+    // 数据页也能取消收藏，面板要跟着变，否则会出现「两边说法不一样」
+    favMap = changes[FAV_KEY].newValue && typeof changes[FAV_KEY].newValue === 'object'
+      ? changes[FAV_KEY].newValue
+      : {};
+    if (detailJob) renderFavBtn();
   }
   if (changes[DETAIL_KEY]) {
     const picked = changes[DETAIL_KEY].newValue;
@@ -940,6 +985,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('applyToggle').addEventListener('click', toggleApply);
 
   $('detailBack').addEventListener('click', closeDetail);
+
+  $('detailFav').addEventListener('click', toggleFav);
 
   $('detailCopy').addEventListener('click', async () => {
     if (!detailJob || !detailJob.description) return;

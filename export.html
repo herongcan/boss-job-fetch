@@ -218,6 +218,8 @@
     tbody tr.detail-active td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
     tbody tr.detail-active:hover td { background: var(--brand-tint-hover); }
     td.title { font-weight: 500; max-width: 260px; }
+    /* 已收藏：标题前一颗星。星标是给扫列表用的，别的地方不用重复提示 */
+    td.title .star { color: var(--brand); margin-right: 4px; }
     td.salary { color: var(--salary); white-space: nowrap; }
     td.dim { color: var(--sub); }
     td.len { white-space: nowrap; }
@@ -402,6 +404,10 @@
         <option value="80">≥80 强匹配</option>
         <option value="60">≥60 及格</option>
         <option value="low">&lt;60 不契合</option>
+      </select>
+      <select id="filterFav" aria-label="按收藏筛选">
+        <option value="">全部岗位</option>
+        <option value="1">只看已收藏</option>
       </select>
       <span class="filter-note" id="filterNote"></span>
       <span class="filter-note" id="scoreNote"></span>

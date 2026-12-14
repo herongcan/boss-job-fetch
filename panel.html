@@ -354,6 +354,12 @@
       white-space: nowrap;
     }
     .detail .icon-btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand-fg); }
+    /* 收藏是开关态，必须能一眼看出「已收藏」，否则会重复点 */
+    .detail .icon-btn.fav.on {
+      border-color: var(--brand);
+      background: var(--brand-tint);
+      color: var(--brand-fg);
+    }
     .detail-hd .crumb {
       flex: 1 1 auto;
       min-width: 0;
@@ -540,6 +546,7 @@
     <div class="detail-hd">
       <button class="icon-btn" id="detailBack" title="返回补全面板">← 返回</button>
       <span class="crumb" id="detailCrumb"></span>
+      <button class="icon-btn fav" id="detailFav" title="收藏这条岗位，可在数据页筛出">☆ 收藏</button>
       <button class="icon-btn" id="detailCopy" title="复制 JD 正文">复制 JD</button>
     </div>
     <div class="detail-body" id="detailBody"></div>

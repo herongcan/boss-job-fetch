@@ -94,6 +94,8 @@ let jobs = [];
 // 不写死城市/区县名单，换城市也能用；数据里没有区县的记录不参与地区筛选。
 let searchTerm = '';
 let areaFilter = '';
+// '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
+let favFilter = '';
 const filtered = [];
 
 const AREA_SEP = /[·•・>›\/\\|,，、;；\s]+/;
@@ -142,6 +144,7 @@ function applyFilters() {
   for (const job of jobs) {
     if (areaFilter && areaOf(job.location) !== areaFilter) continue;
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
+    if (favFilter && !isFaved(job.id)) continue;
     if (!passesScoreFilter(job)) continue;
     filtered.push(job);
   }
@@ -154,11 +157,12 @@ function filterLabel() {
   if (areaFilter) bits.push(areaFilter);
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
+  if (favFilter) bits.push('只看已收藏');
   return bits.join(' · ');
 }
 
 function filterActive() {
-  return !!(areaFilter || searchTerm || scoreFilter);
+  return !!(areaFilter || searchTerm || scoreFilter || favFilter);
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
@@ -203,6 +207,23 @@ let pendingBackup = null;
 
 // 打过招呼的岗位（jobId → 时间戳）。只用来把图标标成已联系，不参与打分。
 let greetedMap = {};
+
+// 收藏（jobId → 时间戳）。侧栏详情层写，这里只读来筛选和画星标。
+// 与岗位记录分开存：岗位会被重新采集覆盖，写在 job 上的标记活不过一次补全。
+let favMap = {};
+
+async function loadFavorites() {
+  try {
+    const data = await chrome.storage.local.get('favorites');
+    favMap = data.favorites && typeof data.favorites === 'object' ? data.favorites : {};
+  } catch (error) {
+    favMap = {};
+  }
+}
+
+function isFaved(id) {
+  return !!(id != null && favMap[String(id)]);
+}
 
 async function loadGreeted() {
   try {
@@ -615,6 +636,7 @@ function structureLocal(job) {
 async function loadJobs() {
   try {
     await loadGreeted();
+    await loadFavorites();
     const response = await chrome.runtime.sendMessage({ action: 'getJobs' });
     if (response && response.success && Array.isArray(response.jobs)) {
       jobs = response.jobs;
@@ -626,6 +648,7 @@ async function loadJobs() {
     throw new Error((response && response.error) || '后台无响应');
   } catch (error) {
     try {
+      await loadFavorites();
       const data = await chrome.storage.local.get(STORAGE_KEY);
       const raw = Array.isArray(data[STORAGE_KEY]) ? data[STORAGE_KEY] : [];
       jobs = raw.map(structureLocal);
@@ -1001,7 +1024,7 @@ function rowHtml(job) {
   ].filter(Boolean).join(' ');
   return `<tr data-row="${id}"${rowClass ? ` class="${rowClass}"` : ''} title="点击在侧边栏查看岗位详情">
     <td class="pick"><input type="checkbox" data-pick="${id}"${isPicked ? ' checked' : ''} aria-label="选择这条岗位"></td>
-    <td class="title">${escapeHtml(job.title || '(无标题)')}</td>
+    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
     ${scoreCellHtml(job)}
     <td>${escapeHtml(job.company || '—')}</td>
@@ -1019,7 +1042,26 @@ function rowHtml(job) {
   </tr>`;
 }
 
+// 收藏项带上条数，并在一颗星都没有时禁用——否则选了只会得到空列表，
+// 用户第一反应是「数据丢了」而不是「我还没收藏过」
+function renderFavOption() {
+  const select = $('filterFav');
+  if (!select || select.options.length < 2) return;
+  // 只数「还在列表里」的收藏：清空数据后 favorites 键按设计保留（重新采集还能对上），
+  // 直接 Object.keys 会把孤儿算进去，显示「已收藏 5」却只筛出 2 条
+  const n = jobs.reduce((count, job) => count + (isFaved(job.id) ? 1 : 0), 0);
+  const option = select.options[1];
+  option.textContent = n ? `只看已收藏（${n}）` : '只看已收藏';
+  option.disabled = n === 0;
+  if (n === 0 && favFilter) {
+    favFilter = '';
+    select.value = '';
+  }
+}
+
 function render() {
+  // 必须在算出可见列表之前调用：收藏清空时它会把筛选条件收回去
+  renderFavOption();
   const visible = sortedJobs(); // 先按当前筛选 + 排序算出可见列表
   const shown = visible.length;
   const total = jobs.length;
@@ -1717,14 +1759,21 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterFav').addEventListener('change', (event) => {
+    favFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterReset').addEventListener('click', () => {
     clearTimeout(searchTimer);
     searchTerm = '';
     areaFilter = '';
     scoreFilter = '';
+    favFilter = '';
     $('filterSearch').value = '';
     $('filterArea').value = '';
     $('filterScore').value = '';
+    $('filterFav').value = '';
     loaded = LOAD_STEP;
     render();
     toast('已清除筛选');
@@ -1888,6 +1937,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (changes.applyTask) paintApply(changes.applyTask.newValue);
     if (changes.greeted) {
       greetedMap = changes.greeted.newValue && typeof changes.greeted.newValue === 'object' ? changes.greeted.newValue : {};
+      render();
+    }
+    // 侧栏详情层点了收藏，列表要立刻能筛出来，不用刷新页面
+    if (changes.favorites) {
+      favMap = changes.favorites.newValue && typeof changes.favorites.newValue === 'object'
+        ? changes.favorites.newValue
+        : {};
       render();
     }
   });
