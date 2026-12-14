@@ -642,13 +642,13 @@
       <button class="icon-btn" id="detailBack" title="返回补全面板">← 返回</button>
       <span class="crumb" id="detailCrumb"></span>
       <button class="icon-btn fav" id="detailFav" title="收藏这条岗位，可在数据页筛出">☆ 收藏</button>
-      <button class="icon-btn" id="detailIntro" title="读取当前 BOSS 页的公司介绍，只在弹窗里看，不保存">公司简介</button>
+      <button class="icon-btn" id="detailIntro" title="按岗位静默回捞公司简介：不打开标签页、不切换页面，只在弹窗里看">公司简介</button>
       <button class="icon-btn" id="detailCopy" title="复制 JD 正文">复制 JD</button>
     </div>
     <div class="detail-body" id="detailBody"></div>
   </section>
 
-  <!-- 公司简介弹窗：内容从当前 BOSS 页现抓，关掉即弃，不进 storage 也不写 job -->
+  <!-- 公司简介弹窗：按 jobId 静默取「详情页 → 公司主页」，不开标签页、不写 storage -->
   <section class="intro" id="introLayer" hidden role="dialog" aria-modal="true" aria-labelledby="introTitle">
     <div class="intro-card">
       <div class="intro-hd">
@@ -658,8 +658,8 @@
       <div class="intro-meta" id="introMeta"></div>
       <div class="intro-body" id="introBody"></div>
       <div class="intro-ft">
-        <span class="intro-note">仅本次预览，不写入本地数据</span>
-        <button class="icon-btn primary-act" id="introFetch" type="button" hidden>去公司主页抓完整介绍</button>
+        <span class="intro-note">静默回捞 · 不开标签页 · 不写入本地数据</span>
+        <button class="icon-btn primary-act" id="introFetch" type="button" hidden>重试</button>
         <button class="icon-btn" id="introCopy" type="button">复制正文</button>
       </div>
     </div>

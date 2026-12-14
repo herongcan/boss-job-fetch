@@ -297,12 +297,12 @@ const PAGE_RECOMMEND_ONLY = `
       body: document.getElementById('introBody').textContent,
       copyDisabled: document.getElementById('introCopy').disabled
     })`);
-    if (opened.visible) ok('点一下弹出预览层（没有 BOSS 页也不静默）');
+    if (opened.visible) ok('点一下先弹层（有忙碌态，不会静默无反应）');
     else bad('弹窗没出现');
     if (/公司简介 · 深圳某某科技有限公司/.test(opened.title)) ok('标题带公司名：' + opened.title);
     else bad('标题不对', opened.title);
-    // headless 里没有 zhipin 标签页，应该走「先打开 BOSS 页面」这条提示
-    if (/先打开这条岗位的 BOSS 页面/.test(opened.body)) ok('没有 BOSS 页时给出可执行的提示');
+    // headless 里没有 zhipin 标签页，应该走「先打开任意一个 BOSS 页面」这条提示
+    if (/先打开任意一个 BOSS 页面/.test(opened.body)) ok('没有 BOSS 页时给出可执行的提示');
     else bad('提示文案不对', opened.body.slice(0, 50));
     if (opened.copyDisabled) ok('没有正文时复制按钮是禁用的');
     else bad('空正文还能点复制');
@@ -352,34 +352,10 @@ const PAGE_RECOMMEND_ONLY = `
     if (!escState.detail) ok('Esc 没有连详情层一起关掉（先关最上层）');
     else bad('Esc 把详情层也关了');
 
-    console.log('\n== 6. 去公司主页抓：入口与失败分支（不联网）==');
-    // 直接调 renderIntro 走三种真实分支：有主页入口、抓取失败、抓到正文。
-    // 不点按钮真发请求——headless 里会真的去访问 zhipin，测试就绑网络了
-    const gate = await panel.eval(`(() => {
-      renderIntro({ jobId: 'intro-1', ok: false, homeUrl: 'https://www.zhipin.com/gongsi/abc.html' });
-      const btn = document.getElementById('introFetch');
-      return { hidden: btn.hidden, text: btn.textContent, body: document.getElementById('introBody').textContent };
-    })()`);
-    if (!gate.hidden) ok('当前页没介绍但有主页入口时「去公司主页抓」可见');
-    else bad('按钮没出现', JSON.stringify(gate));
-    if (gate.text === '去公司主页抓完整介绍') ok('按钮文案说清要做什么');
-    else bad('按钮文案不对', gate.text);
-    if (gate.body.indexOf('不切换') >= 0 && gate.body.indexOf('关掉') >= 0) {
-      ok('正文区提前说明会开页并自动关掉（不是静默后台跑）');
-    } else {
-      bad('没说明会开标签页', gate.body.slice(0, 60));
-    }
-
-    // 侧栏实际宽度约 400px：标题两行 + 底部主按钮的排布靠这张图核对
-    await panel.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 720, deviceScaleFactor: 2, mobile: false });
-    await sleep(400);
-    fs.mkdirSync(path.join(__dirname, 'shots'), { recursive: true });
-    const introShot = await panel.send('Page.captureScreenshot', { format: 'png' });
-    fs.writeFileSync(path.join(__dirname, 'shots', 'intro-home.png'), Buffer.from(introShot.data, 'base64'));
-    info('弹窗截图 → dev/shots/intro-home.png');
-
+    console.log('\n== 6. 失败分支与来源标注（直接调渲染，不联网）==');
+    // 取数链路由 dev/e2e-intro-fetch.js 负责；这里只管「拿到各种回答时怎么显示」
     const failed = await panel.eval(`(() => {
-      renderIntro({ page: 'company', ok: false, reason: 'redirected' });
+      renderIntro({ ok: false, reason: 'security' });
       const btn = document.getElementById('introFetch');
       return {
         hidden: btn.hidden,
@@ -388,46 +364,66 @@ const PAGE_RECOMMEND_ONLY = `
         copyDisabled: document.getElementById('introCopy').disabled
       };
     })()`);
-    if (failed.body.indexOf('登录') >= 0) ok('跳登录页时明说「可能未登录或触发了验证」');
+    if (failed.body.indexOf('安全验证') >= 0) ok('被拦时明说「安全验证」，并告诉人怎么解');
     else bad('失败原因没翻成人话', failed.body.slice(0, 60));
-    if (!failed.hidden && failed.text === '重试抓取公司主页') ok('失败后按钮变成「重试」，不是消失');
+    if (!failed.hidden && failed.text === '重试') ok('失败后给「重试」，不是消失');
     else bad('失败后没留重试入口', JSON.stringify(failed));
     if (failed.copyDisabled) ok('没有正文时复制仍是禁用');
+    else bad('空正文还能点复制');
 
-    const got = await panel.eval(`(() => {
-      renderIntro({ page: 'company', ok: true, intro: '掌上某某成立于 2013 年，专注移动端工具产品。团队分布深圳与成都。', chars: 36 });
-      const btn = document.getElementById('introFetch');
+    const noHome = await panel.eval(`(() => {
+      renderIntro({ ok: false, reason: 'no-home', homeUrl: '' });
       return {
-        hidden: btn.hidden,
+        hidden: document.getElementById('introFetch').hidden,
+        body: document.getElementById('introBody').textContent
+      };
+    })()`);
+    if (noHome.body.indexOf('没找到公司主页入口') >= 0) ok('没有主页入口时说得具体（no-home）');
+    else bad('no-home 文案不对', noHome.body.slice(0, 50));
+    if (!noHome.hidden) ok('这种失败也给重试（页面可能只是没加载全）');
+
+    // 侧栏实际宽度约 400px：标题两行 + 底部按钮的排布靠这张图核对
+    await panel.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 720, deviceScaleFactor: 2, mobile: false });
+    await sleep(300);
+    fs.mkdirSync(path.join(__dirname, 'shots'), { recursive: true });
+    const failShot = await panel.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(__dirname, 'shots', 'intro-home.png'), Buffer.from(failShot.data, 'base64'));
+    info('失败态截图 → dev/shots/intro-home.png');
+
+    const gotHome = await panel.eval(`(() => {
+      renderIntro({ ok: true, intro: '掌上某某成立于 2013 年，专注移动端工具产品。团队分布深圳与成都。',
+        chars: 36, from: 'home', homeUrl: 'https://www.zhipin.com/gongsi/abc.html' });
+      return {
+        hidden: document.getElementById('introFetch').hidden,
         chip: document.getElementById('introMeta').textContent,
         body: document.getElementById('introBody').textContent,
         copyDisabled: document.getElementById('introCopy').disabled,
         title: document.getElementById('introTitle').textContent
       };
     })()`);
-    if (got.hidden) ok('抓到正文后按钮自动收起');
-    else bad('抓到正文还留着抓取按钮');
-    if (got.chip.indexOf('来自公司主页') >= 0) ok('meta 标出正文来源：公司主页');
-    else bad('没标来源', got.chip);
-    if (got.body.indexOf('专注移动端工具产品') >= 0) ok('正文显示出来了');
-    else bad('正文没渲染', got.body.slice(0, 40));
-    if (!got.copyDisabled) ok('有正文后复制可用');
+    if (gotHome.hidden) ok('抓到正文后按钮自动收起');
+    else bad('抓到正文还留着按钮');
+    if (gotHome.chip.indexOf('公司主页') >= 0) ok('meta 标出正文来源：公司主页');
+    else bad('没标来源', gotHome.chip);
+    if (gotHome.body.indexOf('专注移动端工具产品') >= 0) ok('正文显示出来了');
+    else bad('正文没渲染', gotHome.body.slice(0, 40));
+    if (!gotHome.copyDisabled) ok('有正文后复制可用');
     else bad('有正文但复制仍禁用');
-    if (got.title.indexOf('公司简介 · ') === 0) ok('标题仍带公司名（两行显示，见 CSS）');
-    else bad('标题没带公司名', got.title);
+    if (gotHome.title.indexOf('公司简介 · ') === 0) ok('标题仍带公司名（两行显示，见 CSS）');
+    else bad('标题没带公司名', gotHome.title);
 
-    console.log('\n== 7. 后台只接受 zhipin 公司主页链接 ==');
-    const rejectEvil = await panel.eval(`chrome.runtime.sendMessage({ action: 'companyIntroFromHome', url: 'https://evil.example.com/gongsi/a.html' })`);
-    if (rejectEvil && rejectEvil.ok === false && rejectEvil.reason === 'bad-url') ok('别的主机名直接 bad-url，不会开页');
-    else bad('外部域名没被拒', JSON.stringify(rejectEvil));
-
-    const rejectPath = await panel.eval(`chrome.runtime.sendMessage({ action: 'companyIntroFromHome', url: 'https://www.zhipin.com/job_detail/x.html' })`);
-    if (rejectPath && rejectPath.ok === false && rejectPath.reason === 'bad-url') ok('不是 /gongsi/ 的路径也拒');
-    else bad('非公司主页路径没被拒', JSON.stringify(rejectPath));
-
-    const rejectHttp = await panel.eval(`chrome.runtime.sendMessage({ action: 'companyIntroFromHome', url: 'http://www.zhipin.com/gongsi/a.html' })`);
-    if (rejectHttp && rejectHttp.reason === 'bad-url') ok('非 https 也拒');
-    else bad('http 没被拒', JSON.stringify(rejectHttp));
+    // 主页没读到、用职位页片段顶上：必须标出来，别让人以为这就是完整介绍
+    const gotDetail = await panel.eval(`(() => {
+      renderIntro({ ok: true, intro: '我们是一家专注企业服务的公司。', chars: 15, from: 'detail', homeUrl: '' });
+      return {
+        chip: document.getElementById('introMeta').textContent,
+        body: document.getElementById('introBody').textContent
+      };
+    })()`);
+    if (gotDetail.chip.indexOf('职位页片段') >= 0) ok('片段来源被标成「职位页片段」');
+    else bad('片段没标来源', gotDetail.chip);
+    if (gotDetail.body.indexOf('被截断的片段') >= 0) ok('正文下方说明它可能不完整');
+    else bad('没提醒可能截断', gotDetail.body.slice(-50));
 
     const afterGate = await panel.eval(`(async () => {
       const all = await chrome.storage.local.get(null);

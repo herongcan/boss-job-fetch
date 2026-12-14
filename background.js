@@ -563,94 +563,11 @@ function closeTabSoon(tabId) {
   setTimeout(() => closeTab(tabId), 600);
 }
 
-// ---------------- 公司主页只读抓取 ----------------
-// 职位页只放行业/规模/融资，长介绍挂在该公司的公司主页。侧栏点「去公司主页抓」时
-// 才开一次后台标签页（不抢焦点），读完正文立刻关掉，不写 storage。
-const INTRO_WAIT_MS = 15000;
-const INTRO_MSG_RETRY = 6;
-const INTRO_MSG_GAP = 500;
-
-/**
- * 只接受 www.zhipin.com/gongsi/<id>.html。
- * 面板传来的 URL 来自页面 DOM，不能当可信输入：带 query 的都是来源跟踪参数，
- * 直接砍掉；别的主机名一律拒绝，避免这一步变成「打开任意网址」。
- */
-function safeCompanyHome(raw) {
-  let url;
-  try {
-    url = new URL(String(raw || ''));
-  } catch (error) {
-    return '';
-  }
-  if (url.protocol !== 'https:') return '';
-  if (url.hostname !== 'www.zhipin.com') return '';
-  if (!/^\/gongsi\/[A-Za-z0-9_-]+\.html$/.test(url.pathname)) return '';
-  return url.origin + url.pathname;
-}
-
-// 等这个标签页加载完。只在 onUpdated 里等会漏掉两种情况：
-// 命中缓存时 status 已经是 complete、标签页被用户手动关掉
-function waitTabComplete(tabId, timeout) {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      chrome.tabs.onRemoved.removeListener(onRemoved);
-      resolve(value);
-    };
-    const onUpdated = (id, info) => {
-      if (id === tabId && info && info.status === 'complete') finish(true);
-    };
-    const onRemoved = (id) => {
-      if (id === tabId) finish(false);
-    };
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    chrome.tabs.onRemoved.addListener(onRemoved);
-    timer = setTimeout(() => finish(false), timeout);
-    chrome.tabs.get(tabId).then((tab) => {
-      if (tab && tab.status === 'complete') finish(true);
-    }).catch(() => finish(false));
-  });
-}
-
-// 内容脚本是 document_idle 注入的，complete 之后可能还差一小会儿
-async function sendIntroMessage(tabId) {
-  for (let i = 0; i < INTRO_MSG_RETRY; i++) {
-    try {
-      const reply = await chrome.tabs.sendMessage(tabId, { action: 'companyIntro' });
-      if (reply && typeof reply === 'object') return reply;
-    } catch (error) {
-      // 端口还没就绪，等下一轮
-    }
-    await new Promise((resolve) => setTimeout(resolve, INTRO_MSG_GAP));
-  }
-  return null;
-}
-
-async function readCompanyHomeIntro(rawUrl) {
-  const url = safeCompanyHome(rawUrl);
-  if (!url) return { ok: false, reason: 'bad-url' };
-  let tab = null;
-  try {
-    tab = await chrome.tabs.create({ url: url, active: false });
-    if (!tab || tab.id === undefined) return { ok: false, reason: 'open-failed' };
-    const loaded = await waitTabComplete(tab.id, INTRO_WAIT_MS);
-    if (!loaded) return { ok: false, reason: 'timeout' };
-    const reply = await sendIntroMessage(tab.id);
-    if (!reply) return { ok: false, reason: 'no-script' };
-    // 未登录或被风控时 BOSS 会跳到登录页/验证页，那里的路径不是 /gongsi/
-    if (reply.page !== 'company') return { ok: false, reason: 'redirected' };
-    return reply;
-  } catch (error) {
-    return { ok: false, reason: 'open-failed' };
-  } finally {
-    if (tab && tab.id !== undefined) await closeTab(tab.id);
-  }
-}
+// ---------------- 公司简介 ----------------
+// v1.41 及以前这里有一段「后台开标签页读公司主页」的实现（tabs.create + 等 complete
+// + 向新页面要 companyIntro + 读完关掉）。v1.42 把取数整个搬到内容脚本里做静默两跳
+// （详情页 HTML → /gongsi/ 链接 → 公司主页 HTML），不再需要标签页，所以整段删除。
+// 现在侧栏直接 chrome.tabs.sendMessage(tab, {action:'introFetch', jobId})。
 
 async function readApply() {
   const data = await chrome.storage.local.get([APPLY_KEY, APPLY_LOG_KEY, GREETED_KEY, APPLY_CONFIG_KEY]);
@@ -780,12 +697,6 @@ async function handle(message, sender) {
 
   if (action === 'getJobs') {
     return { success: true, jobs: await readJobs() };
-  }
-
-  // 只读：开后台页抓公司主页的介绍，抓完关页，不碰 storage
-  if (action === 'companyIntroFromHome') {
-    const reply = await readCompanyHomeIntro(message.url);
-    return Object.assign({ success: true }, reply);
   }
 
   if (action === 'getStats') {

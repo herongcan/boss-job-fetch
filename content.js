@@ -399,14 +399,18 @@
   }
 
   /**
-   * 用隐藏在页面外的同源 iframe 加载详情页。
+   * 用隐藏在页面外的同源 iframe 加载任意同源地址。
    * 走的是浏览器真实导航：302 → security.html 的挑战脚本正常执行 →
-   * 算出 __zp_stoken__ 写入 cookie → 自动跳回详情页。
+   * 算出 __zp_stoken__ 写入 cookie → 自动跳回目标页。
    * 全程同源，可以直接读 contentDocument。
    *
    * CSP 是 frame-ancestors 'self' ...，zhipin.com 页面嵌 zhipin.com 属于 self，允许。
+   *
+   * @param {string} url 同源地址
+   * @param {(doc: Document) => boolean} ready 判定「已经到目标页，可以解析」
+   * @param {(doc: Document) => boolean} [terminal] 判定「明确的终态，不用再等」
    */
-  function loadViaIframe(id) {
+  function loadFrame(url, ready, terminal) {
     return new Promise((resolve) => {
       const frame = document.createElement('iframe');
       frame.setAttribute('aria-hidden', 'true');
@@ -443,8 +447,8 @@
         if (!doc || !doc.documentElement) return;
         if (doc.readyState === 'loading') return;
 
-        // 已经拿到 JD 容器（或选择器失效但正文特征命中），成功
-        if (looksLikeDetail(doc)) return finish(doc);
+        // 已经到目标页（详情页看 JD 容器 / 公司主页看公司区块），成功
+        if (ready(doc)) return finish(doc);
 
         // 还停在挑战页，让它自己算完并跳转，继续等
         const title = (doc.title || '').trim();
@@ -452,13 +456,23 @@
         if (doc.documentElement.innerHTML.indexOf('SecurityJsHelper') !== -1) return;
 
         // 明确的终态（已关闭/登录页），没必要再等
-        const body = doc.body ? doc.body.textContent || '' : '';
-        if (/职位已关闭|该职位已下线|职位不存在|已停止招聘/.test(body)) return finish(doc);
+        if (terminal && terminal(doc)) return finish(doc);
       }, 250);
 
-      frame.src = DETAIL_URL(id);
+      frame.src = url;
       (document.body || document.documentElement).appendChild(frame);
     });
+  }
+
+  /** 详情页的终态：岗位没了，等下去也不会变成可解析的页面 */
+  function isClosedDoc(doc) {
+    const body = doc.body ? doc.body.textContent || '' : '';
+    return /职位已关闭|该职位已下线|职位不存在|已停止招聘|职位已失效/.test(body);
+  }
+
+  /** 兼容老调用点：批量补全要的是详情页 */
+  function loadViaIframe(id) {
+    return loadFrame(DETAIL_URL(id), looksLikeDetail, isClosedDoc);
   }
 
   async function resolveOne(id) {
@@ -477,6 +491,172 @@
     }
 
     return first;
+  }
+
+  // ---------------- 公司简介：按 jobId 静默回捞 ----------------
+  // v1.41 及以前是「读当前 BOSS 页」，于是必须先把人导航到那条岗位、读不到还要
+  // 在后台开一个公司主页标签页——等于让用户替扩展做导航。这里改成按 id 自己取：
+  //   详情页 HTML → 侧栏里的 /gongsi/ 链接 → 公司主页 HTML → 解析正文
+  // 两跳都走 fetch，被风控时由屏外同源 iframe 跑挑战脚本（和批量补全同一套），
+  // 不产生标签页、不抢焦点、不写 storage。人在哪一页都能点，包括列表页和数据页。
+  const INTRO_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
+  const COMPANY_SCOPE =
+    '.company-info, .company-info-box, .company-detail, .company-detail-box,' +
+    '[class*="company-intro"], [class*="companyIntroduce"], [class*="brand-intro"], [class*="company-info"]';
+  const COMPANY_GONE_RE = /公司不存在|该企业已注销|页面不存在|你访问的页面不存在/;
+
+  /**
+   * 这个文档现在是什么状态。只管「能不能解析」和「是不是被拦」，
+   * 具体内容是 CompanyIntro 的事，两边不重叠。
+   * @returns {'ok'|'security'|'login'|'closed'}
+   */
+  function pageState(doc) {
+    if (!doc) return 'ok';
+    const title = (doc.title || '').trim();
+    if (title.indexOf('请稍候') !== -1) return 'security';
+    const html = doc.documentElement ? doc.documentElement.innerHTML.slice(0, 30000) : '';
+    if (html.indexOf('SecurityJsHelper') !== -1 || html.indexOf('__zp_stoken__') !== -1) return 'security';
+    if (/\/web\/user\//.test(html) && /登录|注册/.test((doc.body ? doc.body.textContent || '' : '').slice(0, 400))) return 'login';
+    const body = doc.body ? doc.body.textContent || '' : '';
+    if (isClosedDoc(doc) || COMPANY_GONE_RE.test(body)) return 'closed';
+    return 'ok';
+  }
+
+  /**
+   * 目标页是否已经可以交给 CompanyIntro 解析。
+   * 公司主页没有稳定类名，所以除了区块选择器，还认「公司介绍/简介」这几个标题词——
+   * 那是这页的固定文案，比类名耐改版。
+   */
+  function introReady(doc, kind) {
+    if (!doc) return false;
+    if (kind === 'company') {
+      try {
+        if (doc.querySelector(COMPANY_SCOPE)) return true;
+      } catch (error) {
+        // 选择器写坏了也只是少一条判据，继续看文案
+      }
+      const body = doc.body ? doc.body.textContent || '' : '';
+      return /公司介绍|公司简介|企业介绍|企业简介/.test(body);
+    }
+    return looksLikeDetail(doc);
+  }
+
+  /** fetch 一个同源页面并解析成文档；失败带上原因，交给 loadDoc 决定要不要走 iframe */
+  async function fetchDoc(url, kind) {
+    try {
+      const response = await fetch(url, { credentials: 'include' });
+      if (response.status === 404) return { reason: 'closed' };
+      if (response.status === 403) return { reason: 'security' };
+      if (response.status === 429) return { reason: 'rate-limit' };
+      if (!response.ok) return { reason: 'http-' + response.status };
+
+      const html = await response.text();
+      if (!html || html.length < 200) return { reason: 'short' };
+
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const state = pageState(doc);
+      if (state !== 'ok') return { reason: state };
+      if (!introReady(doc, kind)) return { reason: 'empty' };
+      return { doc: doc };
+    } catch (error) {
+      return { reason: 'network' };
+    }
+  }
+
+  /**
+   * 取一个页面：先 fetch，被拦/拿到空壳再交给屏外 iframe 走真实导航。
+   * @returns {{doc?: Document, reason?: string, viaIframe?: boolean}}
+   */
+  async function loadDoc(url, kind) {
+    const first = await fetchDoc(url, kind);
+    if (first.doc) return first;
+
+    // 这些是「环境挡的」，换 iframe 有救；404/closed 这类终态不值得再等 12 秒
+    const retryable = first.reason === 'security' || first.reason === 'login' ||
+      first.reason === 'short' || first.reason === 'empty' || first.reason === 'rate-limit' ||
+      first.reason === 'network';
+    if (!retryable) return first;
+
+    const doc = await loadFrame(url, (d) => introReady(d, kind), (d) => pageState(d) === 'closed');
+    if (!doc) return { reason: 'iframe-timeout', viaIframe: true };
+    if (introReady(doc, kind)) return { doc: doc, viaIframe: true };
+
+    const state = pageState(doc);
+    return { reason: state === 'ok' ? 'empty' : state, viaIframe: true };
+  }
+
+  /**
+   * 回捞一条岗位的公司简介。
+   *
+   * 两跳是固定链路（详情页负责提供公司主页入口，主页才有长介绍）。
+   * 详情页自己偶尔也带一段介绍，但常常是被截断的「查看更多」片段，
+   * 所以只有主页没取到时才拿它兜底，并在结果里标明 from:'detail'。
+   *
+   * @param {string} rawId encryptJobId
+   * @returns {Promise<{ok:boolean, page:'intro', jobId:string, intro?:string, chars?:number,
+   *   company?:string, address?:string, homeUrl?:string, from?:'home'|'detail',
+   *   reason?:string, viaIframe?:boolean, ms:number}>}
+   */
+  async function readIntroJob(rawId) {
+    const started = Date.now();
+    const id = String(rawId == null ? '' : rawId).trim();
+    const answer = (extra) => Object.assign({ page: 'intro', jobId: id, ms: Date.now() - started }, extra);
+
+    if (!INTRO_ID_RE.test(id)) return answer({ ok: false, reason: 'bad-id' });
+
+    const detail = await loadDoc(DETAIL_URL(id), 'detail');
+    const parsedDetail = detail.doc && typeof CompanyIntro !== 'undefined' && CompanyIntro.extract
+      ? CompanyIntro.extract(detail.doc)
+      : null;
+    const detailIntro = parsedDetail && parsedDetail.intro ? parsedDetail.intro : '';
+    const homeUrl = parsedDetail && parsedDetail.homeUrl ? parsedDetail.homeUrl : '';
+    const base = {
+      company: (parsedDetail && parsedDetail.company) || '',
+      address: (parsedDetail && parsedDetail.address) || '',
+      homeUrl: homeUrl
+    };
+
+    if (!homeUrl) {
+      // 没有主页入口：详情页上要是有正文就先给出去，说清来源；否则老实报 no-home
+      if (detailIntro) return answer(Object.assign({ ok: true, intro: detailIntro, chars: detailIntro.length, from: 'detail' }, base));
+      return answer(Object.assign({ ok: false, reason: detail.reason || 'no-home' }, base));
+    }
+
+    const home = await loadDoc(homeUrl, 'company');
+    const parsedHome = home.doc && typeof CompanyIntro !== 'undefined' && CompanyIntro.extract
+      ? CompanyIntro.extract(home.doc)
+      : null;
+
+    if (parsedHome && parsedHome.intro) {
+      return answer({
+        ok: true,
+        intro: parsedHome.intro,
+        chars: parsedHome.intro.length,
+        company: parsedHome.company || base.company,
+        address: parsedHome.address || base.address,
+        homeUrl: homeUrl,
+        from: 'home',
+        // 任一跳被拦过就标出来：两跳各自可能走 iframe，不能只看第二跳
+        viaIframe: !!(detail.viaIframe || home.viaIframe)
+      });
+    }
+
+    if (detailIntro) {
+      return answer(Object.assign({
+        ok: true,
+        intro: detailIntro,
+        chars: detailIntro.length,
+        from: 'detail',
+        reason: 'home-empty',
+        viaIframe: !!home.viaIframe
+      }, base));
+    }
+
+    return answer(Object.assign({
+      ok: false,
+      reason: home.reason || 'empty',
+      viaIframe: !!home.viaIframe
+    }, base));
   }
 
   // ---------------- 批量补全 ----------------
@@ -1711,6 +1891,17 @@
     if (action === 'progress') {
       sendResponse({ ok: true, backfill: state });
       return false;
+    }
+
+    // 按 jobId 静默回捞公司简介（v1.42 侧栏主路径）。
+    // 与当前页无关：人在列表页、数据页都能点，扩展自己去取两次 HTML。
+    // 异步回答，所以要 return true 让消息通道等着。
+    if (action === 'introFetch') {
+      readIntroJob(message.jobId).then((reply) => sendResponse(reply)).catch((error) => {
+        gwarn('公司简介回捞失败', error && error.message ? error.message : String(error));
+        sendResponse({ ok: false, page: 'intro', jobId: String(message.jobId || ''), reason: 'network', ms: 0 });
+      });
+      return true;
     }
 
     // 只读公司简介：从当前页现抓，既不写 storage 也不回写 job。

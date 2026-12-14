@@ -681,145 +681,153 @@ function hideDetail() {
 }
 
 // ---------------- 公司简介（只读预览，不落库） ----------------
-// 数据里只有公司名，没有简介。所以每次都是「向当前 BOSS 页现要一次」：
-// 不写 storage、不补进 job、关了就没有。这样既不用扩采集链路，
-// 也不会让几百条岗位各背一段几千字的介绍把本地配额吃光。
-//
-// 职位页只放行业/规模/融资，长介绍挂在该公司的公司主页（/gongsi/）。
-// 当前页读不到时，给一个按钮让用户手动触发后台开页去抓——仍然不落库，
-// 只是那次读取发生在另一个标签页里。
+// 数据里只有公司名，没有简介；简介正文只在 BOSS 的公司主页上。
+// v1.42 起不再「读当前页 + 读不到就后台开标签页」——那样等于要用户先把自己导航
+// 到那条岗位，再忍着一次切页。现在只把 jobId 交给内容脚本，由它静默取两次 HTML：
+//   详情页 → 侧栏里的 /gongsi/ 链接 → 公司主页 → 解析正文
+// 人在列表页、数据页都能点；不产生标签页、不抢焦点，关了弹窗就没了。
 
 let introText = '';
-let introHomeUrl = '';
 let introBusy = false;
+// 两跳各最多 12 秒（iframe 兜底的单跳上限），这里给足余量；超过就当超时让人重试
+const INTRO_MSG_TIMEOUT = 26000;
 
 function closeIntro() {
   $('introLayer').hidden = true;
   $('introMeta').innerHTML = '';
   $('introBody').innerHTML = '';
   introText = '';
-  introHomeUrl = '';
   introBusy = false;
   $('introFetch').hidden = true;
   $('introFetch').disabled = false;
-  $('introFetch').textContent = '去公司主页抓完整介绍';
+  $('introFetch').textContent = '重试';
+}
+
+// 打开弹层先给「在做事」的状态：静默两跳要 1–2 秒，空白里人容易重复点
+function renderIntroLoading(job) {
+  $('introTitle').textContent = '公司简介 · ' + (job.company || '公司');
+  $('introMeta').innerHTML = '<span class="chip">静默读取 · 不开标签页</span>';
+  $('introBody').innerHTML = '<div class="intro-empty">正在按岗位静默取公司主页，通常 1–2 秒。不打开标签页，也不写入本地。</div>';
+  $('introFetch').hidden = true;
+  $('introCopy').disabled = true;
+  introText = '';
+  $('introLayer').hidden = false;
+  $('introBody').scrollTop = 0;
 }
 
 function renderIntro(reply) {
   const job = detailJob || {};
   const data = reply || {};
-  const fromHome = data.page === 'company';
-  // jobId 对不上说明你看的是 A 岗位、当前 BOSS 页是 B 岗位，
-  // 这种情况下行业/规模这些字段属于 A，不能拿来给 B 的公司贴标签。
-  // 公司主页没有 jobId，是用户点按钮针对当前这条岗位去抓的，按同一条处理。
-  const sameJob = fromHome ? true : (!data.jobId || !job.id || String(data.jobId) === String(job.id));
   const company = job.company || data.company || '公司';
   $('introTitle').textContent = '公司简介 · ' + company;
 
   const bits = [];
-  if (sameJob) {
-    for (const value of [job.industry, job.scale, job.stage, data.address]) {
-      if (value) bits.push(`<span class="chip">${escapeHtml(value)}</span>`);
-    }
-    if (fromHome && data.intro) bits.push('<span class="chip from-home">来自公司主页</span>');
-  } else {
-    bits.push(`<span class="chip warn">当前页不是这条岗位${data.company ? '：' + escapeHtml(data.company) : ''}</span>`);
+  for (const value of [job.industry, job.scale, job.stage, data.address]) {
+    if (value) bits.push(`<span class="chip">${escapeHtml(value)}</span>`);
   }
+  // 来源必须标出来：主页正文和职位页上那段被截断的片段，读起来差别很大
+  if (data.from === 'home') bits.push('<span class="chip from-home">公司主页</span>');
+  if (data.from === 'detail') bits.push('<span class="chip warn">职位页片段</span>');
+  if (data.viaIframe) bits.push('<span class="chip">经安全验证通道</span>');
+  // 太快的不值得显示（本地/命中缓存时是几十毫秒），只标慢的，让人知道刚才那一下花在哪
+  if (typeof data.ms === 'number' && data.ms >= 300) bits.push(`<span class="chip">${(data.ms / 1000).toFixed(1)}s</span>`);
   $('introMeta').innerHTML = bits.join('');
 
   introText = typeof data.intro === 'string' ? data.intro.trim() : '';
-  // 抓主页失败后还要能重试，所以只在详情页这一路覆盖链接
-  if (!fromHome) introHomeUrl = sameJob && typeof data.homeUrl === 'string' ? data.homeUrl : '';
 
   let html;
   if (introText) {
     html = `<div class="jd">${formatJd(introText)}</div>`;
-  } else if (fromHome) {
-    html = `<div class="intro-empty">公司主页这次没读到介绍${introFailText(data.reason)}。</div>`;
-  } else if (data.missingTab) {
-    html = '<div class="intro-empty">先打开这条岗位的 BOSS 页面，再点这个按钮。公司简介只在弹窗里现读，本地不存副本。</div>';
+    // 主页没读到、拿职位页片段顶上时要说清，别让人以为这就是完整介绍
+    if (data.from === 'detail') {
+      html += '<div class="intro-empty">这段来自职位页，通常是被截断的片段。公司主页这次没读到完整正文。</div>';
+    }
+  } else if (data.needTab) {
+    html = '<div class="intro-empty">先打开任意一个 BOSS 页面。静默取数要用那个页面里的登录态和同源通道，扩展不会替你新开标签页。</div>';
   } else if (data.noScript) {
-    html = '<div class="intro-empty">BOSS 页面还没加载完扩展脚本，刷新一下那个页面再试。</div>';
-  } else if (!sameJob) {
-    html = '<div class="intro-empty">当前 BOSS 页不是这条岗位，读不到它的公司介绍。切到这条岗位的页面再点一次。</div>';
-  } else if (introHomeUrl) {
-    html = '<div class="intro-empty">职位页只放行业、规模、融资这些档案，长介绍在公司主页。'
-      + '点下面的按钮，会临时开一个不切换的公司主页标签页，读完立刻关掉，结果只在本弹窗里显示。</div>';
+    html = '<div class="intro-empty">那个 BOSS 页面还没加载完扩展脚本，刷新一下它再点。</div>';
   } else {
-    html = '<div class="intro-empty">这页没写公司介绍，也没找到公司主页入口。职位页通常只放行业、规模、融资阶段。</div>';
+    html = `<div class="intro-empty">这次没取到公司介绍${introFailText(data.reason)}。</div>`;
   }
   $('introBody').innerHTML = html;
 
-  // 只有「没正文 + 有主页入口」才需要这个按钮；成功后自然隐藏
-  const needHome = !introText && !!introHomeUrl && !data.missingTab && !data.noScript && sameJob;
-  const fetchBtn = $('introFetch');
-  fetchBtn.hidden = !needHome;
-  fetchBtn.disabled = false;
-  fetchBtn.textContent = fromHome && data.reason ? '重试抓取公司主页' : '去公司主页抓完整介绍';
+  // 只有失败才给重试；重试仍走静默链路，不会退化成开标签页
+  const retryBtn = $('introFetch');
+  retryBtn.hidden = !!introText || !!data.needTab || !!data.noScript;
+  retryBtn.disabled = false;
+  retryBtn.textContent = '重试';
 
   $('introCopy').disabled = !introText;
   $('introLayer').hidden = false;
   $('introBody').scrollTop = 0;
 }
 
-// 失败原因翻成人话。抓不到的原因不同，用户要做的事也不同：
-// 未登录去登录、超时重试、链接坏了换岗位页再来
+// 失败原因翻成人话。要能一眼看出「该去做什么」：登录、验证、重试、换条岗位
 function introFailText(reason) {
   const map = {
-    'bad-url': '：主页链接形态不对，可能页面改版了',
-    'open-failed': '：标签页没打开，可能被浏览器拦了',
-    timeout: '：页面 15 秒没加载完，网络慢或 BOSS 卡了',
-    'no-script': '：页面脚本没起来，刷新岗位页再试',
-    redirected: '：被跳到了登录页，可能未登录或触发了验证'
+    'bad-id': '：这条记录的岗位号形态不对，可能来自旧数据',
+    'no-home': '：职位页侧栏里没找到公司主页入口',
+    security: '：被 BOSS 的安全验证拦了，去任意 BOSS 页面刷一次通过验证再点',
+    login: '：BOSS 登录态失效了，重新登录再点',
+    'rate-limit': '：请求太频繁，歇一会儿再点',
+    network: '：网络没通',
+    'iframe-timeout': '：页面 12 秒没加载完，重试一次',
+    timeout: '：26 秒还没取回来，重试一次',
+    closed: '：这条岗位已经关闭了',
+    empty: '：公司主页这次没读到介绍段落',
+    'home-empty': '：公司主页这次没读到介绍段落'
   };
   return map[reason] || '：页面上没有可读的介绍段落';
 }
 
-// 用户点「去公司主页抓」：交给后台开一个不抢焦点的标签页，读完就关。
-// 这里只拿回文本，不写 storage——关掉弹窗就没了，和原来那条链路一致
-async function fetchHomeIntro() {
-  if (!introHomeUrl || introBusy) return;
-  const btn = $('introFetch');
-  introBusy = true;
-  btn.disabled = true;
-  btn.textContent = '正在打开公司主页…';
-  $('introBody').innerHTML = '<div class="intro-empty">正在后台打开公司主页读取介绍，通常 2–3 秒。读取完这个标签页会自动关掉。</div>';
-  try {
-    const reply = await chrome.runtime.sendMessage({ action: 'companyIntroFromHome', url: introHomeUrl });
-    if (reply && reply.ok && typeof reply.intro === 'string' && reply.intro.trim()) {
-      renderIntro(Object.assign({}, reply, { page: 'company', jobId: '' }));
-      return;
+/**
+ * 带超时的消息。内容脚本最坏要等两跳 iframe（各 12 秒），
+ * 页面卡住时不能让面板一直转；回调式 sendMessage 才能同时拿到 lastError。
+ */
+function introMessage(tabId, jobId) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => done({ ok: false, reason: 'timeout', ms: INTRO_MSG_TIMEOUT }), INTRO_MSG_TIMEOUT);
+    try {
+      chrome.tabs.sendMessage(tabId, { action: 'introFetch', jobId: jobId }, (reply) => {
+        if (chrome.runtime.lastError) {
+          done({ ok: false, reason: 'no-script' });
+          return;
+        }
+        done(reply || { ok: false, reason: 'network' });
+      });
+    } catch (error) {
+      done({ ok: false, reason: 'no-script' });
     }
-    renderIntro({ page: 'company', ok: false, reason: reply && reply.reason });
-  } catch (error) {
-    renderIntro({ page: 'company', ok: false, reason: 'open-failed' });
-  } finally {
-    introBusy = false;
-    if (!$('introFetch').hidden) $('introFetch').disabled = false;
-  }
+  });
 }
 
 async function openCompanyIntro() {
-  if (!detailJob) return;
+  if (!detailJob || detailJob.id == null || introBusy) return;
+  const job = Object.assign({}, detailJob);
   const btn = $('detailIntro');
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = '读取中…';
+  introBusy = true;
+  renderIntroLoading(job);
   try {
+    // 任意一个 BOSS 标签页都行——不再要求「当前页正好是这条岗位」
     const tab = await zhipinTab();
     if (!tab || tab.id === undefined) {
-      renderIntro({ jobId: detailJob.id, missingTab: true });
+      renderIntro({ needTab: true });
       return;
     }
-    let reply = null;
-    try {
-      reply = await chrome.tabs.sendMessage(tab.id, { action: 'companyIntro' });
-    } catch (error) {
-      // 页面在但内容脚本没起来（刚安装、刚刷新到一半），和「没有 BOSS 页」是两回事
-      reply = { jobId: detailJob.id, noScript: true };
-    }
+    const reply = await introMessage(tab.id, String(job.id));
     renderIntro(reply);
   } finally {
+    introBusy = false;
     btn.disabled = false;
     btn.textContent = label;
   }
@@ -1194,7 +1202,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('introLayer').addEventListener('click', (event) => {
     if (event.target === $('introLayer')) closeIntro();
   });
-  $('introFetch').addEventListener('click', fetchHomeIntro);
+  // 「重试」重跑整条静默链路，和第一次点「公司简介」完全一样
+  $('introFetch').addEventListener('click', openCompanyIntro);
 
   $('detailCopy').addEventListener('click', async () => {
     if (!detailJob || !detailJob.description) return;
