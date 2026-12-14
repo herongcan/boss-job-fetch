@@ -94,6 +94,11 @@ let jobs = [];
 // 不写死城市/区县名单，换城市也能用；数据里没有区县的记录不参与地区筛选。
 let searchTerm = '';
 let areaFilter = '';
+// '' = 全部行业；'__none__' = 行业字段为空（早期采集的记录没这个字段）。
+// 单独留一项是因为「没采到行业」和「行业不匹配」是两件事：把它们混在一起，
+// 用户会以为某个行业下真没有岗位，实际是那批数据缺字段。
+const INDUSTRY_NONE = '__none__';
+let industryFilter = '';
 // '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
 let favFilter = '';
 const filtered = [];
@@ -121,6 +126,15 @@ function areaOf(location) {
   return '';
 }
 
+// 行业直接取列表接口的 brandIndustry，只做去噪：BOSS 偶尔带首尾空格和连续空格，
+// 不压掉会分裂成两个选项，看起来像两条不同的行业。不做分隔符拆词——
+// 拆开后一条岗位会同时出现在多个行业里，按下拉条数之和会超过岗位总数。
+function industryOf(job) {
+  const raw = job && job.industry;
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
 // JD 也可能很长，但 500 多条一次性拼接只在防抖后跑一次，实测没有卡顿
 function searchBlob(job) {
   return [
@@ -143,6 +157,11 @@ function applyFilters() {
   filtered.length = 0;
   for (const job of jobs) {
     if (areaFilter && areaOf(job.location) !== areaFilter) continue;
+    if (industryFilter) {
+      const industry = industryOf(job);
+      const hit = industryFilter === INDUSTRY_NONE ? industry === '' : industry === industryFilter;
+      if (!hit) continue;
+    }
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
     if (favFilter && !isFaved(job.id)) continue;
     if (!passesScoreFilter(job)) continue;
@@ -155,6 +174,7 @@ function applyFilters() {
 function filterLabel() {
   const bits = [];
   if (areaFilter) bits.push(areaFilter);
+  if (industryFilter) bits.push(industryFilter === INDUSTRY_NONE ? '行业未标注' : industryFilter);
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
@@ -162,7 +182,7 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter || searchTerm || scoreFilter || favFilter);
+  return !!(areaFilter || industryFilter || searchTerm || scoreFilter || favFilter);
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
@@ -184,6 +204,34 @@ function renderAreaOptions() {
   areaFilter = counts.has(current) ? current : '';
   select.value = areaFilter;
   $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个区县` : '';
+  $('filterReset').hidden = !filterActive();
+}
+
+// 行业选项：同样按命中条数排，种类通常是个位数到十几，不做折叠
+function renderIndustryOptions() {
+  const select = $('filterIndustry');
+  if (!select) return;
+  const counts = new Map();
+  let missing = 0;
+  for (const job of jobs) {
+    const industry = industryOf(job);
+    if (!industry) {
+      missing++;
+      continue;
+    }
+    counts.set(industry, (counts.get(industry) || 0) + 1);
+  }
+  const list = Array.from(counts.entries()).sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
+  );
+  const current = select.value || industryFilter;
+  select.innerHTML =
+    '<option value="">全部行业</option>' +
+    list.map(([name, count]) => `<option value="${escapeAttr(name)}">${escapeHtml(name)}（${count}）</option>`).join('') +
+    (missing ? `<option value="${INDUSTRY_NONE}">未标注（${missing}）</option>` : '');
+  const valid = current === INDUSTRY_NONE ? missing > 0 : counts.has(current);
+  industryFilter = valid ? current : '';
+  select.value = industryFilter;
   $('filterReset').hidden = !filterActive();
 }
 
@@ -642,6 +690,7 @@ async function loadJobs() {
       jobs = response.jobs;
       await syncScores();
       renderAreaOptions();
+      renderIndustryOptions();
       render();
       return;
     }
@@ -654,6 +703,7 @@ async function loadJobs() {
       jobs = raw.map(structureLocal);
       await syncScores();
       renderAreaOptions();
+      renderIndustryOptions();
       render();
     } catch (inner) {
       jobs = [];
@@ -668,6 +718,7 @@ function renderError(message) {
   wrap.innerHTML = `<div class="empty">读取本地数据失败：${escapeHtml(message)}<br>请确认该页面是从扩展入口打开的（chrome-extension:// 协议）。</div>`;
   $('previewNote').textContent = '';
   renderAreaOptions();
+  renderIndustryOptions();
 }
 
 // 行内操作图标：内联 SVG，不依赖外部字体，颜色跟着 currentColor 走
@@ -1769,6 +1820,11 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterIndustry').addEventListener('change', (event) => {
+    industryFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterScore').addEventListener('change', (event) => {
     scoreFilter = event.target.value;
     loaded = LOAD_STEP;
@@ -1783,10 +1839,12 @@ document.addEventListener('DOMContentLoaded', () => {
     clearTimeout(searchTimer);
     searchTerm = '';
     areaFilter = '';
+    industryFilter = '';
     scoreFilter = '';
     favFilter = '';
     $('filterSearch').value = '';
     $('filterArea').value = '';
+    $('filterIndustry').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
     loaded = LOAD_STEP;
