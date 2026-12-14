@@ -1714,17 +1714,26 @@
     }
 
     // 只读公司简介：从当前页现抓，既不写 storage 也不回写 job。
-    // 侧栏弹完即弃，所以这里连缓存都不做——BOSS 同一岗位的介绍也可能变
+    // 侧栏弹完即弃，所以这里连缓存都不做——BOSS 同一岗位的介绍也可能变。
+    // 两种页面都答：岗位页（回答 homeUrl 供再抓）+ 公司主页 /gongsi/（回答正文）
     if (action === 'companyIntro') {
-      const jobId = currentJobId();
-      if (!jobId) {
-        sendResponse({ ok: false, reason: 'not-detail', jobId: '' });
-        return false;
-      }
       const parsed = typeof CompanyIntro !== 'undefined' && CompanyIntro.extract
         ? CompanyIntro.extract(document)
-        : { ok: false, intro: '', address: '', chars: 0, source: 'none' };
-      sendResponse(Object.assign({ jobId: jobId, title: document.title || '' }, parsed));
+        : { ok: false, intro: '', address: '', chars: 0, source: 'none', homeUrl: '' };
+
+      // 公司主页没有 jobId，用路径判断：/gongsi/<id>.html 和页面上
+      // 「推荐公司」的链接形状一样，所以还要有正文或地址才算数
+      if (/^\/gongsi\/[^/]+\.html/.test(location.pathname)) {
+        sendResponse(Object.assign({ page: 'company', jobId: '', title: document.title || '' }, parsed));
+        return false;
+      }
+
+      const jobId = currentJobId();
+      if (!jobId) {
+        sendResponse({ ok: false, page: 'detail', reason: 'not-detail', jobId: '' });
+        return false;
+      }
+      sendResponse(Object.assign({ page: 'detail', jobId: jobId, title: document.title || '' }, parsed));
       return false;
     }
 

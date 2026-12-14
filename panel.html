@@ -416,12 +416,24 @@
       font-size: 13px;
       font-weight: 600;
       color: var(--fg);
+      /* 公司名常常二三十个字，一行装不下就截成「公司简介 · 掌…」，
+         两行足够放下绝大多数名字，真超长才省略 */
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
     }
+    /* 面板里的 button 默认 width:100%，在 .detail 里已经收回；
+       弹窗没收回的话「关闭」会撑掉半行、底部两个按钮各占一整行 */
     .intro-hd .icon-btn,
     .intro-ft .icon-btn {
+      width: auto;
+      margin: 0;
+      padding: 3px 10px;
+      border-radius: 6px;
+      font-size: 12.5px;
       border: 1px solid var(--btn-border);
       background: var(--btn-ghost-bg);
       color: var(--muted-strong);
@@ -448,12 +460,19 @@
     .intro-ft {
       flex: none;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
       padding: 9px 12px;
       border-top: 1px solid var(--line);
     }
-    .intro-note { flex: 1 1 auto; font-size: 11.5px; color: var(--sub); }
+    /* 说明文字独占一行，两个按钮并排在下面：400px 宽时挤在一行会把
+       「复制正文」顶到左下角，看着像掉出来的 */
+    .intro-note { flex: 1 1 100%; font-size: 11.5px; color: var(--sub); }
+    /* 「去公司主页抓」是这一屏唯一的主动作，用品牌色拉开层次 */
+    .intro-ft .primary-act { border-color: var(--brand); color: var(--brand); font-weight: 600; }
+    .intro-ft .primary-act:hover:not(:disabled) { background: var(--brand); color: var(--brand-fg); }
+    .intro-ft .primary-act[hidden] { display: none; }
 
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
     .chip {
@@ -466,6 +485,7 @@
       white-space: nowrap;
     }
     .chip.warn { background: var(--danger-bg); color: var(--danger-fg); }
+    .chip.from-home { color: var(--brand); box-shadow: inset 0 0 0 1px var(--brand); }
     .chip.ok { background: var(--pill-ok-bg); color: var(--pill-ok-fg); }
     .kv {
       display: grid;
@@ -639,6 +659,7 @@
       <div class="intro-body" id="introBody"></div>
       <div class="intro-ft">
         <span class="intro-note">仅本次预览，不写入本地数据</span>
+        <button class="icon-btn primary-act" id="introFetch" type="button" hidden>去公司主页抓完整介绍</button>
         <button class="icon-btn" id="introCopy" type="button">复制正文</button>
       </div>
     </div>

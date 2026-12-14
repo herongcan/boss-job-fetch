@@ -684,22 +684,35 @@ function hideDetail() {
 // 数据里只有公司名，没有简介。所以每次都是「向当前 BOSS 页现要一次」：
 // 不写 storage、不补进 job、关了就没有。这样既不用扩采集链路，
 // 也不会让几百条岗位各背一段几千字的介绍把本地配额吃光。
+//
+// 职位页只放行业/规模/融资，长介绍挂在该公司的公司主页（/gongsi/）。
+// 当前页读不到时，给一个按钮让用户手动触发后台开页去抓——仍然不落库，
+// 只是那次读取发生在另一个标签页里。
 
 let introText = '';
+let introHomeUrl = '';
+let introBusy = false;
 
 function closeIntro() {
   $('introLayer').hidden = true;
   $('introMeta').innerHTML = '';
   $('introBody').innerHTML = '';
   introText = '';
+  introHomeUrl = '';
+  introBusy = false;
+  $('introFetch').hidden = true;
+  $('introFetch').disabled = false;
+  $('introFetch').textContent = '去公司主页抓完整介绍';
 }
 
 function renderIntro(reply) {
   const job = detailJob || {};
   const data = reply || {};
+  const fromHome = data.page === 'company';
   // jobId 对不上说明你看的是 A 岗位、当前 BOSS 页是 B 岗位，
-  // 这种情况下行业/规模这些字段属于 A，不能拿来给 B 的公司贴标签
-  const sameJob = !data.jobId || !job.id || String(data.jobId) === String(job.id);
+  // 这种情况下行业/规模这些字段属于 A，不能拿来给 B 的公司贴标签。
+  // 公司主页没有 jobId，是用户点按钮针对当前这条岗位去抓的，按同一条处理。
+  const sameJob = fromHome ? true : (!data.jobId || !job.id || String(data.jobId) === String(job.id));
   const company = job.company || data.company || '公司';
   $('introTitle').textContent = '公司简介 · ' + company;
 
@@ -708,29 +721,82 @@ function renderIntro(reply) {
     for (const value of [job.industry, job.scale, job.stage, data.address]) {
       if (value) bits.push(`<span class="chip">${escapeHtml(value)}</span>`);
     }
+    if (fromHome && data.intro) bits.push('<span class="chip from-home">来自公司主页</span>');
   } else {
     bits.push(`<span class="chip warn">当前页不是这条岗位${data.company ? '：' + escapeHtml(data.company) : ''}</span>`);
   }
   $('introMeta').innerHTML = bits.join('');
 
   introText = typeof data.intro === 'string' ? data.intro.trim() : '';
+  // 抓主页失败后还要能重试，所以只在详情页这一路覆盖链接
+  if (!fromHome) introHomeUrl = sameJob && typeof data.homeUrl === 'string' ? data.homeUrl : '';
+
   let html;
   if (introText) {
     html = `<div class="jd">${formatJd(introText)}</div>`;
+  } else if (fromHome) {
+    html = `<div class="intro-empty">公司主页这次没读到介绍${introFailText(data.reason)}。</div>`;
   } else if (data.missingTab) {
     html = '<div class="intro-empty">先打开这条岗位的 BOSS 页面，再点这个按钮。公司简介只在弹窗里现读，本地不存副本。</div>';
   } else if (data.noScript) {
     html = '<div class="intro-empty">BOSS 页面还没加载完扩展脚本，刷新一下那个页面再试。</div>';
   } else if (!sameJob) {
     html = '<div class="intro-empty">当前 BOSS 页不是这条岗位，读不到它的公司介绍。切到这条岗位的页面再点一次。</div>';
+  } else if (introHomeUrl) {
+    html = '<div class="intro-empty">职位页只放行业、规模、融资这些档案，长介绍在公司主页。'
+      + '点下面的按钮，会临时开一个不切换的公司主页标签页，读完立刻关掉，结果只在本弹窗里显示。</div>';
   } else {
-    html = '<div class="intro-empty">这页没写公司介绍，只有上面这些公司档案。职位页通常只放行业、规模、融资阶段，长介绍一般挂在该公司的公司主页。</div>';
+    html = '<div class="intro-empty">这页没写公司介绍，也没找到公司主页入口。职位页通常只放行业、规模、融资阶段。</div>';
   }
   $('introBody').innerHTML = html;
+
+  // 只有「没正文 + 有主页入口」才需要这个按钮；成功后自然隐藏
+  const needHome = !introText && !!introHomeUrl && !data.missingTab && !data.noScript && sameJob;
+  const fetchBtn = $('introFetch');
+  fetchBtn.hidden = !needHome;
+  fetchBtn.disabled = false;
+  fetchBtn.textContent = fromHome && data.reason ? '重试抓取公司主页' : '去公司主页抓完整介绍';
 
   $('introCopy').disabled = !introText;
   $('introLayer').hidden = false;
   $('introBody').scrollTop = 0;
+}
+
+// 失败原因翻成人话。抓不到的原因不同，用户要做的事也不同：
+// 未登录去登录、超时重试、链接坏了换岗位页再来
+function introFailText(reason) {
+  const map = {
+    'bad-url': '：主页链接形态不对，可能页面改版了',
+    'open-failed': '：标签页没打开，可能被浏览器拦了',
+    timeout: '：页面 15 秒没加载完，网络慢或 BOSS 卡了',
+    'no-script': '：页面脚本没起来，刷新岗位页再试',
+    redirected: '：被跳到了登录页，可能未登录或触发了验证'
+  };
+  return map[reason] || '：页面上没有可读的介绍段落';
+}
+
+// 用户点「去公司主页抓」：交给后台开一个不抢焦点的标签页，读完就关。
+// 这里只拿回文本，不写 storage——关掉弹窗就没了，和原来那条链路一致
+async function fetchHomeIntro() {
+  if (!introHomeUrl || introBusy) return;
+  const btn = $('introFetch');
+  introBusy = true;
+  btn.disabled = true;
+  btn.textContent = '正在打开公司主页…';
+  $('introBody').innerHTML = '<div class="intro-empty">正在后台打开公司主页读取介绍，通常 2–3 秒。读取完这个标签页会自动关掉。</div>';
+  try {
+    const reply = await chrome.runtime.sendMessage({ action: 'companyIntroFromHome', url: introHomeUrl });
+    if (reply && reply.ok && typeof reply.intro === 'string' && reply.intro.trim()) {
+      renderIntro(Object.assign({}, reply, { page: 'company', jobId: '' }));
+      return;
+    }
+    renderIntro({ page: 'company', ok: false, reason: reply && reply.reason });
+  } catch (error) {
+    renderIntro({ page: 'company', ok: false, reason: 'open-failed' });
+  } finally {
+    introBusy = false;
+    if (!$('introFetch').hidden) $('introFetch').disabled = false;
+  }
 }
 
 async function openCompanyIntro() {
@@ -1128,6 +1194,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('introLayer').addEventListener('click', (event) => {
     if (event.target === $('introLayer')) closeIntro();
   });
+  $('introFetch').addEventListener('click', fetchHomeIntro);
 
   $('detailCopy').addEventListener('click', async () => {
     if (!detailJob || !detailJob.description) return;
