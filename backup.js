@@ -12,6 +12,10 @@
  *      画像版本对不上就不导入分数——宁可重算，也不要出现「v3 的分数挂在 v5 的画像上」。
  *   3. **恢复默认是合并而不是覆盖**。大多数场景是「清空时手滑了」或「换机器」，
  *      合并能把伤害降到最低；覆盖要用户明确选。
+ *   4. **收藏按并集合并，不跟岗位走**。favorites 是独立键（jobId → 时间戳），
+ *      岗位被重新采集覆盖时它活得好好的，所以备份里有它、恢复时取并集：
+ *      只在备份里有 → 加进来；两边都有 → 留较早的时间戳（首次收藏才是真的）。
+ *      旧备份没有这个字段就一个都不动，不能因为「备份里没有」就当用户取消了收藏。
  *
  * 本模块是纯函数，不碰 chrome.*，可以 Node 直接测。
  */
@@ -41,6 +45,34 @@
     return !!(profile && Array.isArray(profile.titles) && profile.titles.length);
   }
 
+  /**
+   * 收藏的时间戳历史上存过两种形状：侧栏写的是毫秒数，
+   * 早期手搓数据里有 { at: 毫秒 }。统一折成数字，认不出来就给 0（表示"时间未知"）。
+   * 0 在合并时被当作「没有时间」，不会把有效时间戳顶掉。
+   */
+  function favTime(value) {
+    if (typeof value === 'number') return isFinite(value) && value > 0 ? value : 0;
+    if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value) || 0;
+    if (isPlainObject(value)) return favTime(value.at);
+    return 0;
+  }
+
+  /**
+   * 清洗收藏表：只留 jobId → 时间戳，丢掉 null / 布尔这类脏值。
+   * 收藏没有分数那种「依赖画像」的问题，唯一的风险是 id 是数字还是字符串——
+   * 统一成字符串，跟 storage 里其它以 id 为键的结构保持一致。
+   */
+  function sanitizeFavorites(map) {
+    const out = {};
+    if (!isPlainObject(map)) return out;
+    for (const key of Object.keys(map)) {
+      const id = String(key).trim();
+      if (!id) continue;
+      out[id] = favTime(map[key]);
+    }
+    return out;
+  }
+
   function byteSize(value) {
     const text = JSON.stringify(value);
     if (typeof TextEncoder === 'function') return new TextEncoder().encode(text).length;
@@ -59,6 +91,10 @@
     const jobs = Array.isArray(source.jobs) ? source.jobs : [];
     const scores = isPlainObject(source.scores) ? source.scores : {};
     const profile = isPlainObject(source.profile) ? source.profile : null;
+    // 收藏原样带上，不在这里改形状：备份要能原样还原，任何"顺手整形"
+    // 都可能让下次恢复少一个字段。形状统一放到 sanitizeFavorites 里做，
+    // 那是恢复路径的事，出问题也只影响这一次合并。
+    const favorites = isPlainObject(source.favorites) ? source.favorites : {};
     const scoreKeys = Object.keys(scores);
     let ai = 0;
     for (const key of scoreKeys) {
@@ -73,12 +109,14 @@
         jobs: jobs.length,
         withDetail: jobs.filter((job) => job && job.description).length,
         scores: scoreKeys.length,
-        aiScores: ai
+        aiScores: ai,
+        favorites: Object.keys(favorites).length
       },
       profile: profile,
       profileVersion: Number(source.profileVersion) || 0,
       jobs: jobs,
-      scores: scores
+      scores: scores,
+      favorites: favorites
     };
   }
 
@@ -131,6 +169,10 @@
 
     const scores = isPlainObject(backup.scores) ? backup.scores : {};
     const profile = isPlainObject(backup.profile) ? backup.profile : null;
+    // 有没有这个字段比有多少条更重要：有字段而空 = 当时确实一条没收藏，
+    // 没字段 = 旧版本导出的，恢复时不能拿它去清空本地收藏
+    const hasFavorites = isPlainObject(backup.favorites);
+    const favorites = hasFavorites ? sanitizeFavorites(backup.favorites) : {};
     let aiScores = 0;
     const scoreKeys = Object.keys(scores);
     for (const key of scoreKeys) {
@@ -146,12 +188,14 @@
         withDetail: jobs.filter((job) => job.description).length,
         scores: scoreKeys.length,
         aiScores: aiScores,
+        favorites: Object.keys(favorites).length,
+        hasFavorites: hasFavorites,
         droppedJobs: dropped,
         exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : '',
         extension: typeof backup.extension === 'string' ? backup.extension : '',
         profile: profile,
         profileVersion: Number(backup.profileVersion) || 0,
-        bytes: byteSize({ jobs: jobs, scores: scores, profile: profile })
+        bytes: byteSize({ jobs: jobs, scores: scores, profile: profile, favorites: favorites })
       }
     };
   }
@@ -282,6 +326,52 @@
       }
     }
 
+    // ---- 收藏 ----
+    // 和分数不一样，收藏不依赖画像、也不算"可重算"的东西，丢了就是用户白点了。
+    // 所以：能合就合，拿不准就不动。
+    //   - 备份里没这个字段（旧版本导出）→ null，一个都不碰，哪怕选了覆盖；
+    //   - 合并 → 并集，同一条取较早的时间戳（首次收藏才是真的）；
+    //   - 覆盖 → 以备份为准，本地多出来的收藏会没，这事必须提前说清。
+    const hasFavField = isPlainObject(backup.favorites);
+    const incomingFav = hasFavField ? sanitizeFavorites(backup.favorites) : {};
+    const localFav = isPlainObject(cur.favorites) ? sanitizeFavorites(cur.favorites) : {};
+    const incomingFavKeys = Object.keys(incomingFav);
+    const localFavCount = Object.keys(localFav).length;
+    let favorites = null;
+    let favAdded = 0;
+    let favCleared = 0;
+
+    if (!hasFavField) {
+      if (localFavCount > 0) {
+        warnings.push(`这份备份没有收藏记录（较早版本导出的），本地 ${localFavCount} 条收藏已保留`);
+      }
+    } else if (replace) {
+      favorites = incomingFav;
+      // 算「本地有、备份没有」的条数：两边 id 集合不一定谁包含谁，
+      // 不能拿总数相减，那会把"备份有本地没有"的也算进清除数里
+      for (const key of Object.keys(localFav)) {
+        if (!Object.prototype.hasOwnProperty.call(incomingFav, key)) favCleared++;
+      }
+      if (favCleared > 0) {
+        warnings.push(`覆盖会清掉本地多出来的 ${favCleared} 条收藏`);
+      }
+    } else {
+      favorites = Object.assign({}, localFav);
+      for (const key of incomingFavKeys) {
+        const mine = Object.prototype.hasOwnProperty.call(localFav, key) ? localFav[key] : null;
+        if (mine === null) {
+          favorites[key] = incomingFav[key];
+          favAdded++;
+        } else {
+          // 0 表示时间未知，此时留已知的那个；都未知就还是 0
+          favorites[key] = mine && incomingFav[key] ? Math.min(mine, incomingFav[key]) : mine || incomingFav[key] || 0;
+        }
+      }
+      // 备份里的收藏可能找不到对应岗位（清空后重新采集还没采到）——不删，
+      // 它本来就设计成跟着 id 走，岗位回来了星标自然也回来
+    }
+    const favTotal = favorites ? Object.keys(favorites).length : localFavCount;
+
     return {
       ok: true,
       mode: replace ? 'replace' : 'merge',
@@ -290,6 +380,8 @@
       profile: profile,
       profileVersion: profileVersion,
       profileSource: profileSource,
+      // null 的含义是「本次不要动 storage 里的 favorites」
+      favorites: favorites,
       stats: {
         jobs: jobs.length,
         added: jobStats.added,
@@ -299,10 +391,13 @@
         scores: scoreStats.imported,
         ai: scoreStats.ai,
         orphanScores: scoreStats.orphan,
-        skippedScores: scoreStats.skipped
+        skippedScores: scoreStats.skipped,
+        favorites: favTotal,
+        favAdded: favAdded,
+        favCleared: favCleared
       },
       warnings: warnings,
-      bytes: byteSize({ jobs: jobs, scores: scores, profile: profile })
+      bytes: byteSize({ jobs: jobs, scores: scores, profile: profile, favorites: favorites || localFav })
     };
   }
 
@@ -328,6 +423,7 @@
     parseBackup: parseBackup,
     planRestore: planRestore,
     quotaCheck: quotaCheck,
-    _pickRicher: pickRicher
+    _pickRicher: pickRicher,
+    _sanitizeFavorites: sanitizeFavorites
   };
 });

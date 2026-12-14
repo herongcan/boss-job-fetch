@@ -238,7 +238,88 @@ console.log('\n[11] 幂等：同一个备份连做两次合并');
   check(second.stats.updated === 2, '同 ID 命中，按备份覆盖');
 }
 
-console.log('\n[12] 配额检查');
+console.log('\n[12] 收藏：导出原样带上，恢复取并集');
+{
+  // 「有字段但是空」和「没有字段」必须能区分：前者是"当时确实没收藏"，
+  // 后者是旧版本导出的文件，恢复时不能拿它去清空本地收藏
+  const backup = B.buildBackup({
+    jobs: [job(1)],
+    scores: {},
+    profile: PROFILE,
+    profileVersion: 5,
+    favorites: { 1: 1700000000000, '2': { at: 1700000009999 } }
+  });
+  check(backup.counts.favorites === 2, 'counts.favorites = 2');
+  check(backup.favorites[2].at === 1700000009999, 'buildBackup 不整形收藏值，原样带上');
+
+  const bare = B.buildBackup({ jobs: [job(1)] });
+  check(!!bare.favorites && Object.keys(bare.favorites).length === 0, '没传收藏时也带空字段');
+
+  const parsed = B.parseBackup(JSON.stringify(backup));
+  check(parsed.summary.favorites === 2, 'parseBackup 摘要带收藏数');
+  check(parsed.summary.hasFavorites === true, 'hasFavorites = true');
+
+  const old = B.parseBackup(JSON.stringify({ schema: B.SCHEMA, schemaVersion: 1, jobs: [job(1)] }));
+  check(old.summary.hasFavorites === false, '旧备份没有该字段 → hasFavorites = false');
+
+  const clean = B._sanitizeFavorites({ 1: { at: 111 }, ' 2 ': '222', 3: null, '': 5 });
+  check(clean[1] === 111 && clean[2] === 222, '对象/字符串时间戳折成数字，key 去空格');
+  check(clean[3] === 0 && !('' in clean), '认不出的值归 0，空 key 丢弃');
+
+  const current = {
+    jobs: [job(1), job(2)],
+    scores: {},
+    profile: PROFILE,
+    profileVersion: 5,
+    favorites: { 1: 5000, 2: 9000 }
+  };
+  const incoming = B.buildBackup({
+    jobs: [job(1), job(2)],
+    scores: {},
+    profile: PROFILE,
+    profileVersion: 5,
+    // 2 两边都有（备份更早）、3 只在备份、99 是孤儿（岗位不在备份里）
+    favorites: { 2: 8000, 3: 7000, 99: 100 }
+  });
+
+  const plan = B.planRestore(incoming, current, 'merge');
+  check(plan.stats.favorites === 4, '并集 1/2/3/99 共 4 条');
+  check(plan.stats.favAdded === 2, '新增 2 条（3 与 99）');
+  check(plan.favorites[2] === 8000, '同一条取较早的时间戳');
+  check(plan.favorites[99] === 100, '找不到岗位的收藏也保留（重新采集还能对上）');
+  check(plan.stats.favCleared === 0, '合并一条都不清');
+  check(plan.favorites[1] === 5000, '本地独有的收藏没被抹掉');
+
+  const replaced = B.planRestore(incoming, current, 'replace');
+  check(replaced.stats.favCleared === 1, '覆盖时本地独有的 1 条被清');
+  check(replaced.favorites[3] === 7000 && !replaced.favorites[1], '覆盖后收藏以备份为准');
+  check(replaced.warnings.some((w) => w.indexOf('清掉本地多出来') >= 0), '覆盖清收藏要提前警告');
+
+  // 旧备份（无 favorites 字段）不管哪种模式都不碰本地收藏
+  const legacy = JSON.parse(JSON.stringify(incoming));
+  delete legacy.favorites;
+  const keep = B.planRestore(legacy, current, 'merge');
+  check(keep.favorites === null, '旧备份合并时 favorites = null（不动 storage）');
+  check(keep.stats.favorites === 2, '统计仍报本地那 2 条');
+  check(keep.warnings.some((w) => w.indexOf('已保留') >= 0), '保留本地收藏要有提示');
+  check(B.planRestore(legacy, current, 'replace').favorites === null, '覆盖模式下旧备份同样不碰收藏');
+
+  const again = B.planRestore(
+    incoming,
+    {
+      jobs: plan.jobs,
+      scores: plan.scores,
+      profile: plan.profile,
+      profileVersion: plan.profileVersion,
+      favorites: plan.favorites
+    },
+    'merge'
+  );
+  check(again.stats.favorites === 4 && again.stats.favAdded === 0, '连合两次不翻倍、不新增');
+  check(again.favorites[2] === 8000, '时间戳稳定，不会越合越晚');
+}
+
+console.log('\n[13] 配额检查');
 {
   const plan = { bytes: 1024 };
   check(B.quotaCheck(plan).ok === true, '1KB 远低于配额');

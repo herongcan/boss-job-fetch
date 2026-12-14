@@ -1534,13 +1534,14 @@ async function exportBackup() {
   try {
     // 从 storage 读全量，而不是用内存里的 jobs：内存里那份可能只是当前筛选/已加载的部分
     const data = await chrome.storage.local.get([
-      STORAGE_KEY, SCORES_KEY, PROFILE_KEY, PROFILE_VERSION_KEY
+      STORAGE_KEY, SCORES_KEY, PROFILE_KEY, PROFILE_VERSION_KEY, 'favorites'
     ]);
     const backup = Backup.buildBackup({
       jobs: data[STORAGE_KEY],
       scores: data[SCORES_KEY],
       profile: data[PROFILE_KEY],
       profileVersion: data[PROFILE_VERSION_KEY],
+      favorites: data.favorites,
       extension: chrome.runtime.getManifest().version
     });
     if (!backup.counts.jobs) {
@@ -1549,7 +1550,8 @@ async function exportBackup() {
     }
     const text = JSON.stringify(backup);
     download(text, `boss_backup_${stamp()}.json`, 'application/json;charset=utf-8');
-    toast(`已备份 ${backup.counts.jobs} 条岗位、${backup.counts.scores} 条评分（${formatKb(new Blob([text]).size)}）`);
+    const favBit = backup.counts.favorites ? `、${backup.counts.favorites} 条收藏` : '';
+    toast(`已备份 ${backup.counts.jobs} 条岗位、${backup.counts.scores} 条评分${favBit}（${formatKb(new Blob([text]).size)}）`);
   } catch (error) {
     toast('备份失败：' + ((error && error.message) || error));
   } finally {
@@ -1602,7 +1604,7 @@ function renderRestore() {
   if (!pendingBackup) return;
   const mode = $('restoreMode').value === 'replace' ? 'replace' : 'merge';
   const plan = Backup.planRestore(pendingBackup.backup, {
-    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion
+    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion, favorites: favMap
   }, mode);
   const quota = Backup.quotaCheck(plan);
 
@@ -1617,6 +1619,8 @@ function renderRestore() {
   if (summary.scores) {
     content.push(`评分 ${summary.scores} 条${summary.aiScores ? `（AI 精判 ${summary.aiScores}）` : ''}`);
   }
+  // 备份里一条收藏都没有也值得说一句：用户会拿它判断"这个文件够不够新"
+  content.push(summary.hasFavorites ? `收藏 ${summary.favorites} 条` : '不含收藏');
   content.push(`画像：${profileBrief(summary.profile)}`);
   lines.push({ text: '备份内容：' + content.join(' · ') });
 
@@ -1627,14 +1631,19 @@ function renderRestore() {
   if (mode === 'replace') {
     lines.push({
       text: `将替换为 ${plan.stats.jobs} 条岗位，现有 ${plan.stats.removed} 条会被移除` +
-        (plan.stats.scores ? `，评分整体替换为 ${plan.stats.scores} 条` : '')
+        (plan.stats.scores ? `，评分整体替换为 ${plan.stats.scores} 条` : '') +
+        (plan.favorites ? `，收藏替换为 ${plan.stats.favorites} 条` : '')
     });
   } else {
     const effort = [`新增 ${plan.stats.added} 条`, `更新 ${plan.stats.updated} 条`];
     if (plan.stats.kept) effort.push(`保留本地 ${plan.stats.kept} 条`);
+    const scoreBit = plan.stats.scores
+      ? `；导入 ${plan.stats.scores} 条评分${plan.stats.ai ? `（含 AI 精判 ${plan.stats.ai}）` : ''}`
+      : '';
+    // 收藏只在真有新增时才提，否则每份备份都多一句"收藏 +0 条"
+    const favBit = plan.stats.favAdded ? `；收藏 +${plan.stats.favAdded} 条` : '';
     lines.push({
-      text: `合并后共 ${plan.stats.jobs} 条：${effort.join('、')}` +
-        (plan.stats.scores ? `；导入 ${plan.stats.scores} 条评分${plan.stats.ai ? `（含 AI 精判 ${plan.stats.ai}）` : ''}` : '')
+      text: `合并后共 ${plan.stats.jobs} 条：${effort.join('、')}${scoreBit}${favBit}`
     });
   }
 
@@ -1692,7 +1701,7 @@ async function doRestore() {
   const mode = $('restoreMode').value === 'replace' ? 'replace' : 'merge';
   // 重新算一次：从选文件到点确认之间，岗位可能被采集或删除过
   const plan = Backup.planRestore(pendingBackup.backup, {
-    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion
+    jobs: jobs, scores: scores, profile: profile, profileVersion: profileVersion, favorites: favMap
   }, mode);
   if (!plan.ok) return toast('恢复失败：' + plan.error);
   if (!Backup.quotaCheck(plan).ok) return toast('恢复失败：数据超过本地存储上限');
@@ -1710,12 +1719,18 @@ async function doRestore() {
       payload[PROFILE_KEY] = plan.profile;
       payload[PROFILE_VERSION_KEY] = plan.profileVersion;
     }
+    // favorites 为 null 表示"备份里没这个字段"，此时不写，本地收藏原样留着
+    if (plan.favorites) payload.favorites = plan.favorites;
     await chrome.storage.local.set(payload);
 
     discardRestore();
+    // storage.onChanged 也会把 favMap 刷一遍，但那个事件和 set 的 resolve 顺序没有保证；
+    // 显式读一次，星标不会在恢复后短暂显示成"未收藏"
+    await loadFavorites();
     await loadJobs();
     const bits = [`已恢复 ${plan.stats.jobs} 条岗位`];
     if (plan.stats.scores) bits.push(`${plan.stats.scores} 条评分`);
+    if (plan.stats.favAdded) bits.push(`新增 ${plan.stats.favAdded} 条收藏`);
     if (paused) bits.push('批量打分已暂停');
     toast(bits.join('，'));
   } catch (error) {

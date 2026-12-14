@@ -192,7 +192,8 @@ function makeScores(jobs, version) {
         jobs: ${JSON.stringify(JOBS)},
         scores: ${JSON.stringify(makeScores(JOBS, 3))},
         profile: ${JSON.stringify(PROFILE)},
-        profileVersion: 3
+        profileVersion: 3,
+        favorites: { 'bk-2': 1764556800000, 'bk-4': 1764556900000 }
       });
       return true;
     })()`);
@@ -240,6 +241,10 @@ function makeScores(jobs, version) {
       else bad('画像/版本丢了', JSON.stringify({ p: !!raw.profile, v: raw.profileVersion }));
       if (!raw.provider) ok('不含 provider（API Key 没落盘）');
       else bad('备份里混进了 provider');
+      // 收藏是独立键，不写进 job，所以必须单独确认它进了文件
+      const favCount = raw.favorites ? Object.keys(raw.favorites).length : -1;
+      if (favCount === 2) ok('收藏也进了备份：2 条');
+      else bad('收藏没进备份', favCount === -1 ? '没有 favorites 字段' : favCount);
     }
 
     console.log('\n== 2. 清空数据 ==');
@@ -248,11 +253,12 @@ function makeScores(jobs, version) {
     await page.eval(`document.getElementById('btnClear').click()`);
     await sleep(1200);
     const cleared = await page.eval(`(async () => {
-      const st = await chrome.storage.local.get(['jobs', 'scores', 'profile']);
+      const st = await chrome.storage.local.get(['jobs', 'scores', 'profile', 'favorites']);
       return {
         jobs: Array.isArray(st.jobs) ? st.jobs.length : -1,
         hasScores: !!st.scores,
         hasProfile: !!st.profile,
+        favorites: st.favorites ? Object.keys(st.favorites).length : 0,
         toast: document.getElementById('toast').textContent,
         empty: !!document.querySelector('.empty')
       };
@@ -263,8 +269,21 @@ function makeScores(jobs, version) {
     else bad('scores 仍残留');
     if (cleared.hasProfile) ok('画像保留（清的是数据，不是身份）');
     else bad('画像被误删');
+    // 清空不清收藏：岗位是爬来的、评分是买的，收藏是用户自己点的
+    if (cleared.favorites === 2) ok('收藏保留（清的是岗位与评分）');
+    else bad('收藏被误清', cleared.favorites);
     if (/导入备份/.test(cleared.toast)) ok('清空提示里指了恢复路径：' + cleared.toast.trim());
     else bad('清空提示没提恢复', cleared.toast);
+
+    // 清空后又收了一条：合并时它该留下，覆盖时才该被清掉——正好验两条分支
+    await page.eval(`(async () => {
+      const st = await chrome.storage.local.get('favorites');
+      await chrome.storage.local.set({
+        favorites: Object.assign({}, st.favorites, { 'bk-7': 1764556999000 })
+      });
+      return true;
+    })()`);
+    await sleep(400);
 
     console.log('\n== 3. 选文件后预览 ==');
     await page.setFile(`#backupFile`, file);
@@ -284,6 +303,8 @@ function makeScores(jobs, version) {
     else bad('预览没写岗位数', preview.note);
     if (/AI 精判 3/.test(preview.note)) ok('预览说明会带回 3 条 AI 精判');
     else bad('没提 AI 精判', preview.note);
+    if (/收藏 2 条/.test(preview.note)) ok('预览写明备份里有 2 条收藏');
+    else bad('没提收藏数', preview.note);
     if (preview.mode === 'merge') ok('默认合并而不是覆盖');
     else bad('默认模式不对', preview.mode);
     if (preview.confirm === '确认恢复' && /primary/.test(preview.confirmClass)) ok('合并模式下按钮是常规色');
@@ -327,6 +348,9 @@ function makeScores(jobs, version) {
     else bad('没有危险色', replaceView.confirmClass);
     if (/移除/.test(replaceView.note)) ok('预览写明会移除多少条');
     else bad('没写移除数量', replaceView.note);
+    const favWarn = /清掉本地多出来的 1 条收藏/.test(replaceView.note);
+    if (favWarn) ok('覆盖会清掉本地后收的那条收藏，预览有警告');
+    else bad('没警告收藏会被清', replaceView.note);
 
     // 切回合并，验证真恢复
     await page.eval(`(() => {
@@ -340,9 +364,10 @@ function makeScores(jobs, version) {
     await page.eval(`document.getElementById('restoreConfirm').click()`);
     await sleep(1600);
     const restored = await page.eval(`(async () => {
-      const st = await chrome.storage.local.get(['jobs', 'scores', 'profile', 'profileVersion']);
+      const st = await chrome.storage.local.get(['jobs', 'scores', 'profile', 'profileVersion', 'favorites']);
       const scores = st.scores || {};
       const ai = Object.keys(scores).filter((k) => scores[k].by === 'ai').length;
+      const favs = st.favorites || {};
       return {
         jobs: (st.jobs || []).length,
         scores: Object.keys(scores).length,
@@ -351,6 +376,8 @@ function makeScores(jobs, version) {
         hasProfile: !!st.profile,
         rows: document.querySelectorAll('tbody tr[data-row]').length,
         boxHidden: document.getElementById('restoreBox').hidden,
+        favCount: Object.keys(favs).length,
+        favKeptLocal: favs['bk-7'] === 1764556999000,
         toast: document.getElementById('toast').textContent
       };
     })()`);
@@ -362,6 +389,11 @@ function makeScores(jobs, version) {
     else bad('画像版本不对', restored.version);
     if (restored.rows === 8) ok('表格立即重渲染出 8 行');
     else bad('表格没刷新', 'rows=' + restored.rows);
+    // 合并 = 并集：备份的 2 条回来，本地后收的 bk-7 也还在
+    if (restored.favCount === 3) ok('收藏按并集合并：备份 2 条 + 本地 1 条 = 3 条');
+    else bad('收藏数不对', restored.favCount);
+    if (restored.favKeptLocal) ok('本地后收的那条收藏时间戳原样保留');
+    else bad('本地收藏被改或丢了');
     if (restored.boxHidden) ok('恢复完自动收起预览区');
     else bad('预览区还开着');
     if (/已恢复/.test(restored.toast)) ok('toast 报告结果：' + restored.toast.trim());
