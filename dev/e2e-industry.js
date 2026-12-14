@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * dev/e2e-industry.js — 行业筛选端到端验证
+ * dev/e2e-industry.js — 行业二级筛选端到端验证
  *
- * 验的是「下拉选项从哪来、脏值会不会分裂成两项、和别的筛选能不能叠加」：
- *   数据里的 industry → 按条数排序的选项 → 选中只留该行业 → 与收藏并列叠加
+ * 验的是「面板里的分组和条数从哪来、脏值会不会分裂、选一级 vs 选叶子分别筛什么」：
+ *   数据里的 industry → 归到一级组 → 左栏只切浏览、右栏「整组/叶子」才筛
+ *   → 与收藏并列叠加 → 清除筛选一次复位。
  *
  * 不用单测的原因和 e2e-fav 一样：没有算法，全是 DOM + storage。
- * 几个必查的坑：带多余空格的行业被当成两个选项、「未标注」和「全部」混为一谈、
- * 叠加筛选时前面那个条件被后一个覆盖。
+ * 几个必查的坑：带多余空格的行业被当成两个叶子、「未标注」被算进某个组的条数、
+ * 名单外的行业（BOSS 改过名）在面板里消失、点左栏就误触发筛选。
  *
  * 跑法：node dev/e2e-industry.js [扩展目录]
  */
@@ -115,7 +116,8 @@ const BASE = {
   crawlTime: Date.now()
 };
 
-// 五条正好覆盖四种情况：正常 / 带多余空格 / 第二种行业 / 收藏的那个 / 老数据缺字段
+// 七条覆盖六种情况：正常 / 带多余空格 / 同组第二个词 / 另一个一级组 /
+// 名单外的旧行业（要落到「其他」）/ 老数据缺字段（要走「未标注」）
 const JOBS = [
   Object.assign({}, BASE, {
     id: 'ind-1', title: 'Java 后端（互联网）', company: '甲公司',
@@ -136,6 +138,14 @@ const JOBS = [
   Object.assign({}, BASE, {
     id: 'ind-5', title: '早期采集的岗位', company: '戊公司',
     location: '广州·天河区'
+  }),
+  Object.assign({}, BASE, {
+    id: 'ind-6', title: '芯片验证工程师', company: '己公司',
+    location: '上海·浦东新区', industry: '半导体/芯片'
+  }),
+  Object.assign({}, BASE, {
+    id: 'ind-7', title: '内容策划（旧行业名）', company: '庚公司',
+    location: '北京·朝阳区', industry: '文化传媒'
   })
 ];
 
@@ -186,146 +196,270 @@ const JOBS = [
       });
       return { ok: true };
     })()`);
-    info('已写入 5 条岗位（互联网 2 / 人工智能 1 / 电子商务 1 / 缺字段 1）');
+    info('已写入 7 条岗位（互联网 2 / 人工智能 1 / 电子商务 1 / 半导体 1 / 文化传媒 1 / 缺字段 1）');
     seed.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${seed.targetId}`);
     await sleep(500);
 
     const dash = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
     await sleep(1500);
-
-    console.log('\n== 1. 下拉选项来自数据，脏值已归一 ==');
-    const opts = await dash.eval(`(() => {
-      const s = document.getElementById('filterIndustry');
-      return {
-        exists: !!s,
-        rows: document.querySelectorAll('#tableWrap tbody tr').length,
-        values: Array.from(s.options).map((o) => o.value),
-        texts: Array.from(s.options).map((o) => o.textContent)
-      };
-    })()`);
-    if (opts.exists) ok('筛选栏里有行业下拉');
-    else bad('行业下拉不存在');
-    if (opts.rows === 5) ok('未筛选时 5 条全在');
-    else bad('初始条数不对', 'rows=' + opts.rows);
-
-    info('选项：' + opts.texts.join(' | '));
-    if (opts.texts[0] === '全部行业' && opts.values[0] === '') ok('第一项是「全部行业」且 value 为空');
-    else bad('首项不是全部行业', JSON.stringify(opts));
-
-    const want = ['互联网（2）', '人工智能（1）', '电子商务（1）', '未标注（1）'];
-    const missing = want.filter((t) => opts.texts.indexOf(t) === -1);
-    if (missing.length === 0) ok('四个选项齐全，带多余空格的那条并进了「互联网（2）」');
-    else bad('选项缺失或脏值没归一', 'missing=' + JSON.stringify(missing));
-
-    if (opts.texts.indexOf('互联网（1）') === -1) ok('没有多长出「互联网（1）」这种分裂项');
-    else bad('脏值被当成另一个行业', JSON.stringify(opts.texts));
-
-    if (opts.texts[1] === '互联网（2）') ok('按命中条数降序，最多的排在最前');
-    else bad('没用条数排序', opts.texts[1]);
-
-    // 四个下拉 + 搜索 + 提示 + 复位按钮都挤在一条 flex 里，宽度不够会换行，
-    // 留一张图便于核对没被挤变形（数据页本身按 1280 宽设计）
     await dash.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-    await sleep(400);
+    await sleep(300);
+
+    // 页面里的小工具：统一用「点真按钮」而不是直接改状态，
+    // 这样连事件绑没绑上都一起验了
+    await dash.eval(`(() => {
+      window.__errs = 0;
+      addEventListener('error', () => { window.__errs++; });
+      const q = (sel) => Array.from(document.querySelectorAll(sel));
+      window.__t = {
+        open: () => document.getElementById('industryBtn').click(),
+        panelOpen: () => !document.getElementById('industryPanel').hidden,
+        rail: () => q('#industryRail .ind-group').map((b) => ({
+          name: (b.children[0] || {}).textContent || '',
+          count: Number((b.children[1] || {}).textContent || 0),
+          missing: !!b.dataset.missing,
+          on: b.classList.contains('on')
+        })),
+        grid: () => q('#industryGrid .ind-leaf').map((b) => ({
+          name: (b.children[0] || {}).textContent || '',
+          count: Number((b.children[1] || {}).textContent || 0),
+          whole: !!b.dataset.whole,
+          on: b.classList.contains('on')
+        })),
+        clickRail: (name) => {
+          const b = q('#industryRail [data-rail]').find((x) => x.dataset.rail === name);
+          if (!b) return false; b.click(); return true;
+        },
+        clickLeaf: (key) => {
+          const b = q('#industryGrid [data-leaf]').find((x) => x.dataset.leaf === key);
+          if (!b) return false; b.click(); return true;
+        },
+        clickWhole: () => {
+          const b = document.querySelector('#industryGrid [data-whole]');
+          if (!b) return false; b.click(); return true;
+        },
+        clickMissing: () => {
+          const b = document.querySelector('#industryRail [data-missing]');
+          if (!b) return false; b.click(); return true;
+        },
+        state: () => ({
+          rows: q('#tableWrap tbody tr').length,
+          btn: document.getElementById('industryBtnText').textContent,
+          aria: document.getElementById('industryBtn').getAttribute('aria-expanded'),
+          panel: !document.getElementById('industryPanel').hidden,
+          note: document.getElementById('previewNote').textContent,
+          filterNote: document.getElementById('filterNote').textContent,
+          resetHidden: document.getElementById('filterReset').hidden,
+          group: typeof industryGroup === 'undefined' ? '' : industryGroup,
+          leaf: typeof industryFilter === 'undefined' ? '' : industryFilter,
+          panelRight: Math.round(document.getElementById('industryPanel').getBoundingClientRect().right)
+        })
+      };
+      return true;
+    })()`);
+
+    const state = () => dash.eval('window.__t.state()');
+    const open = async () => { await dash.eval('window.__t.open()'); await sleep(150); };
+    const clickRail = async (name) => { const r = await dash.eval(`window.__t.clickRail(${JSON.stringify(name)})`); await sleep(150); return r; };
+    const clickLeaf = async (key) => { const r = await dash.eval(`window.__t.clickLeaf(${JSON.stringify(key)})`); await sleep(300); return r; };
+
+    console.log('\n== 1. 筛选栏是按钮，初始未筛选 ==');
+    let s = await state();
+    if (s.btn === '全部行业') ok('按钮初始写着「全部行业」');
+    else bad('初始按钮文案不对', s.btn);
+    if (s.aria === 'false' && !s.panel) ok('面板默认收起，aria-expanded=false');
+    else bad('面板初始状态不对', `aria=${s.aria} panel=${s.panel}`);
+    if (s.rows === 7) ok('未筛选时 7 条全在');
+    else bad('初始条数不对', 'rows=' + s.rows);
+
+    console.log('\n== 2. 展开面板：左栏是官方树的顺序，条数按组统计 ==');
+    await open();
+    s = await state();
+    if (s.panel && s.aria === 'true') ok('点按钮展开面板，aria 同步为 true');
+    else bad('面板没展开或 aria 没同步', JSON.stringify(s));
+    if (s.panelRight <= 1280) ok('面板没顶出窗口（right=' + s.panelRight + '）');
+    else bad('面板溢出窗口', 'right=' + s.panelRight);
+
+    const rail = await dash.eval('window.__t.rail()');
+    info('左栏：' + rail.map((r) => `${r.name} ${r.count}`).join(' | '));
+    const names = rail.map((r) => r.name);
+    if (JSON.stringify(names) === JSON.stringify(['互联网/AI', '电子/通信/半导体', '其他', '未标注'])) {
+      ok('左栏四组：互联网/AI、电子/通信/半导体、其他、未标注（树的顺序，未标注在最后）');
+    } else {
+      bad('左栏分组或顺序不对', JSON.stringify(names));
+    }
+    const byName = new Map(rail.map((r) => [r.name, r.count]));
+    if (byName.get('互联网/AI') === 4) ok('互联网/AI 4 条（含带多余空格那条）');
+    else bad('互联网/AI 条数不对', String(byName.get('互联网/AI')));
+    if (byName.get('电子/通信/半导体') === 1) ok('半导体/芯片 归到「电子/通信/半导体」');
+    else bad('半导体组条数不对', String(byName.get('电子/通信/半导体')));
+    if (byName.get('其他') === 1) ok('名单外的「文化传媒」落到「其他」，没消失');
+    else bad('「其他」条数不对', String(byName.get('其他')));
+    if (byName.get('未标注') === 1) ok('缺字段那单独进「未标注」，没混进「其他」');
+    else bad('「未标注」条数不对', String(byName.get('未标注')));
+    if (rail[0].on) ok('默认高亮第一组，右栏显示它的叶子');
+    else bad('没有默认高亮的组');
+
+    console.log('\n== 3. 右栏：整组 + 组内行业，脏值不分裂 ==');
+    let grid = await dash.eval('window.__t.grid()');
+    info('右栏：' + grid.map((g) => `${g.name} ${g.count}`).join(' | '));
+    const cells = grid.map((g) => g.name);
+    if (cells[0] === '整组' && grid[0].count === 4) ok('第一格是「整组 4」，想看整组不用挨个点');
+    else bad('整组格不对', JSON.stringify(grid[0]));
+    // 条数相同（都是 1）时按树里的位次：电子商务在人工智能前面
+    if (JSON.stringify(cells.slice(1)) === JSON.stringify(['互联网', '电子商务', '人工智能'])) {
+      ok('组内叶子按条数降序，条数相同按树的位次：互联网 2、电子商务 1、人工智能 1');
+    } else {
+      bad('叶子列表或排序不对', JSON.stringify(cells));
+    }
+    if (grid.find((g) => g.name === '互联网').count === 2) ok('带多余空格的那条并进了「互联网」，没分裂成两项');
+    else bad('脏值被当成另一个行业', JSON.stringify(grid));
+    if (!grid.some((g) => g.name === '未标注')) ok('「未标注」不出现在行业组里（它是缺字段，不是行业）');
+    else bad('未标注混进了叶子');
+
+    // 一张图核对左栏宽度、三列网格、深色主题下的对比度
     const shotDir = path.join(__dirname, 'shots');
     fs.mkdirSync(shotDir, { recursive: true });
     const shot = await dash.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(path.join(shotDir, 'filter-industry.png'), Buffer.from(shot.data, 'base64'));
-    info('筛选栏截图 → dev/shots/filter-industry.png');
+    info('筛选面板截图（深色）→ dev/shots/filter-industry.png');
 
-    console.log('\n== 2. 选中某行业，只留该行业 ==');
-    await dash.eval(`(() => {
-      const s = document.getElementById('filterIndustry');
-      s.value = '人工智能';
-      s.dispatchEvent(new Event('change'));
-    })()`);
-    await sleep(400);
-    const one = await dash.eval(`({
-      rows: document.querySelectorAll('#tableWrap tbody tr').length,
-      title: (document.querySelector('#tableWrap td.title') || {}).textContent || '',
-      note: document.getElementById('previewNote').textContent,
-      reset: !document.getElementById('filterReset').hidden
-    })`);
-    if (one.rows === 1) ok('筛出 1 条');
-    else bad('条数不对', 'rows=' + one.rows);
-    if (one.title.indexOf('算法工程师') >= 0) ok('筛出来的正是该行业那条：' + one.title.trim());
-    else bad('筛错了', one.title);
-    if (one.note.indexOf('人工智能') >= 0 && one.note.indexOf('从 5 条中筛选') >= 0) {
-      ok('口径写明「从 5 条中筛选 · 人工智能」');
+    // 浅色也留一张：面板的颜色全走变量，切换主题时最容易漏掉固定色
+    await dash.eval(`document.documentElement.setAttribute('data-theme', 'light')`);
+    await sleep(250);
+    const shotLight = await dash.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(shotDir, 'filter-industry-light.png'), Buffer.from(shotLight.data, 'base64'));
+    await dash.eval(`document.documentElement.setAttribute('data-theme', 'dark')`);
+    await sleep(200);
+    info('筛选面板截图（浅色）→ dev/shots/filter-industry-light.png');
+
+    console.log('\n== 4. 点叶子：只留该行业，面板关、口径写两级 ==');
+    if (await clickLeaf('人工智能')) ok('点到了「人工智能」');
+    else bad('右栏找不到「人工智能」');
+    s = await state();
+    if (s.rows === 1) ok('筛出 1 条');
+    else bad('条数不对', 'rows=' + s.rows);
+    if (!s.panel) ok('选完自动收起面板');
+    else bad('面板没关');
+    if (s.btn === '人工智能') ok('按钮改成「人工智能」');
+    else bad('按钮文案没跟着变', s.btn);
+    if (s.note.indexOf('互联网/AI › 人工智能') >= 0 && s.note.indexOf('从 7 条中筛选') >= 0) {
+      ok('口径写明「互联网/AI › 人工智能 · 从 7 条中筛选」');
     } else {
-      bad('口径没写清', one.note);
+      bad('口径没写清两级', s.note);
     }
-    if (one.reset) ok('「清除筛选」按钮出现');
+    if (!s.resetHidden) ok('「清除筛选」按钮出现');
+    else bad('清除筛选没出现');
 
-    console.log('\n== 3. 「未标注」只认缺字段的老数据 ==');
-    await dash.eval(`(() => {
-      const s = document.getElementById('filterIndustry');
-      s.value = '__none__';
-      s.dispatchEvent(new Event('change'));
-    })()`);
-    await sleep(400);
-    const none = await dash.eval(`({
-      rows: document.querySelectorAll('#tableWrap tbody tr').length,
-      title: (document.querySelector('#tableWrap td.title') || {}).textContent || '',
-      note: document.getElementById('previewNote').textContent
-    })`);
-    if (none.rows === 1 && none.title.indexOf('早期采集') >= 0) ok('筛出且只筛出缺 industry 的那条');
-    else bad('未标注筛选不对', JSON.stringify(none));
-    if (none.note.indexOf('行业未标注') >= 0) ok('口径写成「行业未标注」，不是空白');
-    else bad('未标注没写进口径', none.note);
+    console.log('\n== 5. 点左栏只切浏览，不筛 ==');
+    await open();
+    if (await clickRail('电子/通信/半导体')) ok('左栏切到「电子/通信/半导体」');
+    else bad('左栏找不到半导体组');
+    s = await state();
+    if (s.rows === 1 && s.panel) ok('只是换了浏览组：面板还开着，表格条数不变');
+    else bad('点左栏把筛选触发了', JSON.stringify(s));
+    grid = await dash.eval('window.__t.grid()');
+    if (grid.length === 2 && grid[1].name === '半导体/芯片') ok('右栏换成该组的叶子：整组 + 半导体/芯片');
+    else bad('右栏没切换', JSON.stringify(grid));
 
-    console.log('\n== 4. 与收藏筛选叠加（不是覆盖）==');
+    console.log('\n== 6. 「整组」= 一级筛选，不看具体行业 ==');
+    await dash.eval('window.__t.clickWhole()');
+    await sleep(300);
+    s = await state();
+    if (s.rows === 1 && s.note.indexOf('电子/通信/半导体 › 整组') >= 0) ok('整组筛出 1 条，口径写「整组」');
+    else bad('整组筛选不对', JSON.stringify(s));
+    if (s.leaf === '' && s.group === '电子/通信/半导体') ok('状态是「只定组、不定叶子」');
+    else bad('状态不对', `group=${s.group} leaf=${s.leaf}`);
+
+    console.log('\n== 7. 「其他」组里能选到名单外的旧行业 ==');
+    await open();
+    await clickRail('其他');
+    grid = await dash.eval('window.__t.grid()');
+    if (grid.some((g) => g.name === '文化传媒')) ok('「其他」组里能看到「文化传媒」');
+    else bad('名单外的行业丢了', JSON.stringify(grid));
+    await clickLeaf('文化传媒');
+    s = await state();
+    if (s.rows === 1 && s.note.indexOf('其他 › 文化传媒') >= 0) ok('照样能按它筛出来，只是没有一级归类');
+    else bad('筛「其他」里的词不对', JSON.stringify(s));
+
+    console.log('\n== 8. 「未标注」只认缺字段的老数据 ==');
+    await open();
+    if (await dash.eval('window.__t.clickMissing()')) ok('左栏有「未标注」入口');
+    else bad('找不到未标注入口');
+    await sleep(300);
+    s = await state();
+    if (s.rows === 1 && s.note.indexOf('行业未标注') >= 0) ok('筛出 1 条，口径写「行业未标注」');
+    else bad('未标注筛选不对', JSON.stringify(s));
+    if (s.btn === '行业未标注') ok('按钮显示「行业未标注」');
+    else bad('按钮文案不对', s.btn);
+
+    // 重新展开：这时左栏只能亮「未标注」，不能同时亮某个组
+    await open();
+    const railNone = await dash.eval('window.__t.rail()');
+    const lit = railNone.filter((r) => r.on);
+    if (lit.length === 1 && lit[0].missing) ok('左栏只高亮「未标注」，没有同时亮某个组');
+    else bad('高亮状态有歧义', JSON.stringify(lit));
+    await dash.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(150);
+
+    console.log('\n== 9. 与收藏筛选叠加（交集，不是覆盖）==');
+    await open();
+    await clickRail('互联网/AI');
+    await dash.eval('window.__t.clickWhole()');
+    await sleep(300);
     await dash.eval(`(() => {
-      const s = document.getElementById('filterIndustry');
-      s.value = '互联网';
-      s.dispatchEvent(new Event('change'));
       const f = document.getElementById('filterFav');
       f.value = '1';
       f.dispatchEvent(new Event('change'));
     })()`);
-    await sleep(500);
-    const both = await dash.eval(`({
-      rows: document.querySelectorAll('#tableWrap tbody tr').length,
-      title: (document.querySelector('#tableWrap td.title') || {}).textContent || '',
-      note: document.getElementById('previewNote').textContent,
-      industry: document.getElementById('filterIndustry').value,
-      fav: document.getElementById('filterFav').value
-    })`);
-    if (both.rows === 1 && both.title.indexOf('互联网）') >= 0) {
-      ok('互联网 2 条 + 只看已收藏 → 1 条（两个条件是交集）');
+    await sleep(400);
+    s = await state();
+    if (s.rows === 1) ok('互联网/AI 整组 4 条 + 只看已收藏 → 1 条');
+    else bad('叠加结果不对', 'rows=' + s.rows);
+    if (s.note.indexOf('互联网/AI › 整组') >= 0 && s.note.indexOf('只看已收藏') >= 0) {
+      ok('口径同时列出两个条件：' + s.note.slice(0, 56));
     } else {
-      bad('叠加结果不对', JSON.stringify(both));
+      bad('口径漏了某个条件', s.note);
     }
-    if (both.note.indexOf('互联网') >= 0 && both.note.indexOf('只看已收藏') >= 0) {
-      ok('口径同时列出两个条件：' + both.note.slice(0, 60));
-    } else {
-      bad('口径漏了某个条件', both.note);
-    }
-    if (both.industry === '互联网' && both.fav === '1') ok('两个下拉都保持选中态');
 
-    console.log('\n== 5. 清除筛选一次复位 ==');
+    console.log('\n== 10. 清除筛选一次复位 ==');
     await dash.eval(`document.getElementById('filterReset').click()`);
     await sleep(500);
-    const reset = await dash.eval(`({
-      rows: document.querySelectorAll('#tableWrap tbody tr').length,
-      industry: document.getElementById('filterIndustry').value,
-      fav: document.getElementById('filterFav').value,
-      hidden: document.getElementById('filterReset').hidden,
-      note: document.getElementById('previewNote').textContent
-    })`);
-    if (reset.rows === 5) ok('5 条全部回来');
-    else bad('复位后条数不对', 'rows=' + reset.rows);
-    if (reset.industry === '' && reset.fav === '') ok('两个下拉都回到默认');
-    else bad('下拉没复位', JSON.stringify(reset));
-    if (reset.hidden) ok('「清除筛选」自身隐藏');
+    s = await state();
+    if (s.rows === 7) ok('7 条全部回来');
+    else bad('复位后条数不对', 'rows=' + s.rows);
+    if (s.btn === '全部行业' && s.group === '' && s.leaf === '') ok('行业状态清空，按钮回「全部行业」');
+    else bad('行业没复位', JSON.stringify(s));
+    if (s.resetHidden) ok('「清除筛选」自身隐藏');
     else bad('清除后按钮还在');
-    if (reset.note.indexOf('互联网') === -1) ok('口径里的筛选条件已清掉');
+    if (s.note.indexOf('整组') === -1) ok('口径里的行业条件已清掉');
+    else bad('口径还留着行业', s.note);
 
-    console.log('\n== 6. 无异常 ==');
-    const errors = await dash.eval(`window.__errs || 0`);
+    console.log('\n== 11. 点外面 / Esc 都能关面板 ==');
+    await open();
+    if (await dash.eval(`(() => { document.querySelector('header h1').click(); return !window.__t.panelOpen(); })()`)) {
+      ok('点面板外面自动收起');
+    } else {
+      bad('点外面没收起');
+    }
+    await open();
+    await dash.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(150);
+    s = await state();
+    if (!s.panel && s.aria === 'false') ok('Esc 收起，aria 同步');
+    else bad('Esc 没关或 aria 没同步', JSON.stringify(s));
+
+    console.log('\n== 12. 筛选不落库，也没有未捕获异常 ==');
+    const keys = await dash.eval(`chrome.storage.local.get(null).then((all) => Object.keys(all).sort())`);
+    if (keys.indexOf('industryFilter') === -1 && keys.indexOf('industryGroup') === -1) {
+      ok('storage 里没有行业筛选键（筛选是纯视图状态）');
+    } else {
+      bad('筛选条件被写进了 storage', JSON.stringify(keys));
+    }
+    const errors = await dash.eval('window.__errs || 0');
     if (!errors) ok('数据页无未捕获异常');
-    else bad('有未捕获异常', errors);
+    else bad('有未捕获异常', String(errors));
 
     console.log('\n=== ' + (fails ? 'FAIL ' + fails : '全部通过') + ' ===');
   } catch (error) {

@@ -94,11 +94,17 @@ let jobs = [];
 // 不写死城市/区县名单，换城市也能用；数据里没有区县的记录不参与地区筛选。
 let searchTerm = '';
 let areaFilter = '';
+// 行业是两级的：一级分类（互联网/AI、电子/通信/半导体…）+ 组内叶子词。
+// industryGroup = 一级组；industryFilter = 叶子词（存归一后的键，不是原值——
+// 「生活服务（O2O）」和「生活服务(O2O)」要算同一个词，否则条数各算一半）。
 // '' = 全部行业；'__none__' = 行业字段为空（早期采集的记录没这个字段）。
 // 单独留一项是因为「没采到行业」和「行业不匹配」是两件事：把它们混在一起，
 // 用户会以为某个行业下真没有岗位，实际是那批数据缺字段。
 const INDUSTRY_NONE = '__none__';
+const TAXONOMY = typeof IndustryTaxonomy !== 'undefined' ? IndustryTaxonomy : null;
+const OTHER_GROUP = TAXONOMY ? TAXONOMY.OTHER : '其他';
 let industryFilter = '';
+let industryGroup = '';
 // '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
 let favFilter = '';
 const filtered = [];
@@ -135,6 +141,39 @@ function industryOf(job) {
   return raw.replace(/\s+/g, ' ').trim();
 }
 
+// 筛选和面板都按「键」比较：空格已压掉，全角括号转半角
+function industryKey(job) {
+  const value = industryOf(job);
+  if (!value) return '';
+  return TAXONOMY ? TAXONOMY.keyOf(value) : value;
+}
+
+// 名单外的词统一归「其他」，不丢也不猜
+function industryGroupOf(key) {
+  if (!key) return '';
+  return TAXONOMY ? TAXONOMY.groupOf(key) : OTHER_GROUP;
+}
+
+// 面板和按钮共用一份统计，避免两处各算一遍后数字对不上
+function industryIndex() {
+  const byGroup = new Map();
+  const leaves = new Map();
+  let missing = 0;
+  for (const job of jobs) {
+    const key = industryKey(job);
+    if (!key) {
+      missing++;
+      continue;
+    }
+    const group = industryGroupOf(key);
+    byGroup.set(group, (byGroup.get(group) || 0) + 1);
+    const rec = leaves.get(key) || { count: 0, group: group };
+    rec.count++;
+    leaves.set(key, rec);
+  }
+  return { byGroup: byGroup, leaves: leaves, missing: missing };
+}
+
 // JD 也可能很长，但 500 多条一次性拼接只在防抖后跑一次，实测没有卡顿
 function searchBlob(job) {
   return [
@@ -157,10 +196,16 @@ function applyFilters() {
   filtered.length = 0;
   for (const job of jobs) {
     if (areaFilter && areaOf(job.location) !== areaFilter) continue;
-    if (industryFilter) {
-      const industry = industryOf(job);
-      const hit = industryFilter === INDUSTRY_NONE ? industry === '' : industry === industryFilter;
-      if (!hit) continue;
+    if (industryFilter || industryGroup) {
+      const key = industryKey(job);
+      if (industryFilter === INDUSTRY_NONE) {
+        // 「未标注」只认缺字段的：选了行业/组却混进这批，用户会以为这些岗位是该行业的
+        if (key) continue;
+      } else if (industryFilter) {
+        if (key !== industryFilter) continue;
+      } else if (industryGroupOf(key) !== industryGroup) {
+        continue;
+      }
     }
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
     if (favFilter && !isFaved(job.id)) continue;
@@ -171,10 +216,17 @@ function applyFilters() {
   return filtered;
 }
 
+function industryLabel() {
+  if (industryFilter === INDUSTRY_NONE) return '行业未标注';
+  if (industryFilter) return `${industryGroupOf(industryFilter)} › ${industryFilter}`;
+  if (industryGroup) return `${industryGroup} › 整组`;
+  return '';
+}
+
 function filterLabel() {
   const bits = [];
   if (areaFilter) bits.push(areaFilter);
-  if (industryFilter) bits.push(industryFilter === INDUSTRY_NONE ? '行业未标注' : industryFilter);
+  if (industryFilter || industryGroup) bits.push(industryLabel());
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
@@ -182,7 +234,7 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter || industryFilter || searchTerm || scoreFilter || favFilter);
+  return !!(areaFilter || industryFilter || industryGroup || searchTerm || scoreFilter || favFilter);
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
@@ -207,32 +259,145 @@ function renderAreaOptions() {
   $('filterReset').hidden = !filterActive();
 }
 
-// 行业选项：同样按命中条数排，种类通常是个位数到十几，不做折叠
-function renderIndustryOptions() {
-  const select = $('filterIndustry');
-  if (!select) return;
-  const counts = new Map();
-  let missing = 0;
-  for (const job of jobs) {
-    const industry = industryOf(job);
-    if (!industry) {
-      missing++;
-      continue;
-    }
-    counts.set(industry, (counts.get(industry) || 0) + 1);
-  }
-  const list = Array.from(counts.entries()).sort(
-    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
+// ---------------- 行业二级筛选（左栏一级分类 + 右栏组内行业） ----------------
+// 和 BOSS 自己的筛法一致：一级只是分组，右栏才是可选词。
+// 多给一个「整组」——想一次看完整组时不用挨个点。
+let industryActive = '';
+
+function industryButtonText() {
+  if (industryFilter === INDUSTRY_NONE) return '行业未标注';
+  if (industryFilter) return industryFilter;
+  if (industryGroup) return industryGroup;
+  return '全部行业';
+}
+
+function industryGroupCount(idx, name) {
+  return idx.byGroup.get(name) || 0;
+}
+
+function renderIndustryPanel(idx) {
+  const rail = $('industryRail');
+  const grid = $('industryGrid');
+  if (!rail || !grid) return;
+
+  // 组按官方树的顺序排；「其他」自然排到最后（它不是行业，是没归类的一堆）
+  const groups = Array.from(idx.byGroup.keys()).sort((a, b) => {
+    const oa = TAXONOMY ? TAXONOMY.groupOrder(a) : 0;
+    const ob = TAXONOMY ? TAXONOMY.groupOrder(b) : 0;
+    return oa - ob || a.localeCompare(b, 'zh-CN');
+  });
+
+  // 数据换了组可能就没了：把浏览位置校正到一个还存在的组
+  if (industryActive && !idx.byGroup.has(industryActive)) industryActive = '';
+  if (!industryActive) industryActive = groups[0] || '';
+
+  // 高亮 = 当前在浏览哪一组；筛选落到「未标注」时左栏不再高亮任何组，
+  // 否则会同时亮两处，看不出到底筛的是哪个
+  const railHtml = groups.map((name) =>
+    `<button class="ind-group${name === industryActive && industryFilter !== INDUSTRY_NONE ? ' on' : ''}" type="button"` +
+    ` data-rail="${escapeAttr(name)}"><span>${escapeHtml(name)}</span>` +
+    `<span class="n">${industryGroupCount(idx, name)}</span></button>`
   );
-  const current = select.value || industryFilter;
-  select.innerHTML =
-    '<option value="">全部行业</option>' +
-    list.map(([name, count]) => `<option value="${escapeAttr(name)}">${escapeHtml(name)}（${count}）</option>`).join('') +
-    (missing ? `<option value="${INDUSTRY_NONE}">未标注（${missing}）</option>` : '');
-  const valid = current === INDUSTRY_NONE ? missing > 0 : counts.has(current);
-  industryFilter = valid ? current : '';
-  select.value = industryFilter;
+  // 「未标注」不是行业，是数据缺字段：放在最后单独一条，点了直接筛这批
+  if (idx.missing) {
+    railHtml.push(
+      `<button class="ind-group missing${industryFilter === INDUSTRY_NONE ? ' on' : ''}" type="button" data-missing="1">` +
+      `<span>未标注</span><span class="n">${idx.missing}</span></button>`
+    );
+  }
+  rail.innerHTML = railHtml.join('') || '<div class="ind-empty">还没有岗位数据</div>';
+
+  const leaves = Array.from(idx.leaves.entries())
+    .filter(([, rec]) => rec.group === industryActive)
+    .sort((a, b) => {
+      const oa = TAXONOMY ? TAXONOMY.orderOf(a[0]) : 0;
+      const ob = TAXONOMY ? TAXONOMY.orderOf(b[0]) : 0;
+      return b[1].count - a[1].count || oa - ob || a[0].localeCompare(b[0], 'zh-CN');
+    });
+
+  if (!leaves.length) {
+    grid.innerHTML = '<div class="ind-empty">这组暂时没有岗位。</div>';
+    return;
+  }
+
+  const cells = [
+    `<button class="ind-leaf whole${!industryFilter && industryGroup === industryActive ? ' on' : ''}"` +
+    ` type="button" data-whole="${escapeAttr(industryActive)}"><span>整组</span>` +
+    `<span class="n">${industryGroupCount(idx, industryActive)}</span></button>`
+  ];
+  for (const [key, rec] of leaves) {
+    cells.push(
+      `<button class="ind-leaf${industryFilter === key ? ' on' : ''}" type="button"` +
+      ` data-leaf="${escapeAttr(key)}"><span>${escapeHtml(key)}</span>` +
+      `<span class="n">${rec.count}</span></button>`
+    );
+  }
+  grid.innerHTML = cells.join('');
+}
+
+function renderIndustryUI() {
+  if (!$('industryBtn')) return;
+  const idx = industryIndex();
+  // 数据变了，旧选择可能已不存在：先校正，否则按钮写着「游戏」却一条都不命中
+  if (industryFilter && industryFilter !== INDUSTRY_NONE && !idx.leaves.has(industryFilter)) {
+    industryFilter = '';
+  }
+  if (industryFilter === INDUSTRY_NONE && !idx.missing) industryFilter = '';
+  if (industryGroup && !idx.byGroup.has(industryGroup)) industryGroup = '';
+  if (industryFilter && industryFilter !== INDUSTRY_NONE) {
+    industryGroup = industryGroupOf(industryFilter);
+  }
+  $('industryBtnText').textContent = industryButtonText();
+  $('industryBtn').classList.toggle('on', !!(industryFilter || industryGroup));
+  renderIndustryPanel(idx);
   $('filterReset').hidden = !filterActive();
+}
+
+function openIndustryPanel() {
+  const panel = $('industryPanel');
+  if (!panel) return;
+  industryActive = industryGroup || '';
+  renderIndustryPanel(industryIndex());
+  panel.hidden = false;
+  $('industryBtn').setAttribute('aria-expanded', 'true');
+  // 面板贴左边展开，按钮靠右时会顶出窗口：贴边时改成右对齐
+  panel.style.left = '0';
+  panel.style.right = 'auto';
+  const rect = $('industryBtn').getBoundingClientRect();
+  if (rect.left + panel.offsetWidth > window.innerWidth - 12) {
+    panel.style.left = 'auto';
+    panel.style.right = '0';
+  }
+}
+
+function closeIndustryPanel() {
+  const panel = $('industryPanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  $('industryBtn').setAttribute('aria-expanded', 'false');
+}
+
+// 统一入口：整组、叶子和「未标注」都从这里落地，省得三处各写一遍重绘
+function applyIndustry(group, leaf) {
+  industryGroup = group || '';
+  industryFilter = leaf || '';
+  if (industryFilter === INDUSTRY_NONE) {
+    industryGroup = '';
+  } else if (industryFilter) {
+    industryGroup = industryGroupOf(industryFilter);
+  }
+  closeIndustryPanel();
+  renderIndustryUI();
+  loaded = LOAD_STEP;
+  render();
+}
+
+function clearIndustry() {
+  if (!industryFilter && !industryGroup) {
+    closeIndustryPanel();
+    return;
+  }
+  applyIndustry('', '');
 }
 
 // ---- 契合度打分 ----
@@ -690,7 +855,7 @@ async function loadJobs() {
       jobs = response.jobs;
       await syncScores();
       renderAreaOptions();
-      renderIndustryOptions();
+      renderIndustryUI();
       render();
       return;
     }
@@ -703,7 +868,7 @@ async function loadJobs() {
       jobs = raw.map(structureLocal);
       await syncScores();
       renderAreaOptions();
-      renderIndustryOptions();
+      renderIndustryUI();
       render();
     } catch (inner) {
       jobs = [];
@@ -718,7 +883,7 @@ function renderError(message) {
   wrap.innerHTML = `<div class="empty">读取本地数据失败：${escapeHtml(message)}<br>请确认该页面是从扩展入口打开的（chrome-extension:// 协议）。</div>`;
   $('previewNote').textContent = '';
   renderAreaOptions();
-  renderIndustryOptions();
+  renderIndustryUI();
 }
 
 // 行内操作图标：内联 SVG，不依赖外部字体，颜色跟着 currentColor 走
@@ -1820,10 +1985,48 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
-  $('filterIndustry').addEventListener('change', (event) => {
-    industryFilter = event.target.value;
-    loaded = LOAD_STEP;
-    render();
+  // 行业：按钮展开二级面板；左栏只是切换要看哪一组，点「整组 / 叶子 / 未标注」才真正筛
+  $('industryBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if ($('industryPanel').hidden) openIndustryPanel();
+    else closeIndustryPanel();
+  });
+  $('industryClear').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (industryFilter || industryGroup) clearIndustry();
+    else closeIndustryPanel();
+  });
+  $('industryPanel').addEventListener('click', (event) => {
+    // 面板内点击不冒到 document，否则刚点开就被「点外面关闭」收走
+    event.stopPropagation();
+    const whole = event.target.closest('[data-whole]');
+    if (whole) {
+      applyIndustry(whole.getAttribute('data-whole'), '');
+      return;
+    }
+    const leaf = event.target.closest('[data-leaf]');
+    if (leaf) {
+      const key = leaf.getAttribute('data-leaf');
+      applyIndustry(industryGroupOf(key), key);
+      return;
+    }
+    if (event.target.closest('[data-missing]')) {
+      applyIndustry('', INDUSTRY_NONE);
+      return;
+    }
+    const rail = event.target.closest('[data-rail]');
+    if (rail) {
+      industryActive = rail.getAttribute('data-rail');
+      renderIndustryPanel(industryIndex());
+    }
+  });
+  document.addEventListener('click', (event) => {
+    if ($('industryPanel').hidden) return;
+    if ($('industryWrap').contains(event.target)) return;
+    closeIndustryPanel();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeIndustryPanel();
   });
   $('filterScore').addEventListener('change', (event) => {
     scoreFilter = event.target.value;
@@ -1840,14 +2043,16 @@ document.addEventListener('DOMContentLoaded', () => {
     searchTerm = '';
     areaFilter = '';
     industryFilter = '';
+    industryGroup = '';
     scoreFilter = '';
     favFilter = '';
+    closeIndustryPanel();
     $('filterSearch').value = '';
     $('filterArea').value = '';
-    $('filterIndustry').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
     loaded = LOAD_STEP;
+    renderIndustryUI();
     render();
     toast('已清除筛选');
   });

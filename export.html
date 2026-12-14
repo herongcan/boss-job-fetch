@@ -163,6 +163,127 @@
     .filter-reset { height: 32px; padding: 0 12px; font-size: 12.5px; }
     .filter-reset[hidden] { display: none; }
 
+    /* 行业二级筛选：按钮 + 左栏分类 / 右栏组内行业的面板 */
+    .ind-wrap { position: relative; flex: 0 0 auto; }
+    .ind-btn {
+      height: 32px;
+      min-width: 132px;
+      padding: 0 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      background: var(--card);
+      color: var(--fg);
+      font-size: 13px;
+    }
+    .ind-btn:hover { border-color: var(--brand); }
+    .ind-btn.on, .ind-btn[aria-expanded="true"] { border-color: var(--brand); color: var(--brand-fg); }
+    .ind-btn .caret { font-size: 10px; color: var(--faint); }
+    .ind-panel {
+      position: absolute;
+      z-index: 30;
+      top: calc(100% + 6px);
+      left: 0;
+      width: 540px;
+      max-width: calc(100vw - 48px);
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, .16);
+      overflow: hidden;
+    }
+    .ind-panel[hidden] { display: none; }
+    .ind-hd {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    .ind-title { font-size: 12.5px; font-weight: 600; }
+    .ind-sub { flex: 1 1 auto; font-size: 11.5px; color: var(--sub); }
+    .ind-clear {
+      padding: 0;
+      border: none;
+      background: none;
+      color: var(--sub);
+      font-size: 12px;
+    }
+    .ind-clear:hover { color: var(--brand-fg); }
+    .ind-body { display: flex; max-height: min(56vh, 400px); }
+    .ind-rail {
+      flex: 0 0 160px;
+      padding: 6px;
+      border-right: 1px solid var(--line);
+      background: var(--th-bg);
+      overflow-y: auto;
+    }
+    .ind-group {
+      display: flex;
+      width: 100%;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 9px;
+      border: none;
+      border-radius: 6px;
+      background: none;
+      color: var(--fg);
+      font-size: 12.5px;
+      text-align: left;
+      line-height: 1.35;
+    }
+    .ind-group:hover { background: var(--th-hover); }
+    .ind-group.on { background: var(--brand-tint); color: var(--brand-fg); font-weight: 600; }
+    .ind-group.missing { color: var(--warn-fg); }
+    .ind-group.missing:hover { background: var(--warn-bg); }
+    .ind-group.missing.on { background: var(--warn-bg); font-weight: 600; }
+    .ind-group.missing.on .n { color: var(--warn-fg); }
+    .ind-group .n, .ind-leaf .n { flex: none; font-size: 11px; color: var(--sub); font-weight: 400; }
+    .ind-group.on .n, .ind-leaf.on .n { color: var(--brand-fg); }
+    .ind-grid {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-content: start;
+      gap: 2px 4px;
+      padding: 8px;
+      overflow-y: auto;
+    }
+    .ind-leaf {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 7px 8px;
+      border: none;
+      border-radius: 6px;
+      background: none;
+      color: var(--fg);
+      font-size: 12.5px;
+      text-align: left;
+      line-height: 1.35;
+    }
+    .ind-leaf:hover { background: var(--brand-tint-hover); color: var(--brand-fg); }
+    .ind-leaf.on { background: var(--brand-tint); color: var(--brand-fg); font-weight: 600; }
+    .ind-leaf.whole { color: var(--muted); }
+    .ind-empty {
+      grid-column: 1 / -1;
+      padding: 16px 8px;
+      font-size: 12px;
+      color: var(--sub);
+      text-align: center;
+    }
+    @media (max-width: 720px) {
+      .ind-panel { width: calc(100vw - 24px); }
+      .ind-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .ind-rail { flex-basis: 108px; }
+    }
+
     .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
     button {
       padding: 9px 18px;
@@ -399,7 +520,22 @@
     <div class="filters">
       <input id="filterSearch" type="search" placeholder="搜索职位 / 公司 / 地区 / 技能 / JD…" autocomplete="off" aria-label="搜索岗位">
       <select id="filterArea" aria-label="按地区筛选"><option value="">全部地区</option></select>
-      <select id="filterIndustry" aria-label="按行业筛选"><option value="">全部行业</option></select>
+      <div class="ind-wrap" id="industryWrap">
+        <button class="ind-btn" id="industryBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="industryPanel" title="按行业筛选：先选一级分类，再选组内的具体行业">
+          <span id="industryBtnText">全部行业</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ind-panel" id="industryPanel" role="dialog" aria-label="按行业筛选" hidden>
+          <div class="ind-hd">
+            <span class="ind-title">按行业筛选</span>
+            <span class="ind-sub">先选分类，再选组内行业</span>
+            <button class="ind-clear" id="industryClear" type="button">清空</button>
+          </div>
+          <div class="ind-body">
+            <div class="ind-rail" id="industryRail"></div>
+            <div class="ind-grid" id="industryGrid"></div>
+          </div>
+        </div>
+      </div>
       <select id="filterScore" aria-label="按契合度筛选">
         <option value="">全部契合度</option>
         <option value="80">≥80 强匹配</option>
@@ -519,6 +655,7 @@
   <script src="backup.js"></script>
   <script src="apply-queue.js"></script>
   <script src="open-tab.js"></script>
+  <script src="industry-taxonomy.js"></script>
   <script src="export.js"></script>
 </body>
 </html>
