@@ -684,14 +684,44 @@ function closeDetail() {
 
 // ---------------- 状态同步 ----------------
 
+// BOSS 页面深色是个全局开关（所有 zhipin 标签页一起变），存在 storage 而不是 localStorage：
+// localStorage 是每个标签页一份，侧栏点了 BOSS 那边读不到
+const PAGE_DARK_KEY = 'pageDark';
+let pageDarkOn = false;
+
+function renderPageDarkBtn() {
+  const btn = $('pageDarkBtn');
+  if (!btn) return;
+  btn.classList.toggle('on', pageDarkOn);
+  btn.textContent = pageDarkOn ? '◑' : '◐';
+  btn.title = pageDarkOn ? 'BOSS 页面深色：已开启，点击关闭' : '把 BOSS 页面也变深色';
+}
+
+async function togglePageDark() {
+  const next = !pageDarkOn;
+  // 先变 UI 再落库：storage 往返几十毫秒，不先变会像「点了没反应」
+  const prev = pageDarkOn;
+  pageDarkOn = next;
+  renderPageDarkBtn();
+  try {
+    await chrome.storage.local.set({ [PAGE_DARK_KEY]: next });
+  } catch (error) {
+    // 写失败必须回滚，否则按钮说开着、BOSS 那边没变
+    pageDarkOn = prev;
+    renderPageDarkBtn();
+  }
+}
+
 async function loadState() {
-  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY, SCORE_KEY, APPLY_KEY, FAV_KEY]);
+  const data = await chrome.storage.local.get([PROGRESS_KEY, LOG_KEY, DETAIL_KEY, SCORE_KEY, APPLY_KEY, FAV_KEY, PAGE_DARK_KEY]);
   progress = data[PROGRESS_KEY] || null;
   logs = Array.isArray(data[LOG_KEY]) ? data[LOG_KEY] : [];
   scoreTask = data[SCORE_KEY] || null;
   applyTask = data[APPLY_KEY] || null;
   // 必须在 renderDetail 之前读好，否则首屏按钮会先画成「未收藏」再跳一次
   favMap = data[FAV_KEY] && typeof data[FAV_KEY] === 'object' ? data[FAV_KEY] : {};
+  pageDarkOn = data[PAGE_DARK_KEY] === true;
+  renderPageDarkBtn();
   const picked = data[DETAIL_KEY];
   if (picked && picked.job) renderDetail(picked.job);
   renderProgress();
@@ -726,6 +756,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
       ? changes[FAV_KEY].newValue
       : {};
     if (detailJob) renderFavBtn();
+  }
+  if (changes[PAGE_DARK_KEY]) {
+    // 另一个窗口的侧栏点了开关，这里也要跟着变
+    pageDarkOn = changes[PAGE_DARK_KEY].newValue === true;
+    renderPageDarkBtn();
   }
   if (changes[DETAIL_KEY]) {
     const picked = changes[DETAIL_KEY].newValue;
@@ -879,6 +914,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 首屏主题由 head 内联脚本定好，这里只补按钮文案和交互
   applyTheme(currentTheme());
   $('themeBtn').addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark'));
+  // BOSS 页面深色：改的是 storage 里的 pageDark，页面那边自己订阅生效，这里只管开关
+  $('pageDarkBtn').addEventListener('click', togglePageDark);
   // 画像设置页在整页 tab 里打开，侧边栏太窄，长表单放不下
   $('profileBtn').addEventListener('click', () => {
     openInThisWindow(chrome.runtime.getURL('options.html'));
