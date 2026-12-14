@@ -676,7 +676,103 @@ async function toggleFav() {
 function hideDetail() {
   detailJob = null;
   $('detailLayer').hidden = true;
+  // 详情换了，弹窗里的公司简介就不再是当前这条岗位的，跟着关掉
+  if (!$('introLayer').hidden) closeIntro();
 }
+
+// ---------------- 公司简介（只读预览，不落库） ----------------
+// 数据里只有公司名，没有简介。所以每次都是「向当前 BOSS 页现要一次」：
+// 不写 storage、不补进 job、关了就没有。这样既不用扩采集链路，
+// 也不会让几百条岗位各背一段几千字的介绍把本地配额吃光。
+
+let introText = '';
+
+function closeIntro() {
+  $('introLayer').hidden = true;
+  $('introMeta').innerHTML = '';
+  $('introBody').innerHTML = '';
+  introText = '';
+}
+
+function renderIntro(reply) {
+  const job = detailJob || {};
+  const data = reply || {};
+  // jobId 对不上说明你看的是 A 岗位、当前 BOSS 页是 B 岗位，
+  // 这种情况下行业/规模这些字段属于 A，不能拿来给 B 的公司贴标签
+  const sameJob = !data.jobId || !job.id || String(data.jobId) === String(job.id);
+  const company = job.company || data.company || '公司';
+  $('introTitle').textContent = '公司简介 · ' + company;
+
+  const bits = [];
+  if (sameJob) {
+    for (const value of [job.industry, job.scale, job.stage, data.address]) {
+      if (value) bits.push(`<span class="chip">${escapeHtml(value)}</span>`);
+    }
+  } else {
+    bits.push(`<span class="chip warn">当前页不是这条岗位${data.company ? '：' + escapeHtml(data.company) : ''}</span>`);
+  }
+  $('introMeta').innerHTML = bits.join('');
+
+  introText = typeof data.intro === 'string' ? data.intro.trim() : '';
+  let html;
+  if (introText) {
+    html = `<div class="jd">${formatJd(introText)}</div>`;
+  } else if (data.missingTab) {
+    html = '<div class="intro-empty">先打开这条岗位的 BOSS 页面，再点这个按钮。公司简介只在弹窗里现读，本地不存副本。</div>';
+  } else if (data.noScript) {
+    html = '<div class="intro-empty">BOSS 页面还没加载完扩展脚本，刷新一下那个页面再试。</div>';
+  } else if (!sameJob) {
+    html = '<div class="intro-empty">当前 BOSS 页不是这条岗位，读不到它的公司介绍。切到这条岗位的页面再点一次。</div>';
+  } else {
+    html = '<div class="intro-empty">这页没写公司介绍，只有上面这些公司档案。职位页通常只放行业、规模、融资阶段，长介绍一般挂在该公司的公司主页。</div>';
+  }
+  $('introBody').innerHTML = html;
+
+  $('introCopy').disabled = !introText;
+  $('introLayer').hidden = false;
+  $('introBody').scrollTop = 0;
+}
+
+async function openCompanyIntro() {
+  if (!detailJob) return;
+  const btn = $('detailIntro');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '读取中…';
+  try {
+    const tab = await zhipinTab();
+    if (!tab || tab.id === undefined) {
+      renderIntro({ jobId: detailJob.id, missingTab: true });
+      return;
+    }
+    let reply = null;
+    try {
+      reply = await chrome.tabs.sendMessage(tab.id, { action: 'companyIntro' });
+    } catch (error) {
+      // 页面在但内容脚本没起来（刚安装、刚刷新到一半），和「没有 BOSS 页」是两回事
+      reply = { jobId: detailJob.id, noScript: true };
+    }
+    renderIntro(reply);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+async function copyIntro() {
+  if (!introText) return;
+  const btn = $('introCopy');
+  try {
+    await navigator.clipboard.writeText(introText);
+    btn.textContent = '已复制';
+  } catch (error) {
+    btn.textContent = '复制失败';
+  }
+  setTimeout(() => {
+    btn.textContent = '复制正文';
+  }, 1200);
+}
+
 function closeDetail() {
   hideDetail();
   chrome.storage.local.remove(DETAIL_KEY);
@@ -1025,6 +1121,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   $('detailFav').addEventListener('click', toggleFav);
 
+  $('detailIntro').addEventListener('click', openCompanyIntro);
+  $('introClose').addEventListener('click', closeIntro);
+  $('introCopy').addEventListener('click', copyIntro);
+  // 点遮罩关闭，但点卡片里面不关（否则拖选正文会把弹窗关掉）
+  $('introLayer').addEventListener('click', (event) => {
+    if (event.target === $('introLayer')) closeIntro();
+  });
+
   $('detailCopy').addEventListener('click', async () => {
     if (!detailJob || !detailJob.description) return;
     const btn = $('detailCopy');
@@ -1040,7 +1144,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('detailLayer').hidden) closeDetail();
+    // 简介弹窗盖在详情层之上，Esc 先关最上面那层
+    if (event.key !== 'Escape') return;
+    if (!$('introLayer').hidden) closeIntro();
+    else if (!$('detailLayer').hidden) closeDetail();
   });
 
   // 统计低频刷新即可，进度/日志走 storage 变更

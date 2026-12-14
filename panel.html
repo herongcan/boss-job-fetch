@@ -378,11 +378,83 @@
       overflow-y: auto;
       overscroll-behavior: contain;
       padding: 14px 14px 30px;
-    }
-    .detail-body h2 { font-size: 15.5px; line-height: 1.45; font-weight: 600; margin: 0 0 6px; }
+    }    .detail-body h2 { font-size: 15.5px; line-height: 1.45; font-weight: 600; margin: 0 0 6px; }
     .detail-body .salary { font-size: 14px; font-weight: 600; color: var(--salary); }
     .detail-body .salary .chip { margin-left: 6px; font-weight: 400; }
     .detail-body .company { margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+    /* ---------- 公司简介弹窗（底部抽屉，内容不落库） ---------- */
+    .intro {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      align-items: flex-end;
+      background: rgba(0, 0, 0, .46);
+    }
+    .intro[hidden] { display: none; }
+    .intro-card {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      max-height: 84vh;
+      background: var(--bg);
+      border-top: 1px solid var(--line-strong);
+      border-radius: 12px 12px 0 0;
+      box-shadow: 0 -10px 28px rgba(0, 0, 0, .3);
+    }
+    .intro-hd {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    .intro-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .intro-hd .icon-btn,
+    .intro-ft .icon-btn {
+      border: 1px solid var(--btn-border);
+      background: var(--btn-ghost-bg);
+      color: var(--muted-strong);
+      white-space: nowrap;
+    }
+    .intro-hd .icon-btn:hover:not(:disabled),
+    .intro-ft .icon-btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand-fg); }
+    .intro-meta {
+      flex: none;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 9px 12px 0;
+    }
+    .intro-meta:empty { display: none; }
+    .intro-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 10px 14px 14px;
+    }
+    .intro-body .intro-empty { font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+    .intro-ft {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 12px;
+      border-top: 1px solid var(--line);
+    }
+    .intro-note { flex: 1 1 auto; font-size: 11.5px; color: var(--sub); }
+
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
     .chip {
       padding: 2px 8px;
@@ -550,9 +622,26 @@
       <button class="icon-btn" id="detailBack" title="返回补全面板">← 返回</button>
       <span class="crumb" id="detailCrumb"></span>
       <button class="icon-btn fav" id="detailFav" title="收藏这条岗位，可在数据页筛出">☆ 收藏</button>
+      <button class="icon-btn" id="detailIntro" title="读取当前 BOSS 页的公司介绍，只在弹窗里看，不保存">公司简介</button>
       <button class="icon-btn" id="detailCopy" title="复制 JD 正文">复制 JD</button>
     </div>
     <div class="detail-body" id="detailBody"></div>
+  </section>
+
+  <!-- 公司简介弹窗：内容从当前 BOSS 页现抓，关掉即弃，不进 storage 也不写 job -->
+  <section class="intro" id="introLayer" hidden role="dialog" aria-modal="true" aria-labelledby="introTitle">
+    <div class="intro-card">
+      <div class="intro-hd">
+        <span class="intro-title" id="introTitle">公司简介</span>
+        <button class="icon-btn" id="introClose" type="button">关闭</button>
+      </div>
+      <div class="intro-meta" id="introMeta"></div>
+      <div class="intro-body" id="introBody"></div>
+      <div class="intro-ft">
+        <span class="intro-note">仅本次预览，不写入本地数据</span>
+        <button class="icon-btn" id="introCopy" type="button">复制正文</button>
+      </div>
+    </div>
   </section>
 
   <script src="open-tab.js"></script>

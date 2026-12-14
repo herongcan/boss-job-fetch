@@ -1713,6 +1713,21 @@
       return false;
     }
 
+    // 只读公司简介：从当前页现抓，既不写 storage 也不回写 job。
+    // 侧栏弹完即弃，所以这里连缓存都不做——BOSS 同一岗位的介绍也可能变
+    if (action === 'companyIntro') {
+      const jobId = currentJobId();
+      if (!jobId) {
+        sendResponse({ ok: false, reason: 'not-detail', jobId: '' });
+        return false;
+      }
+      const parsed = typeof CompanyIntro !== 'undefined' && CompanyIntro.extract
+        ? CompanyIntro.extract(document)
+        : { ok: false, intro: '', address: '', chars: 0, source: 'none' };
+      sendResponse(Object.assign({ jobId: jobId, title: document.title || '' }, parsed));
+      return false;
+    }
+
     return false;
   });
 
