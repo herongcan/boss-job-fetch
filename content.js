@@ -686,7 +686,8 @@
         chars: detailIntro.length,
         from: 'detail',
         reason: 'home-empty',
-        viaIframe: !!home.viaIframe
+        viaIframe: !!home.viaIframe,
+        detail: base.diag + ';home=' + (home.reason || 'empty')
       }, base));
     }
 

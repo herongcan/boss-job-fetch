@@ -747,9 +747,13 @@ function renderIntro(reply) {
   let html;
   if (introText) {
     html = `<div class="jd">${formatJd(introText)}</div>`;
-    // 主页没读到、拿职位页片段顶上时要说清，别让人以为这就是完整介绍
+    // 主页没读到、拿职位页片段顶上时要说清，别让人以为这就是完整介绍；
+    // 顺带把主页那一步的失败原因带上，不然用户只能看到「截断了」却不知道卡在哪
     if (data.from === 'detail') {
-      html += '<div class="intro-empty">这段来自职位页，通常是被截断的片段。公司主页这次没读到完整正文。</div>';
+      const why = data.reason
+        ? `<div class="intro-code">公司主页没取到：${escapeHtml(String(data.reason))}${data.detail ? ' · ' + escapeHtml(String(data.detail).slice(0, 90)) : ''}</div>`
+        : '';
+      html += `<div class="intro-empty">这段来自职位页，通常是被截断的片段。公司主页这次没读到完整正文。${why}</div>`;
     }
   } else if (data.needTab) {
     html = '<div class="intro-empty">先打开任意一个 BOSS 页面。静默取数要用那个页面里的登录态和同源通道，扩展不会替你新开标签页。</div>';
@@ -765,9 +769,9 @@ function renderIntro(reply) {
   }
   $('introBody').innerHTML = html;
 
-  // 只有失败才给重试；重试仍走静默链路，不会退化成开标签页
+  // 只有失败才给重试；片段不算失败但要留一个「重试」再取一次完整版
   const retryBtn = $('introFetch');
-  retryBtn.hidden = !!introText || !!data.needTab || !!data.noScript;
+  retryBtn.hidden = !!data.needTab || !!data.noScript || (!!introText && data.from !== 'detail');
   retryBtn.disabled = false;
   retryBtn.textContent = '重试';
 

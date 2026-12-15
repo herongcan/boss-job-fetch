@@ -430,16 +430,26 @@ const PAGE_RECOMMEND_ONLY = `
 
     // 主页没读到、用职位页片段顶上：必须标出来，别让人以为这就是完整介绍
     const gotDetail = await panel.eval(`(() => {
-      renderIntro({ ok: true, intro: '我们是一家专注企业服务的公司。', chars: 15, from: 'detail', homeUrl: '' });
+      renderIntro({ ok: true, intro: '我们是一家专注企业服务的公司。', chars: 15, from: 'detail',
+        reason: 'home-empty', detail: 'links=1;via=brand;home=empty' });
       return {
         chip: document.getElementById('introMeta').textContent,
-        body: document.getElementById('introBody').textContent
+        body: document.getElementById('introBody').textContent,
+        code: (document.querySelector('#introBody .intro-code') || {}).textContent || '',
+        retryHidden: document.getElementById('introFetch').hidden
       };
     })()`);
     if (gotDetail.chip.indexOf('职位页片段') >= 0) ok('片段来源被标成「职位页片段」');
     else bad('片段没标来源', gotDetail.chip);
     if (gotDetail.body.indexOf('被截断的片段') >= 0) ok('正文下方说明它可能不完整');
     else bad('没提醒可能截断', gotDetail.body.slice(-50));
+    if (gotDetail.code.indexOf('home-empty') >= 0 && gotDetail.code.indexOf('home=empty') >= 0) {
+      ok('片段下方带出主页失败诊断：' + gotDetail.code.slice(0, 50));
+    } else {
+      bad('片段模式没有诊断信息', gotDetail.code);
+    }
+    if (!gotDetail.retryHidden) ok('片段模式保留「重试」，可以再取一次完整版');
+    else bad('片段模式没有重试入口');
 
     const afterGate = await panel.eval(`(async () => {
       const all = await chrome.storage.local.get(null);
