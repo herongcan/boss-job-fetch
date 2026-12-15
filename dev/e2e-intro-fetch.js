@@ -385,6 +385,92 @@ const challengePage = (target) => head('请稍候') + `
     if (stillSame.indexOf('intro') === -1) ok('storage 里没有出现简介相关键：' + stillSame);
     else bad('写了简介相关键', stillSame);
 
+    console.log('\n== 8. 扩展更新后旧标签页无应答：文案、诊断码、自动补注入 ==');
+    // 8.1 真机反馈的那条：reason=no-script 在映射表里缺文案时会落到「页面上没有可读的
+    // 介绍段落」，完全误导。现在必须指向「刷新 BOSS 页面」，并把原因原样留在提示里
+    const noScript = await panel.eval(`(() => {
+      renderIntro({ ok: false, reason: 'no-script', detail: 'Could not establish connection. Receiving end does not exist.' });
+      const code = document.querySelector('#introBody .intro-code');
+      return { body: document.getElementById('introBody').textContent, code: code ? code.textContent : '' };
+    })()`);
+    if (noScript.body.indexOf('刷新') >= 0 && noScript.body.indexOf('介绍段落') === -1) ok('no-script 文案指向刷新 BOSS 页，不再说「没有可读段落」');
+    else bad('no-script 文案不对', noScript.body.slice(0, 70));
+    if (noScript.code.indexOf('no-script') >= 0) ok('诊断码留在提示末尾：' + noScript.code.slice(0, 60));
+    else bad('没有诊断码', noScript.code);
+
+    // 8.2 未知状态码也要能看懂，而不是退回笼统文案
+    const httpBad = await panel.eval(`(() => {
+      renderIntro({ ok: false, reason: 'http-502' });
+      return document.getElementById('introBody').textContent;
+    })()`);
+    if (httpBad.indexOf('异常状态') >= 0 && httpBad.indexOf('502') >= 0) ok('http-502 翻成「BOSS 返回了异常状态（502）」');
+    else bad('http- 状态文案不对', httpBad.slice(0, 70));
+
+    // 8.3 补注入幂等：content.js 顶部有 __bjfContentLoaded 守卫，重复注入后取数仍正常
+    const reInject = await driver.eval(`(async () => {
+      const rep = await chrome.scripting.executeScript({ target: { tabId: ${tabId} }, files: ['company-intro.js', 'content.js'] });
+      return Array.isArray(rep) ? rep.length : -1;
+    })()`);
+    if (reInject > 0) ok('executeScript 补注入成功');
+    else bad('补注入失败', reInject);
+    const rAfter = await ask(JOB_ID);
+    if (rAfter && rAfter.ok && rAfter.from === 'home') ok('补注入后两跳取数仍然成功（监听没叠加、没坏）');
+    else bad('补注入后取数失败', JSON.stringify(rAfter));
+
+    // 8.4 安全验证 / 登录页也在 zhipin 域名下，但不能排在正常 BOSS 页前面被先问
+    const gateTab = await driver.eval(`chrome.tabs.create({ url: 'https://www.zhipin.com/web/passport/zp/verify.html?callbackUrl=x', active: false }).then((t) => t.id)`);
+    await sleep(700);
+    const order = await panel.eval(`zhipinTabs().then((list) => list.map((t) => t.url))`);
+    if (order.length >= 2 && order[order.length - 1].indexOf('verify.html') >= 0) ok('安全验证页排在最后，正常 BOSS 页先问');
+    else bad('验证页没排到最后', JSON.stringify(order));
+    if (order[0].indexOf('verify.html') === -1 && order[0].indexOf('job_detail') >= 0) ok('第一顺位仍是正常 BOSS 页');
+    else bad('第一顺位不对', order[0]);
+    await driver.eval(`chrome.tabs.remove(${gateTab})`);
+
+    // 8.5 全链路：第一次 sendMessage 像旧标签页那样抛「无接收方」→ 自动补注入 → 重试成功
+    const heal = await panel.eval(`(async () => {
+      const origSend = chrome.tabs.sendMessage.bind(chrome.tabs);
+      const origExec = chrome.scripting.executeScript.bind(chrome.scripting);
+      let failOnce = true;
+      let injects = 0;
+      chrome.tabs.sendMessage = function (id, msg, cb) {
+        if (msg && msg.action === 'introFetch' && failOnce) {
+          failOnce = false;
+          throw new Error('Could not establish connection. Receiving end does not exist.');
+        }
+        return origSend(id, msg, cb);
+      };
+      chrome.scripting.executeScript = function (opts) {
+        injects++;
+        return origExec(opts);
+      };
+      try {
+        document.getElementById('detailIntro').click();
+        const t0 = Date.now();
+        while (Date.now() - t0 < 6000) {
+          await new Promise((r) => setTimeout(r, 150));
+          if (document.getElementById('introBody').textContent.indexOf('测试科技成立于') >= 0) break;
+          if (!document.getElementById('introFetch').hidden && document.getElementById('introLayer').hidden === false
+              && document.getElementById('introBody').textContent.indexOf('诊断') >= 0) break;
+        }
+        return {
+          injects,
+          body: document.getElementById('introBody').textContent,
+          meta: document.getElementById('introMeta').textContent,
+          retryHidden: document.getElementById('introFetch').hidden
+        };
+      } finally {
+        chrome.tabs.sendMessage = origSend;
+        chrome.scripting.executeScript = origExec;
+      }
+    })()`);
+    if (heal.injects >= 1) ok('无应答后自动补注入 ' + heal.injects + ' 次，不用用户手动刷新');
+    else bad('没有自动补注入', JSON.stringify(heal));
+    if (heal.body.indexOf('测试科技成立于 2012 年') >= 0) ok('重试后拿到正文，整条链路自愈');
+    else bad('自动补注入后仍失败', heal.body.slice(0, 80));
+    if (heal.meta.indexOf('公司主页') >= 0 && heal.retryHidden) ok('自愈后来源/按钮状态与正常路径一致');
+    else bad('自愈后 UI 不对', heal.meta + ' / retryHidden=' + heal.retryHidden);
+
     panel.close();
     driver.close();
     zhipin.close();

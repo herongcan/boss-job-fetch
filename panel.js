@@ -747,7 +747,12 @@ function renderIntro(reply) {
   } else if (data.noScript) {
     html = '<div class="intro-empty">那个 BOSS 页面还没加载完扩展脚本，刷新一下它再点。</div>';
   } else {
-    html = `<div class="intro-empty">这次没取到公司介绍${introFailText(data.reason)}。</div>`;
+    // 诊断码小字留在提示末尾：用户截图就能看出卡在哪一步（no-script / empty / http-502…），
+    // 不至于只看到一句笼统的「没取到」还得远程猜
+    const code = data.reason
+      ? `<div class="intro-code">诊断：${escapeHtml(String(data.reason))}${data.detail ? ' · ' + escapeHtml(String(data.detail).slice(0, 90)) : ''}</div>`
+      : '';
+    html = `<div class="intro-empty">这次没取到公司介绍${introFailText(data.reason)}。${code}</div>`;
   }
   $('introBody').innerHTML = html;
 
@@ -764,6 +769,11 @@ function renderIntro(reply) {
 
 // 失败原因翻成人话。要能一眼看出「该去做什么」：登录、验证、重试、换条岗位
 function introFailText(reason) {
+  const raw = String(reason || '');
+  // 没有专门文案的状态码原样说清楚：http-412 这类是风控，http-5xx 是 BOSS 自己的锅
+  if (raw.indexOf('http-') === 0) {
+    return `：BOSS 返回了异常状态（${raw.slice(5)}），稍后重试或刷新 BOSS 页面`;
+  }
   const map = {
     'bad-id': '：这条记录的岗位号形态不对，可能来自旧数据',
     'no-home': '：职位页侧栏里没找到公司主页入口',
@@ -775,9 +785,11 @@ function introFailText(reason) {
     timeout: '：26 秒还没取回来，重试一次',
     closed: '：这条岗位已经关闭了',
     empty: '：公司主页这次没读到介绍段落',
-    'home-empty': '：公司主页这次没读到介绍段落'
+    'home-empty': '：公司主页这次没读到介绍段落',
+    short: '：BOSS 返回的页面内容太短，可能被风挡了',
+    'no-script': '：那个 BOSS 页面里的扩展脚本没有应答（更新扩展后旧标签页要刷新一次）'
   };
-  return map[reason] || '：页面上没有可读的介绍段落';
+  return map[raw] || '：页面上没有可读的介绍段落';
 }
 
 /**
@@ -797,15 +809,36 @@ function introMessage(tabId, jobId) {
     try {
       chrome.tabs.sendMessage(tabId, { action: 'introFetch', jobId: jobId }, (reply) => {
         if (chrome.runtime.lastError) {
-          done({ ok: false, reason: 'no-script' });
+          // 带上原始错误：最常见的是「扩展更新后旧标签页里的 content script 已断开」，
+          // 也可能是页面压根没注入（about:blank / 加载中），两者处理方式不同
+          done({ ok: false, reason: 'no-script', detail: chrome.runtime.lastError.message || '' });
           return;
         }
         done(reply || { ok: false, reason: 'network' });
       });
     } catch (error) {
-      done({ ok: false, reason: 'no-script' });
+      done({ ok: false, reason: 'no-script', detail: error && error.message ? error.message : '' });
     }
   });
+}
+
+/**
+ * 把内容脚本重新注入到某个 BOSS 标签页。
+ * 只在消息无应答时用：扩展「重新加载」之后，之前已打开的标签页里旧的 content script
+ * 已经和扩展断开，消息永远回不来——这时不该让用户自己去刷新，直接补注入再重试一次。
+ * content.js 顶部有 __bjfContentLoaded 守卫，不会重复挂监听。
+ */
+async function ensureIntroScripts(tabId) {
+  try {
+    if (!chrome.scripting || !chrome.scripting.executeScript) return false;
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId },
+      files: ['company-intro.js', 'content.js']
+    });
+    return true;
+  } catch (error) {
+    return false;
+  }
 }
 
 async function openCompanyIntro() {
@@ -818,14 +851,23 @@ async function openCompanyIntro() {
   introBusy = true;
   renderIntroLoading(job);
   try {
-    // 任意一个 BOSS 标签页都行——不再要求「当前页正好是这条岗位」
-    const tab = await zhipinTab();
-    if (!tab || tab.id === undefined) {
+    // 任意一个 BOSS 标签页都行——不再要求「当前页正好是这条岗位」。
+    // 有多个就逐个问：其中一个可能是更新前打开的旧页面，换一个活着的就能取到
+    const tabs = await zhipinTabs();
+    if (!tabs.length) {
       renderIntro({ needTab: true });
       return;
     }
-    const reply = await introMessage(tab.id, String(job.id));
-    renderIntro(reply);
+    const jobId = String(job.id);
+    let reply = null;
+    for (const tab of tabs) {
+      reply = await introMessage(tab.id, jobId);
+      if (reply && reply.reason === 'no-script') {
+        if (await ensureIntroScripts(tab.id)) reply = await introMessage(tab.id, jobId);
+      }
+      if (reply && reply.reason !== 'no-script') break;
+    }
+    renderIntro(reply || { ok: false, reason: 'no-script' });
   } finally {
     introBusy = false;
     btn.disabled = false;
@@ -960,16 +1002,28 @@ async function detectAuto() {
 }
 
 // 侧边栏是长驻页面，活动标签页会变；找有内容脚本的 BOSS 页
-async function zhipinTab() {
+async function zhipinTabs() {
   let tabs = [];
   try {
     tabs = await chrome.tabs.query({});
   } catch (error) {
-    return null;
+    return [];
   }
   const list = tabs.filter((tab) => tab && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0);
-  if (!list.length) return null;
-  return list.find((tab) => tab.active) || list.find((tab) => tab.id === (progress && progress.tabId)) || list[0];
+  // 安全验证 / 登录页虽然也是 zhipin 域名，但里面没有可用的同源取数上下文：
+  // 放最后，别的正常 BOSS 页先问
+  const isGate = (tab) => /\/web\/passport\/zp\/(?:security|verify)\.html/.test(tab.url);
+  const active = list.find((tab) => tab.active && !isGate(tab));
+  const current = list.find((tab) => tab.id === (progress && progress.tabId) && !isGate(tab));
+  const rest = list.filter((tab) => tab !== active && tab !== current && !isGate(tab));
+  const gates = list.filter(isGate);
+  // 活动页优先，其次当前补全页，其余保持原顺序；公司简介会按这个顺序逐个问
+  return [active, current].concat(rest, gates).filter(Boolean);
+}
+
+async function zhipinTab() {
+  const list = await zhipinTabs();
+  return list[0] || null;
 }
 
 // ---------------- 两击确认（替代 confirm()，避免抢焦点） ----------------

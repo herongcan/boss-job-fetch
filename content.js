@@ -4,6 +4,12 @@
 (function () {
   'use strict';
 
+  // 面板发现某个 BOSS 标签页里的脚本无应答（扩展更新后旧标签页的 content script
+  // 已断开）时，会用 chrome.scripting 把这两个脚本重新注入一次再重试。
+  // 重复注入不能让 onMessage 监听器叠加，否则一次请求回多次、采集也会记两遍。
+  if (globalThis.__bjfContentLoaded) return;
+  globalThis.__bjfContentLoaded = true;
+
   const CHANNEL = '__bzpCollector';
   const MAX_SEEN = 5000;
 
