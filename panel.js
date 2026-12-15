@@ -566,7 +566,9 @@ function formatJd(text) {
 
 // 列表里没展示的字段（行业、规模、解析后的薪资、来源、失败原因、时间戳）都在这里补齐
 function renderDetail(job) {
+  const prevId = detailJob && detailJob.id != null ? String(detailJob.id) : '';
   detailJob = job;
+  const nextId = job && job.id != null ? String(job.id) : '';
   $('detailLayer').hidden = false;
   $('detailCrumb').textContent = job.company || '岗位详情';
 
@@ -639,6 +641,9 @@ function renderDetail(job) {
   $('detailCopy').disabled = !hasJd;
   $('detailCopy').textContent = '复制 JD';
   renderFavBtn();
+  // 切换详情时，公司简介弹层若还开着，跟着换成新岗位的简介；
+  // 开着看 A 的简介、点 B 之后还挂着 A 的文字，会让人以为 B 就是这家公司
+  if (!$('introLayer').hidden && prevId !== nextId) openCompanyIntro();
 }
 
 // 收藏按钮的状态永远从 favMap 推导，不靠「上次点过」这类临时标记，
@@ -689,10 +694,14 @@ function hideDetail() {
 
 let introText = '';
 let introBusy = false;
+// 每次请求一个序号：切换岗位/关闭弹层都自增，旧的应答回来时序号对不上就丢弃，
+// 否则 A 岗位的慢请求会把 B 岗位已经显示好的简介盖回 A 的内容
+let introSeq = 0;
 // 两跳各最多 12 秒（iframe 兜底的单跳上限），这里给足余量；超过就当超时让人重试
 const INTRO_MSG_TIMEOUT = 26000;
 
 function closeIntro() {
+  introSeq += 1;
   $('introLayer').hidden = true;
   $('introMeta').innerHTML = '';
   $('introBody').innerHTML = '';
@@ -776,7 +785,8 @@ function introFailText(reason) {
   }
   const map = {
     'bad-id': '：这条记录的岗位号形态不对，可能来自旧数据',
-    'no-home': '：职位页侧栏里没找到公司主页入口',
+    'no-home': '：职位页里没找到公司主页入口',
+    'home-missing': '：公司主页地址打不开（可能首页字段已变）',
     security: '：被 BOSS 的安全验证拦了，去任意 BOSS 页面刷一次通过验证再点',
     login: '：BOSS 登录态失效了，重新登录再点',
     'rate-limit': '：请求太频繁，歇一会儿再点',
@@ -796,7 +806,7 @@ function introFailText(reason) {
  * 带超时的消息。内容脚本最坏要等两跳 iframe（各 12 秒），
  * 页面卡住时不能让面板一直转；回调式 sendMessage 才能同时拿到 lastError。
  */
-function introMessage(tabId, jobId) {
+function introMessage(tabId, jobId, company) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (value) => {
@@ -807,7 +817,7 @@ function introMessage(tabId, jobId) {
     };
     const timer = setTimeout(() => done({ ok: false, reason: 'timeout', ms: INTRO_MSG_TIMEOUT }), INTRO_MSG_TIMEOUT);
     try {
-      chrome.tabs.sendMessage(tabId, { action: 'introFetch', jobId: jobId }, (reply) => {
+      chrome.tabs.sendMessage(tabId, { action: 'introFetch', jobId: jobId, company: company || '' }, (reply) => {
         if (chrome.runtime.lastError) {
           // 带上原始错误：最常见的是「扩展更新后旧标签页里的 content script 已断开」，
           // 也可能是页面压根没注入（about:blank / 加载中），两者处理方式不同
@@ -842,10 +852,11 @@ async function ensureIntroScripts(tabId) {
 }
 
 async function openCompanyIntro() {
-  if (!detailJob || detailJob.id == null || introBusy) return;
+  if (!detailJob || detailJob.id == null) return;
+  // 切换岗位时会连续触发，旧请求不能挡住新请求：用序号抢占，旧应答到达时直接丢弃
+  const seq = ++introSeq;
   const job = Object.assign({}, detailJob);
   const btn = $('detailIntro');
-  const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = '读取中…';
   introBusy = true;
@@ -854,6 +865,7 @@ async function openCompanyIntro() {
     // 任意一个 BOSS 标签页都行——不再要求「当前页正好是这条岗位」。
     // 有多个就逐个问：其中一个可能是更新前打开的旧页面，换一个活着的就能取到
     const tabs = await zhipinTabs();
+    if (seq !== introSeq) return;
     if (!tabs.length) {
       renderIntro({ needTab: true });
       return;
@@ -861,17 +873,23 @@ async function openCompanyIntro() {
     const jobId = String(job.id);
     let reply = null;
     for (const tab of tabs) {
-      reply = await introMessage(tab.id, jobId);
+      if (seq !== introSeq) return;
+      reply = await introMessage(tab.id, jobId, job.company || '');
+      if (seq !== introSeq) return;
       if (reply && reply.reason === 'no-script') {
-        if (await ensureIntroScripts(tab.id)) reply = await introMessage(tab.id, jobId);
+        if (await ensureIntroScripts(tab.id)) reply = await introMessage(tab.id, jobId, job.company || '');
+        if (seq !== introSeq) return;
       }
       if (reply && reply.reason !== 'no-script') break;
     }
+    if (seq !== introSeq) return;
     renderIntro(reply || { ok: false, reason: 'no-script' });
   } finally {
-    introBusy = false;
-    btn.disabled = false;
-    btn.textContent = label;
+    if (seq === introSeq) {
+      introBusy = false;
+      btn.disabled = false;
+      btn.textContent = '公司简介';
+    }
   }
 }
 
@@ -1012,7 +1030,7 @@ async function zhipinTabs() {
   const list = tabs.filter((tab) => tab && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0);
   // 安全验证 / 登录页虽然也是 zhipin 域名，但里面没有可用的同源取数上下文：
   // 放最后，别的正常 BOSS 页先问
-  const isGate = (tab) => /\/web\/passport\/zp\/(?:security|verify)\.html/.test(tab.url);
+  const isGate = (tab) => /\/web\/passport\/zp\/(?:security|verify)\.html|[?&]_security_check=/.test(tab.url);
   const active = list.find((tab) => tab.active && !isGate(tab));
   const current = list.find((tab) => tab.id === (progress && progress.tabId) && !isGate(tab));
   const rest = list.filter((tab) => tab !== active && tab !== current && !isGate(tab));

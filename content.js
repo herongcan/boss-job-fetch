@@ -551,7 +551,8 @@
   async function fetchDoc(url, kind) {
     try {
       const response = await fetch(url, { credentials: 'include' });
-      if (response.status === 404) return { reason: 'closed' };
+      // 详情页 404 是「岗位没了」；公司主页 404 是「拼出来的主页地址不存在」，不能混说
+      if (response.status === 404) return { reason: kind === 'company' ? 'home-missing' : 'closed' };
       if (response.status === 403) return { reason: 'security' };
       if (response.status === 429) return { reason: 'rate-limit' };
       if (!response.ok) return { reason: 'http-' + response.status };
@@ -603,29 +604,59 @@
    *   company?:string, address?:string, homeUrl?:string, from?:'home'|'detail',
    *   reason?:string, viaIframe?:boolean, ms:number}>}
    */
-  async function readIntroJob(rawId) {
+  /**
+   * 从详情页 HTML 里抽 encryptBrandId 拼公司主页地址。
+   * 只认 BOSS 自己的加密串字符集；抽不到就返回 ''，不做任何猜测。
+   */
+  const BRAND_ID_RE = /encryptBrandId["']?\s*[:=]\s*["']([A-Za-z0-9_~=+%.-]{4,120})["']/;
+
+  function brandHomeFromDoc(doc) {
+    const html = doc && doc.documentElement ? doc.documentElement.innerHTML : '';
+    if (!html) return '';
+    const matched = html.match(BRAND_ID_RE);
+    if (!matched || !matched[1]) return '';
+    return 'https://www.zhipin.com/gongsi/' + matched[1] + '.html';
+  }
+
+  async function readIntroJob(rawId, rawCompany) {
     const started = Date.now();
     const id = String(rawId == null ? '' : rawId).trim();
+    const hintCompany = String(rawCompany == null ? '' : rawCompany).trim().slice(0, 60);
     const answer = (extra) => Object.assign({ page: 'intro', jobId: id, ms: Date.now() - started }, extra);
 
     if (!INTRO_ID_RE.test(id)) return answer({ ok: false, reason: 'bad-id' });
 
     const detail = await loadDoc(DETAIL_URL(id), 'detail');
     const parsedDetail = detail.doc && typeof CompanyIntro !== 'undefined' && CompanyIntro.extract
-      ? CompanyIntro.extract(detail.doc)
+      ? CompanyIntro.extract(detail.doc, hintCompany)
       : null;
     const detailIntro = parsedDetail && parsedDetail.intro ? parsedDetail.intro : '';
-    const homeUrl = parsedDetail && parsedDetail.homeUrl ? parsedDetail.homeUrl : '';
+    let homeUrl = parsedDetail && parsedDetail.homeUrl ? parsedDetail.homeUrl : '';
+    let homeVia = parsedDetail && parsedDetail.homeVia ? parsedDetail.homeVia : '';
+    const homeLinks = parsedDetail && typeof parsedDetail.homeLinks === 'number' ? parsedDetail.homeLinks : 0;
+
+    // 侧栏链接找不到时的第二手：BOSS 的详情页 HTML 里一般内嵌了 encryptBrandId，
+    // 公司主页地址就是 /gongsi/<encryptBrandId>.html。拼出来的 URL 若 404 会报 home-missing，
+    // 不会误当成别的页面。真机改版后侧栏可能根本没链接，这一手是主要退路。
+    if (!homeUrl && detail.doc) {
+      const brand = brandHomeFromDoc(detail.doc);
+      if (brand) {
+        homeUrl = brand;
+        homeVia = 'brand';
+      }
+    }
+
     const base = {
       company: (parsedDetail && parsedDetail.company) || '',
       address: (parsedDetail && parsedDetail.address) || '',
-      homeUrl: homeUrl
+      homeUrl: homeUrl,
+      diag: `links=${homeLinks}${homeVia ? ';via=' + homeVia : ''}`
     };
 
     if (!homeUrl) {
       // 没有主页入口：详情页上要是有正文就先给出去，说清来源；否则老实报 no-home
       if (detailIntro) return answer(Object.assign({ ok: true, intro: detailIntro, chars: detailIntro.length, from: 'detail' }, base));
-      return answer(Object.assign({ ok: false, reason: detail.reason || 'no-home' }, base));
+      return answer(Object.assign({ ok: false, reason: detail.reason || 'no-home', detail: base.diag }, base));
     }
 
     const home = await loadDoc(homeUrl, 'company');
@@ -641,6 +672,7 @@
         company: parsedHome.company || base.company,
         address: parsedHome.address || base.address,
         homeUrl: homeUrl,
+        homeVia: homeVia,
         from: 'home',
         // 任一跳被拦过就标出来：两跳各自可能走 iframe，不能只看第二跳
         viaIframe: !!(detail.viaIframe || home.viaIframe)
@@ -661,7 +693,8 @@
     return answer(Object.assign({
       ok: false,
       reason: home.reason || 'empty',
-      viaIframe: !!home.viaIframe
+      viaIframe: !!home.viaIframe,
+      detail: base.diag + ';home=' + (home.reason || 'empty')
     }, base));
   }
 
@@ -1903,7 +1936,7 @@
     // 与当前页无关：人在列表页、数据页都能点，扩展自己去取两次 HTML。
     // 异步回答，所以要 return true 让消息通道等着。
     if (action === 'introFetch') {
-      readIntroJob(message.jobId).then((reply) => sendResponse(reply)).catch((error) => {
+      readIntroJob(message.jobId, message.company).then((reply) => sendResponse(reply)).catch((error) => {
         gwarn('公司简介回捞失败', error && error.message ? error.message : String(error));
         sendResponse({ ok: false, page: 'intro', jobId: String(message.jobId || ''), reason: 'network', ms: 0 });
       });

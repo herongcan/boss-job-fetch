@@ -262,6 +262,22 @@ const PAGE_RECOMMEND_ONLY = `
     if (linkBad === '') ok('只有「推荐公司」的链接时不返回（不会抓成别人家）');
     else bad('把推荐公司当成了本条岗位的公司', linkBad);
 
+    // 真机 no-home 的退路：侧栏容器里没有链接时，全文档按「链接文字是否属于本公司」找，
+    // 加密串里的 ~ 也得放行；推荐区块仍要跳过
+    const linkFallback = await page.eval(`(() => {
+      document.body.innerHTML = \`
+        <div class="recommend-company"><a href="/gongsi/other.html">推荐公司</a></div>
+        <div class="company-foot">
+          <a href="/gongsi/right~1.html?ka=x">深圳某某科技有限公司</a>
+        </div>\`;
+      const got = CompanyIntro.extract(document, '深圳某某科技有限公司');
+      return { url: got.homeUrl, via: got.homeVia, links: got.homeLinks };
+    })()`);
+    if (linkFallback.url === 'https://www.zhipin.com/gongsi/right~1.html') ok('没有侧栏容器时按公司名找到主页链接（并放行 ~）：' + linkFallback.url);
+    else bad('兜底没找到主页链接', JSON.stringify(linkFallback));
+    if (linkFallback.via === 'score') ok('via = score 标明走的是兜底打分');
+    else bad('via 不对', linkFallback.via);
+
     console.log('\n== 4. 面板：点按钮弹窗 + 不写本地 ==');
     const panel = await Cdp.openPage(`chrome-extension://${EXT}/panel.html`);
     await sleep(1500);

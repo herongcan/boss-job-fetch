@@ -52,14 +52,24 @@
   ];
   const NOISE_RE = /^(查看更多|展开|收起|更多|详情|公司介绍|公司简介)$/;
 
-  // 公司主页链接：只在岗位侧栏的公司卡片里找。裸的 a[href*="/gongsi/"]
-  // 会命中「相似公司 / 推荐公司」，点开抓到的就是别人家的介绍
+  // 公司主页链接：优先在岗位侧栏的公司卡片里找。裸的 a[href*="/gongsi/"]
+  // 会命中「相似公司 / 推荐公司」，点开抓到的就是别人家的介绍。
+  // 但 BOSS 改版后真实详情页的侧栏未必还有这个链接（真机报 no-home），
+  // 所以还要有兜底：全文档扫 /gongsi/，按「链接文字/卡片是否属于当前公司」打分，
+  // 并排掉推荐区块——宁可返回空，也不能抓成别人家。
   const HOME_SELECTORS = [
     '.sider-company a[href*="/gongsi/"]',
     '.company-info a[href*="/gongsi/"]',
-    '.company-info-box a[href*="/gongsi/"]'
+    '.company-info-box a[href*="/gongsi/"]',
+    '[class*="company-card"] a[href*="/gongsi/"]',
+    '[class*="sider"] a[href*="/gongsi/"]'
   ];
-  const HOME_PATH_RE = /^\/gongsi\/[A-Za-z0-9_-]+\.html$/;
+  // BOSS 的加密 id 会带 ~ = 等字符（旧正则只放行字母数字下划线连字符，
+  // 形如 /gongsi/xxx~~.html 的链接会被直接拒掉，于是整条链路报 no-home）
+  const HOME_PATH_RE = /^\/gongsi\/[^/?#]+$/;
+  // 「推荐公司 / 相似公司」这类区块里的链接不是本岗位的公司
+  const NOISE_AREA_RE = /recommend|similar|related|guess|like|hot-company|company-list|brand-list/i;
+  const HOME_WORD_RE = /公司主页|查看主页|主页|company-home/i;
 
   // 公司主页顶上就是「行业：互联网 规模：20-99人」这类档案行，
   // 按标题定位时会一起被兜进正文，读起来像正文开头突然报户口
@@ -217,15 +227,36 @@
     return lines.join('\n').slice(0, MAX_LEN);
   }
 
-  /**
-   * 岗位页侧栏公司卡片里的公司主页链接。
-   * 只认 /gongsi/<id>.html 这一种路径，query 和 hash 一律丢掉——
-   * 那些是 BOSS 的来源跟踪参数，带进新标签页没有意义
-   * @param {Document} doc
-   * @returns {string} 绝对 URL，找不到或形态不合法返回 ''
-   */
-  function extractHomeUrl(doc) {
-    if (!doc || typeof doc.querySelectorAll !== 'function') return '';
+  function cleanText(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, '');
+  }
+
+  /** 链接所在的祖先区块是不是「推荐/相似公司」 */
+  function isNoiseLink(el) {
+    let node = el;
+    for (let i = 0; i < 6 && node && node.nodeType === 1; i++) {
+      const cls = typeof node.className === 'string' ? node.className : '';
+      if (cls && NOISE_AREA_RE.test(cls)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function normalizeHomeHref(href) {
+    if (!href) return '';
+    let url;
+    try {
+      url = new URL(href, 'https://www.zhipin.com/');
+    } catch (error) {
+      return '';
+    }
+    if (url.hostname !== 'www.zhipin.com') return '';
+    if (!HOME_PATH_RE.test(url.pathname)) return '';
+    return url.origin + url.pathname;
+  }
+
+  /** 侧栏容器里的第一跳命中：这是最可信的路径 */
+  function homeFromSelectors(doc) {
     for (const selector of HOME_SELECTORS) {
       let list;
       try {
@@ -234,20 +265,93 @@
         continue;
       }
       for (const el of list || []) {
-        const href = el && typeof el.getAttribute === 'function' ? el.getAttribute('href') || '' : '';
-        if (!href) continue;
-        let url;
-        try {
-          url = new URL(href, 'https://www.zhipin.com/');
-        } catch (error) {
-          continue;
-        }
-        if (url.hostname !== 'www.zhipin.com') continue;
-        if (!HOME_PATH_RE.test(url.pathname)) continue;
-        return url.origin + url.pathname;
+        const url = normalizeHomeHref(el && typeof el.getAttribute === 'function' ? el.getAttribute('href') || '' : '');
+        if (url) return url;
       }
     }
     return '';
+  }
+
+  /**
+   * 兜底：全文档找 /gongsi/ 链接并按归属打分。
+   * 真机详情页改版后侧栏可能已经没有 a[href*="/gongsi/"] 了（或者容器类名变了），
+   * 但入口通常还在某处以链接/按钮形式存在。打分维度：
+   *   - 链接文字或 aria-label 含公司名（最硬）
+   *   - 文字是「公司主页」之类
+   *   - 链接所在卡片里就是本公司名（.company-name / 文本包含）
+   *   - 最近祖先类名带 company/sider
+   * 推荐/相似公司区块直接跳过。
+   */
+  function homeByScore(doc, company) {
+    const want = cleanText(company);
+    let list;
+    try {
+      list = doc.querySelectorAll('a[href*="/gongsi/"]');
+    } catch (error) {
+      return { url: '', seen: 0 };
+    }
+    let best = '';
+    let bestScore = -1;
+    let seen = 0;
+    for (const el of list || []) {
+      const url = normalizeHomeHref(el.getAttribute('href') || '');
+      if (!url) continue;
+      seen += 1;
+      if (isNoiseLink(el)) continue;
+      const own = cleanText(el.textContent || '');
+      const title = cleanText(el.getAttribute('title') || el.getAttribute('aria-label') || '');
+      const card = cleanText(el.textContent || '');
+      let score = 0;
+      if (want && (own.indexOf(want) !== -1 || title.indexOf(want) !== -1)) score += 4;
+      if (HOME_WORD_RE.test(own) || HOME_WORD_RE.test(title)) score += 2;
+      if (want && card.indexOf(want) !== -1) score += 2;
+      if (el.querySelector && el.querySelector('.company-name, [class*="company-name"], [class*="brand-name"]')) score += 2;
+      else if (own && own.length <= 40) score += 1;
+      let node = el.parentElement;
+      for (let i = 0; i < 4 && node; i++) {
+        const cls = typeof node.className === 'string' ? node.className : '';
+        if (cls && /company|sider|brand/i.test(cls)) {
+          score += 1;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = url;
+      }
+    }
+    return { url: best, seen: seen };
+  }
+
+  /**
+   * 岗位页侧栏公司卡片里的公司主页链接。
+   * 先走侧栏容器，找不到再全文档打分兜底；推荐公司区块永远不取。
+   * @param {Document} doc
+   * @param {string} [company] 当前岗位的公司名，用来确认链接归属
+   * @returns {string} 绝对 URL，找不到或形态不合法返回 ''
+   */
+  function extractHomeUrl(doc, company) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return '';
+    const direct = homeFromSelectors(doc);
+    if (direct) return direct;
+    return homeByScore(doc, company).url;
+  }
+
+  /** 带诊断信息的版本：面板失败时要告诉用户「页面上到底有没有主页链接」 */
+  function extractHomeInfo(doc, company) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return { url: '', via: '', links: 0 };
+    const direct = homeFromSelectors(doc);
+    if (direct) return { url: direct, via: 'sider', links: 1 };
+    const scored = homeByScore(doc, company);
+    if (scored.url) return { url: scored.url, via: 'score', links: scored.seen };
+    let links = 0;
+    try {
+      links = doc.querySelectorAll('a[href*="/gongsi/"]').length;
+    } catch (error) {
+      links = 0;
+    }
+    return { url: '', via: '', links: links };
   }
 
   /**
@@ -255,8 +359,11 @@
    * @returns {{ok:boolean, intro:string, address:string, chars:number, source:string}}
    *   source: 'title' 靠标题定位 / 'block' 靠最长段落兜底 / 'none' 没找到
    */
-  function extract(doc) {
-    const empty = { ok: false, intro: '', address: '', company: '', chars: 0, source: 'none', homeUrl: '' };
+  function extract(doc, hintCompany) {
+    const empty = {
+      ok: false, intro: '', address: '', company: '', chars: 0, source: 'none',
+      homeUrl: '', homeVia: '', homeLinks: 0
+    };
     if (!doc || typeof doc.querySelectorAll !== 'function') return empty;
 
     const scopes = pick(doc, SCOPE_SELECTORS, 12);
@@ -280,7 +387,8 @@
 
     const cleaned = cleanIntro(intro);
     const address = findAddress(pools);
-    const company = findCompany(doc, scopes.length ? scopes : [doc.body || doc]);
+    const company = findCompany(doc, scopes.length ? scopes : [doc.body || doc]) || String(hintCompany || '').trim();
+    const home = extractHomeInfo(doc, company);
     return {
       ok: !!cleaned || !!address,
       intro: cleaned,
@@ -288,13 +396,16 @@
       company: company,
       chars: cleaned.length,
       source: cleaned ? source : 'none',
-      homeUrl: extractHomeUrl(doc)
+      homeUrl: home.url,
+      homeVia: home.via,
+      homeLinks: home.links
     };
   }
 
   return {
     extract: extract,
     extractHomeUrl: extractHomeUrl,
+    extractHomeInfo: extractHomeInfo,
     _normalize: normalize,
     _cleanIntro: cleanIntro,
     _HEAD_RE: HEAD_RE

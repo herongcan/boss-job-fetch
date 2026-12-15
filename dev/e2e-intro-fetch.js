@@ -24,6 +24,9 @@ const SEC_ID = 'introSec1';      // 第一跳被风控：fetch 拿挑战页，if
 const NOHOME_ID = 'introNoHome1'; // 详情页没有公司主页入口
 const EMPTY_ID = 'introEmpty1';  // 公司主页没有介绍段落
 const OTHER_ID = 'otherJob1';    // 当前页停在这条上，和上面几条都不是同一条
+const TILDE_ID = 'introTilde1';  // 主页链接带 BOSS 加密串里的 ~ =
+const BRAND_ID = 'introBrand1';  // 侧栏没链接，只有内嵌的 encryptBrandId
+const BRAND_ENC = 'BR~abc=1';
 
 let fails = 0;
 const ok = (m) => console.log('  PASS ' + m);
@@ -126,6 +129,7 @@ const detailPage = (opts) => head('Java 后端开发工程师 - BOSS直聘') + `
     </div>
   </div>
   <div class="job-list"><a href="/job_detail/${OTHER_ID}.html">其它岗位</a></div>
+  ${opts.brandId ? `<script>window.__INITIAL_STATE__ = {"brand":{"encryptBrandId":${JSON.stringify(opts.brandId)},"brandName":"测试科技有限公司"}};</script>` : ''}
 </body></html>`;
 
 // 公司主页：档案行 + 「公司介绍」标题 + 正文（档案行和标题同容器，最容易混进正文）
@@ -204,6 +208,14 @@ const challengePage = (target) => head('请稍候') + `
         if (pn === `/job_detail/${EMPTY_ID}.html`) {
           hits.detail++;
           return await fulfill(detailPage({ homeHref: '/gongsi/co2.html' }));
+        }
+        if (pn === `/job_detail/${TILDE_ID}.html`) {
+          hits.detail++;
+          return await fulfill(detailPage({ homeHref: '/gongsi/co3~abc=1.html?ka=job' }));
+        }
+        if (pn === `/job_detail/${BRAND_ID}.html`) {
+          hits.detail++;
+          return await fulfill(detailPage({ brandId: BRAND_ENC }));
         }
         if (pn === `/job_detail/${SEC_ID}.html`) {
           hits.secDetail++;
@@ -298,6 +310,28 @@ const challengePage = (target) => head('请稍候') + `
     else bad('失败原因不对', JSON.stringify(r3));
     if (!r3.intro) ok('没有硬凑一段出来');
     else bad('居然有正文', r3.intro);
+
+    console.log('\n== 3b. 真机 no-home 的两条退路：加密串链接 / encryptBrandId 拼主页 ==');
+    // 3b.1 BOSS 的加密 id 带 ~ =，旧正则只放行 [A-Za-z0-9_-]，链接会被直接拒掉
+    const rt = await ask(TILDE_ID);
+    if (rt && rt.ok && rt.from === 'home') ok('链接带 ~ = 也能取到公司主页正文');
+    else bad('加密串链接没走通', JSON.stringify(rt));
+    if (rt.homeUrl === 'https://www.zhipin.com/gongsi/co3~abc=1.html') ok('主页地址保留加密串字符：' + rt.homeUrl);
+    else bad('主页地址被改坏', rt.homeUrl);
+
+    // 3b.2 侧栏连链接都没有时，用页面里内嵌的 encryptBrandId 拼主页地址
+    const rb = await ask(BRAND_ID);
+    if (rb && rb.ok && rb.from === 'home') ok('没有 /gongsi/ 链接时用 encryptBrandId 拼主页取到正文');
+    else bad('encryptBrandId 退路失败', JSON.stringify(rb));
+    if (rb.homeUrl === 'https://www.zhipin.com/gongsi/' + BRAND_ENC + '.html') ok('拼出的主页地址正确：' + rb.homeUrl);
+    else bad('拼出的地址不对', rb.homeUrl);
+    if (rb.homeVia === 'brand') ok('homeVia = brand（标明来源是拼出来的）');
+    else bad('没标 homeVia', rb.homeVia);
+
+    // 3b.3 两条退路都没有时仍然老实报 no-home，并带回诊断信息
+    const r3n = await ask(NOHOME_ID);
+    if (r3n.detail && /links=0/.test(r3n.detail)) ok('no-home 时带回诊断：' + r3n.detail);
+    else bad('no-home 没有诊断信息', JSON.stringify(r3n));
 
     console.log('\n== 4. 公司主页没有介绍段落：报 empty ==');
     const r4 = await ask(EMPTY_ID);
@@ -421,9 +455,10 @@ const challengePage = (target) => head('请稍候') + `
     const gateTab = await driver.eval(`chrome.tabs.create({ url: 'https://www.zhipin.com/web/passport/zp/verify.html?callbackUrl=x', active: false }).then((t) => t.id)`);
     await sleep(700);
     const order = await panel.eval(`zhipinTabs().then((list) => list.map((t) => t.url))`);
-    if (order.length >= 2 && order[order.length - 1].indexOf('verify.html') >= 0) ok('安全验证页排在最后，正常 BOSS 页先问');
+    const isGateUrl = (u) => u.indexOf('verify.html') >= 0 || u.indexOf('_security_check=') >= 0;
+    if (order.length >= 2 && isGateUrl(order[order.length - 1])) ok('安全验证页排在最后，正常 BOSS 页先问');
     else bad('验证页没排到最后', JSON.stringify(order));
-    if (order[0].indexOf('verify.html') === -1 && order[0].indexOf('job_detail') >= 0) ok('第一顺位仍是正常 BOSS 页');
+    if (!isGateUrl(order[0]) && order[0].indexOf('job_detail') >= 0) ok('第一顺位仍是正常 BOSS 页');
     else bad('第一顺位不对', order[0]);
     await driver.eval(`chrome.tabs.remove(${gateTab})`);
 
@@ -470,6 +505,83 @@ const challengePage = (target) => head('请稍候') + `
     else bad('自动补注入后仍失败', heal.body.slice(0, 80));
     if (heal.meta.indexOf('公司主页') >= 0 && heal.retryHidden) ok('自愈后来源/按钮状态与正常路径一致');
     else bad('自愈后 UI 不对', heal.meta + ' / retryHidden=' + heal.retryHidden);
+
+    console.log('\n== 9. 切换详情：开着的公司简介跟着刷新，旧应答不覆盖新岗位 ==');
+    // 弹层正停在 JOB（测试科技有限公司）上，切到另一条岗位应立刻换成新岗位的标题与结果
+    const switched = await panel.eval(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      // 把 introFetch 的人为延迟 400ms，才看得到「正在读取」那个瞬间
+      const origSend = chrome.tabs.sendMessage.bind(chrome.tabs);
+      chrome.tabs.sendMessage = function (id, msg, cb) {
+        if (msg && msg.action === 'introFetch') return setTimeout(() => origSend(id, msg, cb), 400);
+        return origSend(id, msg, cb);
+      };
+      try {
+        await chrome.storage.local.set({ detailJob: { job: {
+          id: ${JSON.stringify(NOHOME_ID)}, title: '前端开发工程师', company: '另一家科技有限公司',
+          salary: '20-30K', salaryStatus: 'ok', location: '深圳', industry: '互联网', scale: '20-99人'
+        } } });
+        await wait(150);
+        const during = {
+          title: document.getElementById('introTitle').textContent,
+          visible: !document.getElementById('introLayer').hidden,
+          loading: document.getElementById('introBody').textContent
+        };
+        const t0 = Date.now();
+        while (Date.now() - t0 < 6000) {
+          await wait(150);
+          if (document.getElementById('introBody').textContent.indexOf('诊断') >= 0) break;
+        }
+        return {
+          during,
+          title: document.getElementById('introTitle').textContent,
+          body: document.getElementById('introBody').textContent,
+          visible: !document.getElementById('introLayer').hidden
+        };
+      } finally {
+        chrome.tabs.sendMessage = origSend;
+      }
+    })()`);
+    if (switched.visible) ok('切换详情时弹层保持打开');
+    else bad('切换详情后弹层被关掉了');
+    if (switched.title.indexOf('另一家科技有限公司') >= 0) ok('标题立刻换成新岗位公司名：' + switched.title);
+    else bad('标题还停在旧公司', switched.title);
+    if (switched.during.loading.indexOf('正在') >= 0) ok('切换瞬间进入「正在读取」状态，不是旧公司正文挂在那');
+    else bad('切换时没有刷新态', switched.during.loading.slice(0, 50));
+    if (switched.body.indexOf('测试科技成立于 2012 年') === -1) ok('旧岗位的公司正文已被清掉');
+    else bad('还挂着旧岗位的正文');
+    if (switched.body.indexOf('诊断') >= 0 && switched.body.indexOf('no-home') >= 0) ok('新岗位的结果按新 id 取回来了（no-home）');
+    else bad('新岗位没重新请求', switched.body.slice(0, 60));
+
+    // 旧请求晚到的保护：A 的慢应答在切到 B 之后才回来，不能把 B 的弹层盖回 A
+    const stale = await panel.eval(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      await chrome.storage.local.set({ detailJob: { job: {
+        id: ${JSON.stringify(JOB_ID)}, title: 'Java 后端开发工程师', company: '测试科技有限公司',
+        salary: '30-45K', salaryStatus: 'ok', location: '深圳', industry: '互联网', scale: '1000-9999人'
+      } } });
+      await wait(200);
+      // 刚切过去（取数中）立刻又切到另一条，序列号应作废前一次请求
+      await chrome.storage.local.set({ detailJob: { job: {
+        id: ${JSON.stringify(EMPTY_ID)}, title: '测试工程师', company: '第三家公司',
+        salary: '15-20K', salaryStatus: 'ok', location: '深圳', industry: '互联网', scale: '20-99人'
+      } } });
+      const t0 = Date.now();
+      while (Date.now() - t0 < 7000) {
+        await wait(150);
+        if (document.getElementById('introBody').textContent.indexOf('诊断') >= 0) break;
+      }
+      // 再多等一会儿，看有没有晚到的旧应答把内容盖掉
+      await wait(900);
+      return {
+        title: document.getElementById('introTitle').textContent,
+        body: document.getElementById('introBody').textContent
+      };
+    })()`);
+    if (stale.title.indexOf('第三家公司') >= 0) ok('连切两次后标题是最后一次的岗位：' + stale.title);
+    else bad('标题被旧请求覆盖', stale.title);
+    if (stale.body.indexOf('测试科技成立于 2012 年') === -1) ok('旧岗位晚到的正文没有覆盖新岗位结果');
+    else bad('旧应答覆盖了新岗位的简介', stale.body.slice(0, 60));
 
     panel.close();
     driver.close();
