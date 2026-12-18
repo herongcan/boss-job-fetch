@@ -13,6 +13,21 @@
   const CHANNEL = '__bzpCollector';
   const MAX_SEEN = 5000;
 
+  // 边刷边存：默认开启。关掉后浏览 BOSS 列表/搜索页采到的岗位直接丢弃、不入库；
+  // 手动提取与补全 JD 是明确动作，不受这个开关影响。
+  // 读 storage 而不是 localStorage：设置存在 storage，面板改了这里能实时跟着变，不用刷页面。
+  let autoSave = true;
+  try {
+    chrome.storage.local.get('autoSave', (cfg) => {
+      if (cfg && cfg.autoSave === false) autoSave = false;
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes.autoSave) autoSave = changes.autoSave.newValue !== false;
+    });
+  } catch (error) {
+    // 读不到设置就按默认开
+  }
+
   // ---- 沟通行为日志 ----
   // 单独包一层的原因：① 统一前缀，控制台里按「BOSS助手」一筛就是全部沟通链路；
   // ② 有些站点会重写 console，直接调用一旦抛错会把主流程带崩，这里吞掉异常。
@@ -154,6 +169,8 @@
 
   function forward(jobs, source) {
     if (!Array.isArray(jobs) || jobs.length === 0) return;
+    // 关掉边刷边存时不记 seen、不发消息：之后重新打开，这批岗位还能正常入库
+    if (source !== 'manual' && !autoSave) return;
 
     const fresh = [];
     for (const job of jobs) {

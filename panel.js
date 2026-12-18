@@ -1177,6 +1177,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   detectAuto();
   logWindowDiag();
 
+  // 边刷边存：默认开。关掉后浏览 BOSS 列表不再自动入库，手动提取/补全仍会入库
+  const saveConfig = await chrome.storage.local.get('autoSave');
+  $('autoSave').checked = !(saveConfig && saveConfig.autoSave === false);
+  $('autoSave').addEventListener('change', async (event) => {
+    await chrome.storage.local.set({ autoSave: event.target.checked });
+    log(event.target.checked
+      ? '已开启边刷边存：浏览 BOSS 职位会自动存入数据页'
+      : '已关闭边刷边存：浏览 BOSS 不再自动入库（手动提取和补全仍会入库）');
+  });
+
   const config = await chrome.storage.local.get('autoDetail');
   $('autoDetail').checked = !!(config && config.autoDetail);
   $('autoDetail').addEventListener('change', async (event) => {
