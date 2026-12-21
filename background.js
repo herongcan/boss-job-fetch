@@ -97,7 +97,7 @@ function summaryLine(task) {
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
-importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js', 'validate-plan.js');
+importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js', 'validate-plan.js', 'collector-tab.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -416,29 +416,14 @@ async function autoPurgeIfEnabled() {
   }
 }
 
-// 找一个能跑内容脚本的 BOSS 标签页：优先当前活动页，其次上次跑任务的页，最后取最近访问的
-async function pickCollectorTab() {
-  let tabs = [];
-  try {
-    tabs = await chrome.tabs.query({});
-  } catch (error) {
-    return null;
-  }
-  // 没有 tabs 权限时，只有 host_permissions 命中的站点才读得到 url，正好用来筛 BOSS 页
-  const candidates = tabs.filter(
-    (tab) => tab && tab.id != null && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0
-  );
-  if (candidates.length === 0) return null;
-
-  const stored = await chrome.storage.local.get(PROGRESS_KEY);
-  const runningTabId = stored[PROGRESS_KEY] && stored[PROGRESS_KEY].tabId;
-  const same = candidates.find((tab) => tab.id === runningTabId);
-  if (same) return same;
-
-  const active = candidates.find((tab) => tab.active);
-  if (active) return active;
-
-  return candidates.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+// 把任务交给任意一个活着的 BOSS 标签页：跳过安全验证页、逐个尝试，
+// 旧标签页内容脚本失联就补注入再试（细节与排序见 collector-tab.js）。
+async function sendToCollector(message) {
+  const stored = await chrome.storage.local.get([PROGRESS_KEY, VALIDATE_KEY]);
+  const lastIds = [];
+  if (stored[PROGRESS_KEY] && stored[PROGRESS_KEY].tabId != null) lastIds.push(stored[PROGRESS_KEY].tabId);
+  if (stored[VALIDATE_KEY] && stored[VALIDATE_KEY].tabId != null) lastIds.push(stored[VALIDATE_KEY].tabId);
+  return CollectorTab.send(chrome, message, { lastIds: lastIds });
 }
 
 /* ---------------- 批量 AI 打分队列 ---------------- */
@@ -754,19 +739,13 @@ async function handle(message, sender) {
       return { success: false, started: false, reason: '已有补全任务在进行中' };
     }
 
-    const tab = await pickCollectorTab();
-    if (!tab) return { success: false, started: false, reason: '没有可用的 BOSS 页面' };
-
-    let reply = null;
-    try {
-      reply = await chrome.tabs.sendMessage(tab.id, { action: 'backfill', tasks: tasks.tasks });
-    } catch (error) {
-      return { success: false, started: false, reason: '页面未就绪，请刷新 BOSS 页面' };
-    }
+    const sent = await sendToCollector({ action: 'backfill', tasks: tasks.tasks });
+    if (sent.error) return { success: false, started: false, reason: sent.error };
+    const reply = sent.reply;
     if (!reply || !reply.started) {
       return { success: false, started: false, reason: (reply && reply.reason) || '未能启动' };
     }
-    return { success: true, started: true, total: tasks.tasks.length, remaining: tasks.remaining, tabId: tab.id };
+    return { success: true, started: true, total: tasks.tasks.length, remaining: tasks.remaining, tabId: sent.tab.id };
   }
 
   // 数据页下发「校验下架」：任务规划用 ValidatePlan，和按钮上的「待查 N 条」同一套判定
@@ -787,9 +766,6 @@ async function handle(message, sender) {
       return { success: false, started: false, reason: '校验任务已经在跑' };
     }
 
-    const tab = await pickCollectorTab();
-    if (!tab) return { success: false, started: false, reason: '没有可用的 BOSS 页面（先打开一个 BOSS 标签页）' };
-
     // 先落 running 再发消息：内容脚本的第一条进度可能比 sendMessage 回执还早到
     const initial = {
       status: 'running',
@@ -801,23 +777,22 @@ async function handle(message, sender) {
       reasons: {},
       aborted: '',
       startedAt: Date.now(),
-      updatedAt: Date.now(),
-      tabId: tab.id
+      updatedAt: Date.now()
     };
     await chrome.storage.local.set({ [VALIDATE_KEY]: initial });
 
-    let reply = null;
-    try {
-      reply = await chrome.tabs.sendMessage(tab.id, { action: 'validate', tasks: plan.tasks });
-    } catch (error) {
+    const sent = await sendToCollector({ action: 'validate', tasks: plan.tasks });
+    if (sent.error) {
       await chrome.storage.local.remove(VALIDATE_KEY);
-      return { success: false, started: false, reason: '页面未就绪，请刷新 BOSS 页面' };
+      return { success: false, started: false, reason: sent.error };
     }
+    const reply = sent.reply;
     if (!reply || !reply.started) {
       await chrome.storage.local.remove(VALIDATE_KEY);
       return { success: false, started: false, reason: (reply && reply.reason) || '未能启动' };
     }
-    return { success: true, started: true, total: plan.tasks.length, remaining: plan.remaining, tabId: tab.id };
+    // 进度里的 tabId 由内容脚本第一次上报时按 sender.tab.id 记下，这里不覆盖已有进度
+    return { success: true, started: true, total: plan.tasks.length, remaining: plan.remaining, tabId: sent.tab.id };
   }
 
   // 内容脚本上报校验进度：进度写 validateTask，同时把攒下来的结果落到 jobs
