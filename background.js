@@ -751,7 +751,7 @@ async function handle(message, sender) {
   // 数据页下发「校验下架」：任务规划用 ValidatePlan，和按钮上的「待查 N 条」同一套判定
   if (action === 'startValidate') {
     const jobs = await readJobs();
-    const plan = ValidatePlan.buildTasks(jobs, ValidatePlan.BATCH);
+    const plan = ValidatePlan.buildTasks(jobs);
     if (plan.tasks.length === 0) {
       return { success: true, started: false, reason: '没有需要校验的记录（都确认在招或已标下架）', remaining: 0 };
     }

@@ -3,7 +3,7 @@
  * dev/test-validate-plan.js — 「校验下架」任务规划单测
  *
  * 覆盖：哪些记录要查（跳过已标下架 / 7 天内确认在招）、排序（从没查过的优先、旧的优先）、
- * 每批上限 50、remaining 计数与按钮上的待查数一致。
+ * 默认一次下发全部待查、自定义上限仍生效、remaining 计数与按钮上的待查数一致。
  *
  * 跑法：node dev/test-validate-plan.js
  */
@@ -72,17 +72,17 @@ console.log('\n== 3. 待查计数与规划一致 ==');
   eq('pendingCount 非数组', VP.pendingCount(null, NOW), 0);
 }
 
-console.log('\n== 4. 每批上限 50 ==');
+console.log('\n== 4. 默认一次下发全部待查 ==');
 {
   const jobs = [];
   for (let i = 0; i < 120; i++) jobs.push(job(i));
   const plan = VP.buildTasks(jobs, undefined, NOW);
-  eq('一批最多 50 条', plan.tasks.length, 50);
-  eq('剩余 120 条', plan.remaining, 120);
+  eq('默认下发全部 120 条', plan.tasks.length, 120);
+  eq('remaining 120 条', plan.remaining, 120);
   const small = VP.buildTasks(jobs, 7, NOW);
-  eq('自定义上限 7 条', small.tasks.length, 7);
+  eq('自定义上限 7 条仍生效', small.tasks.length, 7);
   eq('remaining 仍是总数', small.remaining, 120);
-  eq('BATCH 常量', VP.BATCH, 50);
+  eq('BATCH 常量 = Infinity', VP.BATCH, Infinity);
   eq('FRESH_MS 常量 = 7 天', VP.FRESH_MS, 7 * 24 * 60 * 60 * 1000);
 }
 

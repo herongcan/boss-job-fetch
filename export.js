@@ -2358,7 +2358,7 @@ document.addEventListener('DOMContentLoaded', () => {
       toast('无法开始校验：' + ((result && (result.reason || result.error)) || '后台无响应'));
       return;
     }
-    toast(`开始校验 ${result.total} 条` + (result.remaining > result.total ? `（共 ${result.remaining} 条待查，本批 ${result.total} 条）` : ''));
+    toast(`开始校验 ${result.total} 条`);
   });
 
   // 清理已下架：删的只是校验确认过 closedAt 的记录，二次确认防误点

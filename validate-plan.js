@@ -7,8 +7,9 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   // 已确认在招的记录 7 天内不再复查：越新的岗位越可能还在，反复查它既慢又招风控
   const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
-  // 一次最多 50 条：0.7–1.5 秒一条，一批大约 1–2 分钟，中途被拦也损失不大
-  const BATCH = 50;
+  // 一次下发全部待查记录：不再按 50 条分批，点一次就把所有需要复查的岗位都查完。
+  // 单条节奏、冷却与熔断仍在内容脚本里（遇到连续风控会自动中断，已下的结论照常回写）。
+  const BATCH = Infinity;
 
   /**
    * 这条记录还需不需要校验。
@@ -44,7 +45,7 @@
    * 生成一批校验任务。
    *
    * @param {object[]} jobs 全部岗位
-   * @param {number} [limit] 本次最多下发多少条，默认 BATCH
+   * @param {number} [limit] 本次最多下发多少条，不传则全部下发
    * @param {number} [now] 当前时间戳（毫秒）
    * @returns {{remaining:number, tasks:Array<{id:string, title:string}>}}
    */
