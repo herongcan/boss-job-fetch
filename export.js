@@ -131,6 +131,8 @@ let industryPicked = new Set();
 let industryActive = '';
 // '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
 let favFilter = '';
+// 沟通状态：'' = 全部 / 'yes' = 已沟通（greeted 里有记录，含待核对）/ 'no' = 未沟通
+let contactFilter = '';
 // 已下架：'' = 隐藏（默认，校验标记为下架的不占列表）/ 'only' = 只看已下架 / 'all' = 全部
 let offlineFilter = '';
 const filtered = [];
@@ -260,6 +262,8 @@ function applyFilters() {
     if (!matchesIndustry(job)) continue;
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
     if (favFilter && !isFaved(job.id)) continue;
+    if (contactFilter === 'yes' && !greetState(job.id)) continue;
+    if (contactFilter === 'no' && greetState(job.id)) continue;
     // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
     if (offlineFilter === '' && job.closedAt) continue;
     if (offlineFilter === 'only' && !job.closedAt) continue;
@@ -303,12 +307,14 @@ function filterLabel() {
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
+  if (contactFilter === 'yes') bits.push('已沟通');
+  if (contactFilter === 'no') bits.push('未沟通');
   if (offlineFilter === 'only') bits.push('只看已下架');
   return bits.join(' · ');
 }
 
 function filterActive() {
-  return !!(areaFilter.size || industryPicked.size || searchTerm || scoreFilter || favFilter || offlineFilter === 'only');
+  return !!(areaFilter.size || industryPicked.size || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
 }
 
 function areaButtonText() {
@@ -1456,6 +1462,26 @@ function renderFavOption() {
   }
 }
 
+// 沟通状态同理：带条数，某一类为 0 时禁用，避免选了只看到空列表还以为数据丢了
+function renderContactOption() {
+  const select = $('filterContact');
+  if (!select || select.options.length < 3) return;
+  let done = 0;
+  for (const job of jobs) {
+    if (greetState(job.id)) done++;
+  }
+  const todo = jobs.length - done;
+  select.options[1].textContent = `已沟通（${done}）`;
+  select.options[1].disabled = done === 0;
+  select.options[2].textContent = `未沟通（${todo}）`;
+  select.options[2].disabled = todo === 0;
+  const stillValid = (contactFilter === 'yes' && done > 0) || (contactFilter === 'no' && todo > 0);
+  if (contactFilter && !stillValid) {
+    contactFilter = '';
+    select.value = '';
+  }
+}
+
 // ---- 「校验下架」任务状态 ----
 // 判定逻辑与后台共用 ValidatePlan，按钮上的「待查 N 条」和真正下发的任务才不会对不上
 const VALIDATE_PLAN = typeof ValidatePlan !== 'undefined' ? ValidatePlan : null;
@@ -1491,8 +1517,9 @@ async function syncValidateState() {
 }
 
 function render() {
-  // 必须在算出可见列表之前调用：收藏清空时它会把筛选条件收回去
+  // 必须在算出可见列表之前调用：收藏/沟通记录清空时它会把筛选条件收回去
   renderFavOption();
+  renderContactOption();
   const visible = sortedJobs(); // 先按当前筛选 + 排序算出可见列表
   const shown = visible.length;
   const total = jobs.length;
@@ -2294,6 +2321,11 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterContact').addEventListener('change', (event) => {
+    contactFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterOffline').addEventListener('change', (event) => {
     offlineFilter = event.target.value;
     loaded = LOAD_STEP;
@@ -2306,12 +2338,14 @@ document.addEventListener('DOMContentLoaded', () => {
     industryPicked.clear();
     scoreFilter = '';
     favFilter = '';
+    contactFilter = '';
     offlineFilter = '';
     closeIndustryPanel();
     closeAreaPanel();
     $('filterSearch').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
+    $('filterContact').value = '';
     $('filterOffline').value = '';
     loaded = LOAD_STEP;
     renderAreaOptions();
