@@ -145,17 +145,35 @@ const CITY_WORDS = new Set([
 ]);
 const AREA_ALIAS = { 浦东: '浦东新区', 宝安: '宝安区', 南山: '南山区' };
 
-// 跳过第 1 段（城市），取第 1 个像区县的分段
+// 优先取区县；只有城市的记录（列表接口常只给 cityName）回退成城市名，
+// 不能返回空串——否则这些岗位在地区筛选里整批消失。
 function areaOf(location) {
   const parts = String(location || '').split(AREA_SEP).filter(Boolean);
-  for (let i = 1; i < parts.length; i++) {
+  if (!parts.length) return '';
+  const first = parts[0].trim();
+  let city = '';
+  let start = 0;
+  if (/[区县]$/.test(first) && first.length <= 8) return first;
+  if (AREA_ALIAS[first]) return AREA_ALIAS[first];
+  if (/^\d+$/.test(first)) {
+    start = 1;
+  } else {
+    city = first;
+    start = 1;
+  }
+  for (let i = start; i < parts.length; i++) {
     const part = parts[i].trim();
-    if (!part || CITY_WORDS.has(part)) continue;
-    if (/[区县]$/.test(part)) return part;
+    // 纯数字不是地名，多半是地址里的脏字段，跳过
+    if (!part || /^\d+$/.test(part)) continue;
+    if (CITY_WORDS.has(part)) {
+      if (!city) city = part;
+      continue;
+    }
+    if (/[区县]$/.test(part) && part.length <= 8) return part;
     if (/^[\u4e00-\u9fa5]{2,6}$/.test(part)) return AREA_ALIAS[part] || part + '区';
     return part;
   }
-  return '';
+  return city;
 }
 
 // 行业直接取列表接口的 brandIndustry，只做去噪：BOSS 偶尔带首尾空格和连续空格，
@@ -324,7 +342,7 @@ function renderAreaOptions() {
     : '<div class="ind-empty">没有识别到地区</div>';
   $('areaBtnText').textContent = areaButtonText();
   $('areaBtn').classList.toggle('on', areaFilter.size > 0);
-  $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个区县` : '';
+  $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个地区` : '';
   $('filterReset').hidden = !filterActive();
 }
 
