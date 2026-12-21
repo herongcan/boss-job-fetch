@@ -271,6 +271,21 @@
     .ind-leaf:hover { background: var(--brand-tint-hover); color: var(--brand-fg); }
     .ind-leaf.on { background: var(--brand-tint); color: var(--brand-fg); font-weight: 600; }
     .ind-leaf.whole { color: var(--muted); }
+    /* 多选：已选项前加 ✓，左栏组上有已选项时同样标出来 */
+    .ind-group.sel > span:first-child::before,
+    .ind-leaf.on > span:first-child::before { content: '✓ '; font-weight: 700; }
+    /* 地区多选面板：复用行业面板的壳，列表改成两列 */
+    .area-panel { width: 300px; }
+    .area-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-content: start;
+      gap: 2px 4px;
+      padding: 8px;
+      max-height: min(52vh, 340px);
+      overflow-y: auto;
+    }
+    .area-list .ind-empty { grid-column: 1 / -1; }
     .ind-empty {
       grid-column: 1 / -1;
       padding: 16px 8px;
@@ -521,15 +536,27 @@
 
     <div class="filters">
       <input id="filterSearch" type="search" placeholder="搜索职位 / 公司 / 地区 / 技能 / JD…" autocomplete="off" aria-label="搜索岗位">
-      <select id="filterArea" aria-label="按地区筛选"><option value="">全部地区</option></select>
+      <div class="ind-wrap" id="areaWrap">
+        <button class="ind-btn" id="areaBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="areaPanel" title="按地区筛选，可多选">
+          <span id="areaBtnText">全部地区</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ind-panel area-panel" id="areaPanel" role="dialog" aria-label="按地区筛选" hidden>
+          <div class="ind-hd">
+            <span class="ind-title">按地区筛选</span>
+            <span class="ind-sub">可多选，选中的区县同时显示</span>
+            <button class="ind-clear" id="areaClear" type="button">清空</button>
+          </div>
+          <div class="area-list" id="areaList"></div>
+        </div>
+      </div>
       <div class="ind-wrap" id="industryWrap">
-        <button class="ind-btn" id="industryBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="industryPanel" title="按行业筛选：先选一级分类，再选组内的具体行业">
+        <button class="ind-btn" id="industryBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="industryPanel" title="按行业筛选：先选一级分类，再点组内行业（可多选）">
           <span id="industryBtnText">全部行业</span><span class="caret" aria-hidden="true">▾</span>
         </button>
         <div class="ind-panel" id="industryPanel" role="dialog" aria-label="按行业筛选" hidden>
           <div class="ind-hd">
             <span class="ind-title">按行业筛选</span>
-            <span class="ind-sub">先选分类，再选组内行业</span>
+            <span class="ind-sub">可多选，左栏切分类，右栏点行业/整组累计</span>
             <button class="ind-clear" id="industryClear" type="button">清空</button>
           </div>
           <div class="ind-body">

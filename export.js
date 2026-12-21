@@ -94,22 +94,27 @@ const FAIL_REASON = {
 
 let jobs = [];
 
-// ---- 筛选：地区下拉 + 关键词搜索 ----
+// ---- 筛选：地区多选 + 关键词搜索 ----
 // 地区从 location 的第 2 段自动提取（「深圳·宝安·西乡」→「宝安区」），
 // 不写死城市/区县名单，换城市也能用；数据里没有区县的记录不参与地区筛选。
+// 多选：空集合 = 全部地区，多个区县之间取并集（OR）。
 let searchTerm = '';
-let areaFilter = '';
+let areaFilter = new Set();
 // 行业是两级的：一级分类（互联网/AI、电子/通信/半导体…）+ 组内叶子词。
-// industryGroup = 一级组；industryFilter = 叶子词（存归一后的键，不是原值——
-// 「生活服务（O2O）」和「生活服务(O2O)」要算同一个词，否则条数各算一半）。
-// '' = 全部行业；'__none__' = 行业字段为空（早期采集的记录没这个字段）。
-// 单独留一项是因为「没采到行业」和「行业不匹配」是两件事：把它们混在一起，
-// 用户会以为某个行业下真没有岗位，实际是那批数据缺字段。
+// 多选集合里放三类 token：
+//   - 叶子词（存归一后的键，不是原值——「生活服务（O2O）」和「生活服务(O2O)」
+//     要算同一个词，否则条数各算一半）；
+//   - 整组（'G:' + 一级组名），一次看完整组；
+//   - INDUSTRY_NONE，表示行业字段为空（早期采集的记录没这个字段）。
+// 一个 token 都不选 = 全部行业；多个 token 之间取并集（OR）。
+// 「未标注」单独留一项是因为「没采到行业」和「行业不匹配」是两件事：把它们混在
+// 一起，用户会以为某个行业下真没有岗位，实际是那批数据缺字段。
 const INDUSTRY_NONE = '__none__';
+const INDUSTRY_GROUP_PREFIX = 'G:';
 const TAXONOMY = typeof IndustryTaxonomy !== 'undefined' ? IndustryTaxonomy : null;
 const OTHER_GROUP = TAXONOMY ? TAXONOMY.OTHER : '其他';
-let industryFilter = '';
-let industryGroup = '';
+let industryPicked = new Set();
+let industryActive = '';
 // '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
 let favFilter = '';
 // 已下架：'' = 隐藏（默认，校验标记为下架的不占列表）/ 'only' = 只看已下架 / 'all' = 全部
@@ -199,21 +204,28 @@ function passesScoreFilter(job) {
   return rec.score >= Number(scoreFilter);
 }
 
+function isGroupToken(token) {
+  return token.indexOf(INDUSTRY_GROUP_PREFIX) === 0;
+}
+
+function groupToken(name) {
+  return INDUSTRY_GROUP_PREFIX + name;
+}
+
+// 多选之间是并集：命中任意已选叶子 / 已选整组，或选了「未标注」且这条缺行业，就留下
+function matchesIndustry(job) {
+  if (industryPicked.size === 0) return true;
+  const key = industryKey(job);
+  if (!key) return industryPicked.has(INDUSTRY_NONE);
+  if (industryPicked.has(key)) return true;
+  return industryPicked.has(groupToken(industryGroupOf(key)));
+}
+
 function applyFilters() {
   filtered.length = 0;
   for (const job of jobs) {
-    if (areaFilter && areaOf(job.location) !== areaFilter) continue;
-    if (industryFilter || industryGroup) {
-      const key = industryKey(job);
-      if (industryFilter === INDUSTRY_NONE) {
-        // 「未标注」只认缺字段的：选了行业/组却混进这批，用户会以为这些岗位是该行业的
-        if (key) continue;
-      } else if (industryFilter) {
-        if (key !== industryFilter) continue;
-      } else if (industryGroupOf(key) !== industryGroup) {
-        continue;
-      }
-    }
+    if (areaFilter.size && !areaFilter.has(areaOf(job.location))) continue;
+    if (!matchesIndustry(job)) continue;
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
     if (favFilter && !isFaved(job.id)) continue;
     // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
@@ -226,17 +238,36 @@ function applyFilters() {
   return filtered;
 }
 
+function industryTokenShort(token) {
+  if (token === INDUSTRY_NONE) return '行业未标注';
+  if (isGroupToken(token)) return token.slice(INDUSTRY_GROUP_PREFIX.length);
+  return token;
+}
+
+function industryTokenLabel(token) {
+  if (token === INDUSTRY_NONE) return '行业未标注';
+  if (isGroupToken(token)) return `${token.slice(INDUSTRY_GROUP_PREFIX.length)} › 整组`;
+  return `${industryGroupOf(token)} › ${token}`;
+}
+
 function industryLabel() {
-  if (industryFilter === INDUSTRY_NONE) return '行业未标注';
-  if (industryFilter) return `${industryGroupOf(industryFilter)} › ${industryFilter}`;
-  if (industryGroup) return `${industryGroup} › 整组`;
-  return '';
+  if (industryPicked.size === 0) return '';
+  const labels = Array.from(industryPicked).map(industryTokenLabel);
+  if (labels.length === 1) return labels[0];
+  if (labels.length <= 3) return `行业：${labels.join('、')}`;
+  return `行业：${labels.slice(0, 2).join('、')} 等 ${labels.length} 项`;
+}
+
+function areaLabel() {
+  if (areaFilter.size === 0) return '';
+  if (areaFilter.size === 1) return Array.from(areaFilter)[0];
+  return `地区已选 ${areaFilter.size} 个`;
 }
 
 function filterLabel() {
   const bits = [];
-  if (areaFilter) bits.push(areaFilter);
-  if (industryFilter || industryGroup) bits.push(industryLabel());
+  if (areaFilter.size) bits.push(areaLabel());
+  if (industryPicked.size) bits.push(industryLabel());
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
@@ -245,45 +276,66 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter || industryFilter || industryGroup || searchTerm || scoreFilter || favFilter || offlineFilter === 'only');
+  return !!(areaFilter.size || industryPicked.size || searchTerm || scoreFilter || favFilter || offlineFilter === 'only');
+}
+
+function areaButtonText() {
+  if (areaFilter.size === 0) return '全部地区';
+  if (areaFilter.size === 1) return Array.from(areaFilter)[0];
+  return `已选 ${areaFilter.size} 个地区`;
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
 function renderAreaOptions() {
-  const select = $('filterArea');
-  if (!select) return;
+  const list = $('areaList');
+  if (!list) return;
   const counts = new Map();
   for (const job of jobs) {
     const area = areaOf(job.location);
     if (area) counts.set(area, (counts.get(area) || 0) + 1);
   }
+  // 数据变了，已选但已不存在的地区要剔掉，否则按钮写着「已选 N 个」却一条都不命中
+  for (const area of Array.from(areaFilter)) {
+    if (!counts.has(area)) areaFilter.delete(area);
+  }
   const areas = Array.from(counts.entries()).sort(
     (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
   );
-  const current = select.value || areaFilter;
-  select.innerHTML =
-    '<option value="">全部地区</option>' +
-    areas.map(([area, count]) => `<option value="${escapeAttr(area)}">${escapeHtml(area)}（${count}）</option>`).join('');
-  areaFilter = counts.has(current) ? current : '';
-  select.value = areaFilter;
+  list.innerHTML = areas.length
+    ? areas.map(([area, count]) => {
+      const on = areaFilter.has(area);
+      return `<button class="ind-leaf area-item${on ? ' on' : ''}" type="button" data-area="${escapeAttr(area)}" aria-pressed="${on}">` +
+        `<span>${escapeHtml(area)}</span><span class="n">${count}</span></button>`;
+    }).join('')
+    : '<div class="ind-empty">没有识别到地区</div>';
+  $('areaBtnText').textContent = areaButtonText();
+  $('areaBtn').classList.toggle('on', areaFilter.size > 0);
   $('filterNote').textContent = areas.length ? `识别到 ${areas.length} 个区县` : '';
   $('filterReset').hidden = !filterActive();
 }
 
 // ---------------- 行业二级筛选（左栏一级分类 + 右栏组内行业） ----------------
 // 和 BOSS 自己的筛法一致：一级只是分组，右栏才是可选词。
-// 多给一个「整组」——想一次看完整组时不用挨个点。
-let industryActive = '';
+// 多给一个「整组」——想一次看完整组时不用挨个点。多选后一轮可以同时选多个组/叶子。
 
 function industryButtonText() {
-  if (industryFilter === INDUSTRY_NONE) return '行业未标注';
-  if (industryFilter) return industryFilter;
-  if (industryGroup) return industryGroup;
-  return '全部行业';
+  if (industryPicked.size === 0) return '全部行业';
+  if (industryPicked.size === 1) return industryTokenShort(Array.from(industryPicked)[0]);
+  return `已选 ${industryPicked.size} 个行业`;
 }
 
 function industryGroupCount(idx, name) {
   return idx.byGroup.get(name) || 0;
+}
+
+// 这组下有没有已选项（整组或任一叶子）：左栏用 ✓ 标出来，不用点进去才知道筛了哪个
+function groupHasSelection(name) {
+  if (industryPicked.has(groupToken(name))) return true;
+  for (const token of industryPicked) {
+    if (token === INDUSTRY_NONE || isGroupToken(token)) continue;
+    if (industryGroupOf(token) === name) return true;
+  }
+  return false;
 }
 
 function renderIndustryPanel(idx) {
@@ -302,17 +354,16 @@ function renderIndustryPanel(idx) {
   if (industryActive && !idx.byGroup.has(industryActive)) industryActive = '';
   if (!industryActive) industryActive = groups[0] || '';
 
-  // 高亮 = 当前在浏览哪一组；筛选落到「未标注」时左栏不再高亮任何组，
-  // 否则会同时亮两处，看不出到底筛的是哪个
+  // .on = 正在浏览哪一组；.sel = 这组里有已选项（多选时可能同时选了好几组）
   const railHtml = groups.map((name) =>
-    `<button class="ind-group${name === industryActive && industryFilter !== INDUSTRY_NONE ? ' on' : ''}" type="button"` +
+    `<button class="ind-group${name === industryActive ? ' on' : ''}${groupHasSelection(name) ? ' sel' : ''}" type="button"` +
     ` data-rail="${escapeAttr(name)}"><span>${escapeHtml(name)}</span>` +
     `<span class="n">${industryGroupCount(idx, name)}</span></button>`
   );
   // 「未标注」不是行业，是数据缺字段：放在最后单独一条，点了直接筛这批
   if (idx.missing) {
     railHtml.push(
-      `<button class="ind-group missing${industryFilter === INDUSTRY_NONE ? ' on' : ''}" type="button" data-missing="1">` +
+      `<button class="ind-group missing${industryActive === '' ? ' on' : ''}${industryPicked.has(INDUSTRY_NONE) ? ' sel' : ''}" type="button" data-missing="1">` +
       `<span>未标注</span><span class="n">${idx.missing}</span></button>`
     );
   }
@@ -332,14 +383,15 @@ function renderIndustryPanel(idx) {
   }
 
   const cells = [
-    `<button class="ind-leaf whole${!industryFilter && industryGroup === industryActive ? ' on' : ''}"` +
-    ` type="button" data-whole="${escapeAttr(industryActive)}"><span>整组</span>` +
+    `<button class="ind-leaf whole${industryPicked.has(groupToken(industryActive)) ? ' on' : ''}"` +
+    ` type="button" data-whole="${escapeAttr(industryActive)}" aria-pressed="${industryPicked.has(groupToken(industryActive))}"><span>整组</span>` +
     `<span class="n">${industryGroupCount(idx, industryActive)}</span></button>`
   ];
   for (const [key, rec] of leaves) {
+    const on = industryPicked.has(key);
     cells.push(
-      `<button class="ind-leaf${industryFilter === key ? ' on' : ''}" type="button"` +
-      ` data-leaf="${escapeAttr(key)}"><span>${escapeHtml(key)}</span>` +
+      `<button class="ind-leaf${on ? ' on' : ''}" type="button"` +
+      ` data-leaf="${escapeAttr(key)}" aria-pressed="${on}"><span>${escapeHtml(key)}</span>` +
       `<span class="n">${rec.count}</span></button>`
     );
   }
@@ -349,36 +401,49 @@ function renderIndustryPanel(idx) {
 function renderIndustryUI() {
   if (!$('industryBtn')) return;
   const idx = industryIndex();
-  // 数据变了，旧选择可能已不存在：先校正，否则按钮写着「游戏」却一条都不命中
-  if (industryFilter && industryFilter !== INDUSTRY_NONE && !idx.leaves.has(industryFilter)) {
-    industryFilter = '';
-  }
-  if (industryFilter === INDUSTRY_NONE && !idx.missing) industryFilter = '';
-  if (industryGroup && !idx.byGroup.has(industryGroup)) industryGroup = '';
-  if (industryFilter && industryFilter !== INDUSTRY_NONE) {
-    industryGroup = industryGroupOf(industryFilter);
+  // 数据变了，旧选择可能已不存在：先校正，否则按钮写着「已选 2 个」却一条都不命中
+  for (const token of Array.from(industryPicked)) {
+    if (token === INDUSTRY_NONE) {
+      if (!idx.missing) industryPicked.delete(token);
+    } else if (isGroupToken(token)) {
+      if (!idx.byGroup.has(token.slice(INDUSTRY_GROUP_PREFIX.length))) industryPicked.delete(token);
+    } else if (!idx.leaves.has(token)) {
+      industryPicked.delete(token);
+    }
   }
   $('industryBtnText').textContent = industryButtonText();
-  $('industryBtn').classList.toggle('on', !!(industryFilter || industryGroup));
+  $('industryBtn').classList.toggle('on', industryPicked.size > 0);
   renderIndustryPanel(idx);
   $('filterReset').hidden = !filterActive();
+}
+
+// 面板贴按钮左边展开，按钮靠右时会顶出窗口：贴边时改成右对齐
+function placePanel(panel, btn) {
+  panel.style.left = '0';
+  panel.style.right = 'auto';
+  const rect = btn.getBoundingClientRect();
+  if (rect.left + panel.offsetWidth > window.innerWidth - 12) {
+    panel.style.left = 'auto';
+    panel.style.right = '0';
+  }
 }
 
 function openIndustryPanel() {
   const panel = $('industryPanel');
   if (!panel) return;
-  industryActive = industryGroup || '';
-  renderIndustryPanel(industryIndex());
+  const idx = industryIndex();
+  // 打开时如果当前浏览的组已不存在，优先跳到已选叶子所在的组
+  if (!industryActive || !idx.byGroup.has(industryActive)) {
+    let pref = '';
+    for (const token of industryPicked) {
+      if (token !== INDUSTRY_NONE && !isGroupToken(token)) { pref = industryGroupOf(token); break; }
+    }
+    industryActive = pref || industryActive;
+  }
+  renderIndustryPanel(idx);
   panel.hidden = false;
   $('industryBtn').setAttribute('aria-expanded', 'true');
-  // 面板贴左边展开，按钮靠右时会顶出窗口：贴边时改成右对齐
-  panel.style.left = '0';
-  panel.style.right = 'auto';
-  const rect = $('industryBtn').getBoundingClientRect();
-  if (rect.left + panel.offsetWidth > window.innerWidth - 12) {
-    panel.style.left = 'auto';
-    panel.style.right = '0';
-  }
+  placePanel(panel, $('industryBtn'));
 }
 
 function closeIndustryPanel() {
@@ -388,27 +453,38 @@ function closeIndustryPanel() {
   $('industryBtn').setAttribute('aria-expanded', 'false');
 }
 
-// 统一入口：整组、叶子和「未标注」都从这里落地，省得三处各写一遍重绘
-function applyIndustry(group, leaf) {
-  industryGroup = group || '';
-  industryFilter = leaf || '';
-  if (industryFilter === INDUSTRY_NONE) {
-    industryGroup = '';
-  } else if (industryFilter) {
-    industryGroup = industryGroupOf(industryFilter);
-  }
-  closeIndustryPanel();
+function openAreaPanel() {
+  const panel = $('areaPanel');
+  if (!panel) return;
+  renderAreaOptions();
+  panel.hidden = false;
+  $('areaBtn').setAttribute('aria-expanded', 'true');
+  placePanel(panel, $('areaBtn'));
+}
+
+function closeAreaPanel() {
+  const panel = $('areaPanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  $('areaBtn').setAttribute('aria-expanded', 'false');
+}
+
+// 统一入口：整组、叶子和「未标注」都从这里切换，多选面板保持展开方便连点
+function toggleIndustry(token) {
+  if (industryPicked.has(token)) industryPicked.delete(token);
+  else industryPicked.add(token);
   renderIndustryUI();
   loaded = LOAD_STEP;
   render();
 }
 
 function clearIndustry() {
-  if (!industryFilter && !industryGroup) {
-    closeIndustryPanel();
-    return;
-  }
-  applyIndustry('', '');
+  if (!industryPicked.size) return false;
+  industryPicked.clear();
+  renderIndustryUI();
+  loaded = LOAD_STEP;
+  render();
+  return true;
 }
 
 // ---- 契合度打分 ----
@@ -2049,12 +2125,36 @@ document.addEventListener('DOMContentLoaded', () => {
       render();
     }, 120);
   });
-  $('filterArea').addEventListener('change', (event) => {
-    areaFilter = event.target.value;
+  // 地区：多选面板，点选项即时生效且面板不收起，方便连选几个区县
+  $('areaBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if ($('areaPanel').hidden) openAreaPanel();
+    else closeAreaPanel();
+  });
+  $('areaClear').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!areaFilter.size) {
+      closeAreaPanel();
+      return;
+    }
+    areaFilter.clear();
+    renderAreaOptions();
     loaded = LOAD_STEP;
     render();
   });
-  // 行业：按钮展开二级面板；左栏只是切换要看哪一组，点「整组 / 叶子 / 未标注」才真正筛
+  $('areaPanel').addEventListener('click', (event) => {
+    // 面板内点击不冒到 document，否则刚点开就被「点外面关闭」收走
+    event.stopPropagation();
+    const item = event.target.closest('[data-area]');
+    if (!item) return;
+    const area = item.getAttribute('data-area');
+    if (areaFilter.has(area)) areaFilter.delete(area);
+    else areaFilter.add(area);
+    renderAreaOptions();
+    loaded = LOAD_STEP;
+    render();
+  });
+  // 行业：按钮展开二级面板；左栏只是切换要看哪一组，点「整组 / 叶子 / 未标注」切换选中
   $('industryBtn').addEventListener('click', (event) => {
     event.stopPropagation();
     if ($('industryPanel').hidden) openIndustryPanel();
@@ -2062,7 +2162,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('industryClear').addEventListener('click', (event) => {
     event.stopPropagation();
-    if (industryFilter || industryGroup) clearIndustry();
+    if (industryPicked.size) clearIndustry();
     else closeIndustryPanel();
   });
   $('industryPanel').addEventListener('click', (event) => {
@@ -2070,17 +2170,16 @@ document.addEventListener('DOMContentLoaded', () => {
     event.stopPropagation();
     const whole = event.target.closest('[data-whole]');
     if (whole) {
-      applyIndustry(whole.getAttribute('data-whole'), '');
+      toggleIndustry(groupToken(whole.getAttribute('data-whole')));
       return;
     }
     const leaf = event.target.closest('[data-leaf]');
     if (leaf) {
-      const key = leaf.getAttribute('data-leaf');
-      applyIndustry(industryGroupOf(key), key);
+      toggleIndustry(leaf.getAttribute('data-leaf'));
       return;
     }
     if (event.target.closest('[data-missing]')) {
-      applyIndustry('', INDUSTRY_NONE);
+      toggleIndustry(INDUSTRY_NONE);
       return;
     }
     const rail = event.target.closest('[data-rail]');
@@ -2090,12 +2189,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
   document.addEventListener('click', (event) => {
-    if ($('industryPanel').hidden) return;
-    if ($('industryWrap').contains(event.target)) return;
-    closeIndustryPanel();
+    if (!$('industryPanel').hidden && !$('industryWrap').contains(event.target)) closeIndustryPanel();
+    if (!$('areaPanel').hidden && !$('areaWrap').contains(event.target)) closeAreaPanel();
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeIndustryPanel();
+    if (event.key !== 'Escape') return;
+    closeIndustryPanel();
+    closeAreaPanel();
   });
   $('filterScore').addEventListener('change', (event) => {
     scoreFilter = event.target.value;
@@ -2115,19 +2215,19 @@ document.addEventListener('DOMContentLoaded', () => {
   $('filterReset').addEventListener('click', () => {
     clearTimeout(searchTimer);
     searchTerm = '';
-    areaFilter = '';
-    industryFilter = '';
-    industryGroup = '';
+    areaFilter.clear();
+    industryPicked.clear();
     scoreFilter = '';
     favFilter = '';
     offlineFilter = '';
     closeIndustryPanel();
+    closeAreaPanel();
     $('filterSearch').value = '';
-    $('filterArea').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
     $('filterOffline').value = '';
     loaded = LOAD_STEP;
+    renderAreaOptions();
     renderIndustryUI();
     render();
     toast('已清除筛选');
