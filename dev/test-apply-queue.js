@@ -3,7 +3,7 @@
  * dev/test-apply-queue.js — 批量沟通队列逻辑单测
  *
  * 这块是唯一能纯单测覆盖的部分，也是错得最隐蔽的部分：
- * 去重漏一条就是重复骚扰 HR，配额算错就是撞平台上限。
+ * 去重漏一条就是重复骚扰 HR；每日数量上限已取消，队列会一直跑到完。
  *
  * 跑法：node dev/test-apply-queue.js
  */
@@ -69,21 +69,15 @@ console.log('\n== 4. 公司为空不参与去重 ==');
   eq('待办', r.queue, ['j1', 'j2']);
 }
 
-console.log('\n== 5. 配额 ==');
+console.log('\n== 5. 每日数量上限已移除 ==');
 {
-  const log = { [AQ.todayKey()]: { count: 14, byCompany: {} } };
-  const q = AQ.quotaOf(log, { dailyLimit: 15 });
-  eq('已用', q.used, 14);
-  eq('剩余', q.left, 1);
-  eq('是否耗尽', q.exhausted, false);
-
-  const full = AQ.quotaOf({ [AQ.todayKey()]: { count: 15, byCompany: {} } }, { dailyLimit: 15 });
-  eq('用完时 exhausted', full.exhausted, true);
-  eq('用完时剩余', full.left, 0);
-
-  const empty = AQ.quotaOf({}, {});
-  eq('默认上限', empty.limit, AQ.DAILY_LIMIT);
-  eq('无记录时已用', empty.used, 0);
+  eq('不再暴露 quotaOf', typeof AQ.quotaOf, 'undefined');
+  eq('不再暴露 DAILY_LIMIT', typeof AQ.DAILY_LIMIT, 'undefined');
+  // 同公司当天只投一次仍然依赖 recordGreet 的计数
+  const log = AQ.recordGreet({}, '公司1', Date.UTC(2026, 11, 21, 4, 0, 0));
+  const day = log[AQ.todayKey(Date.UTC(2026, 11, 21, 4, 0, 0))];
+  eq('recordGreet 仍记录当日次数', day.count, 1);
+  eq('recordGreet 仍记录当日公司', day.byCompany['公司1'], 1);
 }
 
 console.log('\n== 6. recordGreet 累加与 7 天清理 ==');

@@ -796,6 +796,10 @@ async function deleteJob(id) {
     const result = await chrome.runtime.sendMessage({ action: 'deleteJobs', ids: [id] });
     if (!result || !result.success) throw new Error((result && result.error) || '后台无响应');
     jobs = jobs.filter((item) => String(item.id) !== String(id));
+    // 后台已把评分与收藏一起清掉，本地镜像跟着删，避免这次 render 还画着星标
+    delete scores[id];
+    delete favMap[id];
+    picked.delete(String(id));
     render();
     toast(`已删除「${(target && target.title) || id}」，剩 ${jobs.length} 条`);
   } catch (error) {
@@ -1022,7 +1026,7 @@ let lastBulkDone = -1;
 // 但脚本点击的 isTrusted 仍是 false，这一层改变不了。
 // 勾选集合只存内存：刷新页面就清空，避免"看不见的残留选择"被误投。
 const picked = new Set();
-// 最近一次确认面板的预演结果（哪些会被跳过、今日还剩多少额度）
+// 最近一次确认面板的预演结果（哪些会被跳过、实际待处理几条）
 let applyPreview = null;
 // 当前的沟通任务，由 storage 变化驱动刷新
 let applyTask = ApplyQueue.normalizeTask(null);
@@ -1606,6 +1610,14 @@ function syncApplyButton() {
   btn.title = n === 0
     ? '先勾选岗位。扩展会逐条打开岗位页，随机停留十几秒后自动发送招呼语'
     : `逐条打开这 ${n} 个岗位并自动发送：每条先随机停留 18–45 秒再点「立即沟通」，全程不用你操作`;
+
+  // 批量删除与批量沟通、批量打分共用同一份勾选
+  const del = $('btnBatchDel');
+  if (del) {
+    const label = n === 0 ? '批量删除' : `批量删除（${n}）`;
+    del.disabled = n === 0;
+    resetTwoClick(del, label);
+  }
 }
 
 function togglePick(id, on) {
@@ -1637,18 +1649,13 @@ async function openApplyConfirm() {
     });
     if (preview.skipped.length > 4) skipList.push(`<div>· 另有 ${preview.skipped.length - 4} 条被跳过</div>`);
 
-    $('applyConfirmMeta').textContent =
-      `实际待处理 ${preview.queue.length} 条 · 今日剩余额度 ${preview.quota.left}/${preview.quota.limit}`;
+    $('applyConfirmMeta').textContent = `实际待处理 ${preview.queue.length} 条`;
 
     const notes = [];
     if (skipList.length) notes.push(`<div>已自动跳过 ${preview.skipped.length} 条：</div>${skipList.join('')}`);
     notes.push('<div>每一页会打开岗位详情，<b>随机停留 18–45 秒后自动点「立即沟通」</b>，然后自己翻下一条。BOSS 发出的是你在【设置打招呼语】里配的内容。</div>');
     notes.push('<div class="warn">全程不需要你操作。想停就点页面顶部的【暂停】，想放弃这条点【跳过这条】。</div>');
-    notes.push(
-      preview.quota.left < preview.queue.length
-        ? `<div class="warn">今日额度只够 ${preview.quota.left} 条，超出部分会停在上限处。</div>`
-        : '<div>每条都由扩展自动发送，你不用留在页面前；随时可「暂停」或「结束」。</div>'
-    );
+    notes.push('<div>不设每日上限，队列会一直跑到完；每条都由扩展自动发送，你不用留在页面前，随时可「暂停」或「结束」。</div>');
     $('applyConfirmNote').innerHTML = notes.join('');
 
     const startBtn = $('applyStart');
@@ -2239,11 +2246,37 @@ document.addEventListener('DOMContentLoaded', () => {
     loadJobs().then(() => toast('已刷新'));
   });
 
-  $('btnDiag').addEventListener('click', runDiagnostics);
-
   // ---- 批量 AI 打分 ----
   // ---- 批量沟通 ----
   $('btnApply').addEventListener('click', openApplyConfirm);
+
+  // 批量删除：删勾选的记录（后台连带清掉对应评分与收藏），两击确认防误点
+  $('btnBatchDel').addEventListener('click', () => {
+    const btn = $('btnBatchDel');
+    const ids = Array.from(picked);
+    if (ids.length === 0) return toast('先勾选要删除的岗位');
+    const label = `批量删除（${ids.length}）`;
+    armTwoClick(
+      btn,
+      label,
+      `确认删除勾选的 ${ids.length} 条？再点一次`,
+      async () => {
+        btn.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({ action: 'deleteJobs', ids: ids });
+          if (!result || !result.success) throw new Error((result && result.error) || '后台无响应');
+          picked.clear();
+          await loadJobs();
+          toast(`已删除 ${result.removed} 条，剩 ${result.total} 条（评分与收藏已一并清理）`);
+        } catch (error) {
+          toast('批量删除失败：' + ((error && error.message) || error));
+          btn.disabled = false;
+          resetTwoClick(btn, label);
+        }
+      },
+      4000
+    );
+  });
   $('applyCancel').addEventListener('click', () => {
     $('applyConfirm').hidden = true;
   });

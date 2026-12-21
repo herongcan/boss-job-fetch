@@ -6,7 +6,8 @@
 // 状态机：idle → running → waiting →（用户动作）→ running → … → done
 //                              ↘ paused → running（人工恢复）
 (function (root) {
-  const DAILY_LIMIT = 15;
+  // 不设每日发送上限：队列会一直跑到完（用户可随时暂停/结束）。
+  // applyLog 仍按天记录成功次数与公司分布，用于「同公司当天只投一次」的去重。
   const MAX_COMPANY_DAYS = 7;
 
   function todayKey(now) {
@@ -103,14 +104,6 @@
     return { queue: queue, skipped: skipped };
   }
 
-  function quotaOf(log, options) {
-    const opts = options || {};
-    const limit = Math.max(1, Number(opts.dailyLimit) || DAILY_LIMIT);
-    const day = log && log[todayKey()] ? log[todayKey()] : { count: 0, byCompany: {} };
-    const used = Math.max(0, Number(day.count) || 0);
-    return { limit: limit, used: used, left: Math.max(0, limit - used), exhausted: used >= limit };
-  }
-
   // 记录一次成功沟通，顺便把 7 天以前的日子清掉（applyLog 不能无限长）
   function recordGreet(log, company, now) {
     const next = log && typeof log === 'object' ? Object.assign({}, log) : {};
@@ -203,12 +196,10 @@
   }
 
   const api = {
-    DAILY_LIMIT: DAILY_LIMIT,
     todayKey: todayKey,
     isClosed: isClosed,
     normalizeTask: normalizeTask,
     buildQueue: buildQueue,
-    quotaOf: quotaOf,
     recordGreet: recordGreet,
     nextPending: nextPending,
     commit: commit,

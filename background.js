@@ -16,7 +16,7 @@ const LOG_LIMIT = 200;
 const QUEUE_KEY = 'scoreTask';
 const SCORES_KEY = 'scores';
 // 批量沟通（B 档）。三个键各有分工：
-// applyTask 是带游标的队列表，applyLog 是按天的配额与同公司去重，greeted 是永久痕迹。
+// applyTask 是带游标的队列表，applyLog 是按天计数与同公司去重，greeted 是永久痕迹。
 const APPLY_KEY = 'applyTask';
 const APPLY_LOG_KEY = 'applyLog';
 const GREETED_KEY = 'greeted';
@@ -34,7 +34,7 @@ const HOLD_DELAY = 5000;
 
 // ---- 后台日志 ----
 // Service Worker 有独立控制台（chrome://extensions → 本扩展 → 检查视图 Service Worker）。
-// 页面控制台只能看到内容脚本那一侧，而「游标怎么走、配额怎么算、什么时候熔断、关了哪个 tab」
+// 页面控制台只能看到内容脚本那一侧，而「游标怎么走、什么时候熔断、关了哪个 tab」
 // 这些决策全发生在这里，排查问题时两边都要看。
 const BLOG_TAG = '[BOSS助手·后台]';
 const BLOG_STYLE = 'background:#2b6cb0;color:#fff;padding:1px 5px;border-radius:3px';
@@ -577,7 +577,7 @@ async function readApply() {
     log: data[APPLY_LOG_KEY] && typeof data[APPLY_LOG_KEY] === 'object' ? data[APPLY_LOG_KEY] : {},
     greeted: data[GREETED_KEY] && typeof data[GREETED_KEY] === 'object' ? data[GREETED_KEY] : {},
     config: Object.assign(
-      { dailyLimit: ApplyQueue.DAILY_LIMIT, allowSameCompany: false },
+      { allowSameCompany: false },
       data[APPLY_CONFIG_KEY] || {}
     )
   };
@@ -925,11 +925,39 @@ async function handle(message, sender) {
     const ids = Array.isArray(message.ids) ? message.ids.map(String) : [];
     if (ids.length === 0) return { success: true, removed: 0, total: (await readJobs()).length };
     return withLock(async () => {
-      const jobs = await readJobs();
+      // 单条删除与批量删除走同一套：岗位删掉后，对应的评分与收藏也一并清掉，不留孤儿记录。
+      // greeted 不删：那是「已经联系过这家/这个岗位」的事实，重新采集回同一岗位还要靠它避免二次骚扰。
+      const stored = await chrome.storage.local.get([STORAGE_KEY, SCORES_KEY, 'favorites']);
+      const jobs = Array.isArray(stored[STORAGE_KEY]) ? stored[STORAGE_KEY] : [];
       const drop = new Set(ids);
       const keep = jobs.filter((job) => !(job && drop.has(String(job.id))));
       const removed = jobs.length - keep.length;
-      if (removed > 0) await chrome.storage.local.set({ [STORAGE_KEY]: keep });
+      if (removed > 0) {
+        const payload = { [STORAGE_KEY]: keep };
+        const scores = stored[SCORES_KEY] && typeof stored[SCORES_KEY] === 'object' ? Object.assign({}, stored[SCORES_KEY]) : null;
+        if (scores) {
+          let touched = false;
+          for (const id of drop) {
+            if (Object.prototype.hasOwnProperty.call(scores, id)) {
+              delete scores[id];
+              touched = true;
+            }
+          }
+          if (touched) payload[SCORES_KEY] = scores;
+        }
+        const favs = stored.favorites && typeof stored.favorites === 'object' ? Object.assign({}, stored.favorites) : null;
+        if (favs) {
+          let touched = false;
+          for (const id of drop) {
+            if (Object.prototype.hasOwnProperty.call(favs, id)) {
+              delete favs[id];
+              touched = true;
+            }
+          }
+          if (touched) payload.favorites = favs;
+        }
+        await chrome.storage.local.set(payload);
+      }
       return { success: true, removed, total: keep.length };
     });
   }
@@ -1090,16 +1118,13 @@ async function handle(message, sender) {
       success: true,
       task: state.task,
       summary: ApplyQueue.summarize(state.task),
-      quota: ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit }),
       config: state.config
     };
   }
 
+  // 不再有每日数量上限：只保留「同公司当天是否去重」这一项开关
   if (action === 'applySetConfig') {
-    const next = {
-      dailyLimit: Math.min(40, Math.max(1, Number(message.dailyLimit) || ApplyQueue.DAILY_LIMIT)),
-      allowSameCompany: !!message.allowSameCompany
-    };
+    const next = { allowSameCompany: !!message.allowSameCompany };
     await chrome.storage.local.set({ [APPLY_CONFIG_KEY]: next });
     return { success: true, config: next };
   }
@@ -1125,7 +1150,6 @@ async function handle(message, sender) {
         return { id: id, title: job.title || '', company: job.company || '', url: job.url || '' };
       }),
       skipped: built.skipped,
-      quota: ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit }),
       config: state.config,
       running: state.task.status === 'waiting' || state.task.status === 'running'
     };
@@ -1157,11 +1181,6 @@ async function handle(message, sender) {
         reason: `补全 JD 还在跑（${backfill.done || 0}/${backfill.total || 0}），先停掉它再开始批量沟通`
       };
     }
-    const quota = ApplyQueue.quotaOf(state.log, { dailyLimit: state.config.dailyLimit });
-    if (quota.exhausted) {
-      return { success: false, reason: `今日额度已用完（本地计数 ${quota.used}/${quota.limit}）` };
-    }
-
     const task = ApplyQueue.normalizeTask({
       id: 'ap_' + Date.now(),
       status: 'waiting',
@@ -1178,12 +1197,12 @@ async function handle(message, sender) {
       updatedAt: Date.now()
     });
 
-    blog('批量开始 · ' + items.length + ' 条 · 今日已用 ' + quota.used + '/' + quota.limit +
-      ' · 停留区间 ' + Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + 's');
-    plog('批量 · 开始 · ' + items.length + ' 条 · 今日已用 ' + quota.used + '/' + quota.limit +
-      ' · 每条停留 ' + Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + ' 秒');
+    blog('批量开始 · ' + items.length + ' 条 · 停留区间 ' +
+      Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + 's');
+    plog('批量 · 开始 · ' + items.length + ' 条 · 每条停留 ' +
+      Math.round((state.config.dwellMin || 0) / 1000) + '–' + Math.round((state.config.dwellMax || 0) / 1000) + ' 秒');
     const nav = await applyNavigate(task, { windowId: message.windowId });
-    return Object.assign({ success: true, started: true, quota: quota, summary: ApplyQueue.summarize(nav.task) }, nav);
+    return Object.assign({ success: true, started: true, summary: ApplyQueue.summarize(nav.task) }, nav);
   }
 
   if (action === 'applyResume') {
@@ -1303,24 +1322,12 @@ async function handle(message, sender) {
 
     task = ApplyQueue.commit(task, jobId, status, message.reason, message.sent);
 
-    let limitHit = null;
     if (status === 'greeted') {
       const item = task.items[jobId] || {};
       const greeted = Object.assign({}, state.greeted);
       greeted[jobId] = { at: Date.now() };
       const log = ApplyQueue.recordGreet(state.log, item.company || '');
       await chrome.storage.local.set({ [GREETED_KEY]: greeted, [APPLY_LOG_KEY]: log });
-      const quota = ApplyQueue.quotaOf(log, { dailyLimit: state.config.dailyLimit });
-      if (quota.exhausted) limitHit = quota;
-    }
-
-    if (limitHit) {
-      task.status = 'paused';
-      task.pauseReason = `今日已达上限（本地计数 ${limitHit.used} 次，可明天继续）`;
-      bwarn('今日配额用完 · 本地计数 ' + limitHit.used + '/' + limitHit.limit + ' → 暂停队列');
-      plog('批量 · 暂停 · 今日配额用完（本地计数 ' + limitHit.used + '/' + limitHit.limit + '），明天再继续');
-      task.updatedAt = Date.now();
-      return { success: true, task: await writeApplyTask(task), summary: ApplyQueue.summarize(task), paused: true };
     }
 
     if (ApplyQueue.consecutiveFailed(task, 3)) {
