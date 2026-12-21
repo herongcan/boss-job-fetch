@@ -429,6 +429,89 @@ async function saveProviderAndTest() {
   }
 }
 
+/* ---------------- 新消息提醒 ---------------- */
+// 与求职画像分开存、改完即生效（不需要重新打分，也没版本号）：
+// chatNotify = 配置 { enabled, keywords[] }；chatWatchState = 后台写入的扫描诊断/最近通知。
+const CHAT_CONFIG_KEY = 'chatNotify';
+const CHAT_STATE_KEY = 'chatWatchState';
+let chatSaveTimer = 0;
+const chatUi = { state: null };
+
+function clockOf(ts) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+}
+
+function readChatConfig() {
+  const enabled = !$('fChatNotify') || $('fChatNotify').checked;
+  const raw = $('fChatKeywords') ? $('fChatKeywords').value : '';
+  const keywords = typeof ChatWatch !== 'undefined' ? ChatWatch.normalizeKeywords(raw) : [];
+  return { enabled: enabled, keywords: keywords };
+}
+
+function saveChatConfig(immediate) {
+  if (chatSaveTimer) {
+    clearTimeout(chatSaveTimer);
+    chatSaveTimer = 0;
+  }
+  const run = () => chrome.storage.local.set({ [CHAT_CONFIG_KEY]: readChatConfig() }).catch(() => {});
+  if (immediate) {
+    run().then(() => toast('提醒设置已保存'));
+    return;
+  }
+  chatSaveTimer = setTimeout(() => {
+    chatSaveTimer = 0;
+    run();
+  }, 350);
+}
+
+function renderChatState(state) {
+  const badge = $('chatNotifyState');
+  const hint = $('chatDiagHint');
+  if (!badge || !hint) return;
+  chatUi.state = state || null;
+  const diag = state && state.diag;
+  if (!diag) {
+    badge.textContent = '未监听';
+    hint.className = 'hint';
+    hint.textContent = '还没收到聊天页上报：打开一个 BOSS 消息页（www.zhipin.com/web/geek/chat）并保持标签开着';
+    return;
+  }
+  const at = Number(diag.at) || Number(state.updatedAt) || 0;
+  const fresh = at > 0 && Date.now() - at < 45000;
+  badge.textContent = fresh ? '监听中' : '已离线';
+  const sample = Array.isArray(diag.sample) && diag.sample[0] ? diag.sample[0] : null;
+  const parts = [
+    '最近扫描 ' + (at ? clockOf(at) : '—'),
+    (Number(diag.rows) || 0) + ' 个会话',
+    '未读 ' + (Number(diag.unread) || 0)
+  ];
+  if (sample) {
+    parts.push('样例：' + (sample.name || '?') +
+      (sample.preview ? '「' + String(sample.preview).slice(0, 16) + '」' : '') +
+      (sample.unread ? ' (' + sample.unread + ')' : ''));
+  } else {
+    parts.push('没识别到会话，页面可能还没加载完或结构变了');
+  }
+  hint.className = fresh ? 'hint ok' : 'hint';
+  hint.textContent = parts.join(' · ');
+}
+
+async function loadChatNotify() {
+  try {
+    const stored = await chrome.storage.local.get([CHAT_CONFIG_KEY, CHAT_STATE_KEY]);
+    const cfg = typeof ChatWatch !== 'undefined'
+      ? ChatWatch.normalizeConfig(stored[CHAT_CONFIG_KEY])
+      : { enabled: true, keywords: [] };
+    if ($('fChatNotify')) $('fChatNotify').checked = cfg.enabled !== false;
+    if ($('fChatKeywords')) $('fChatKeywords').value = (cfg.keywords || []).join(', ');
+    renderChatState(stored[CHAT_STATE_KEY] || null);
+  } catch (error) {
+    /* 页面提示保持默认 */
+  }
+}
+
 /* ---------------- 初始化 ---------------- */
 
 async function load() {
@@ -531,8 +614,48 @@ function init() {
     event.returnValue = '';
   });
 
+  // 新消息提醒：改完即存，不走「保存画像」也不触发重新打分
+  if ($('fChatNotify')) {
+    $('fChatNotify').addEventListener('change', () => saveChatConfig(true));
+  }
+  if ($('fChatKeywords')) {
+    $('fChatKeywords').addEventListener('input', () => saveChatConfig(false));
+    $('fChatKeywords').addEventListener('change', () => saveChatConfig(true));
+  }
+  if ($('chatTestBtn')) {
+    $('chatTestBtn').addEventListener('click', async () => {
+      const btn = $('chatTestBtn');
+      btn.disabled = true;
+      try {
+        const reply = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ action: 'chatTestNotify' }, (res) => {
+            void chrome.runtime.lastError;
+            resolve(res);
+          });
+        });
+        if (reply && reply.success) toast('测试通知已发出，看桌面通知');
+        else toast('发送失败：' + ((reply && reply.error) || '未知原因'));
+      } catch (error) {
+        toast('发送失败');
+      }
+      btn.disabled = false;
+    });
+  }
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes[CHAT_STATE_KEY]) {
+        renderChatState(changes[CHAT_STATE_KEY].newValue || null);
+      }
+    });
+  }
+  // 扫描心跳有间隔，「监听中 / 已离线」会随时间变化，定时重画一次
+  setInterval(() => {
+    if (chatUi.state) renderChatState(chatUi.state);
+  }, 5000);
+
   load();
   loadProvider();
+  loadChatNotify();
 }
 
 document.addEventListener('DOMContentLoaded', init);

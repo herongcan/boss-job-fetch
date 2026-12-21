@@ -30,6 +30,8 @@
 | `storage` | 在本机保存采集到的岗位数据与设置 |
 | `scripting` | 仅在你点击「快速提取」时，向当前 zhipin.com 页面注入一段只读脚本，用于兜底读取页面已渲染的岗位卡片 |
 | `sidePanel` | 在浏览器侧边栏显示扩展面板（进度与日志），面板关闭后不保留任何后台进程 |
+| `alarms` | 只在批量 AI 打分任务进行中定时推进队列（断点续跑） |
+| `notifications` | 仅在你打开「新消息提醒」时，于本机弹出「HR 新消息」系统通知；通知内容只来自 BOSS 聊天页上已显示的文字，不经过任何服务器 |
 | 主机权限 `https://www.zhipin.com/*` | 在该站点读取岗位列表数据、请求岗位详情页以补全岗位描述 |
 
 ### 五、删除数据
@@ -69,6 +71,10 @@ code. Exported JSON/CSV files are saved wherever the user chooses.
   current zhipin.com page to read job cards already rendered there.
 - `sidePanel` — show the extension panel (progress and log) in the browser side panel. No background
   process is kept alive when the panel is closed.
+- `alarms` — only drives the batch AI scoring queue while a scoring task is running (resume support).
+- `notifications` — only when "New message alerts" is enabled, shows a local system notification for
+  new recruiter messages; content is read from the BOSS chat page you already have open and is never
+  sent to any server.
 - Host permission `https://www.zhipin.com/*` — read job list data on that site and request job detail
   pages to fill in the full job description.
 

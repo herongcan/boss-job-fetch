@@ -2236,6 +2236,358 @@
     }
   }
 
+  // ---------------- 新消息提醒：监听 BOSS 聊天页 ----------------
+  // 聊天页是 /web/geek/chat（旧地址 /web/chat/index 也认）。只读 DOM、不碰接口：
+  //   会话列表（.friend-content）里每一行的未读数 / 最后预览变化，
+  //   以及当前打开会话（.chat-record .message-item.item-friend）新增的对方消息。
+  // 首次扫描只建立基线（历史未读不补弹，但未读总数会写进角标）；之后有变化才上报。
+  // 选择器来自真站实测（2026-05）：.chat-user / .friend-content / .badge-count /
+  // .friend-content-warp / .chat-record / .message-item.item-friend|.item-myself /
+  // .message-content .text。页面改版时这里抽不到行，options 页会显示扫描诊断行。
+  const CHAT_PATH_RE = /^\/web\/(?:geek\/)?chat(?:\/|$)/;
+
+  function isChatPage() {
+    return CHAT_PATH_RE.test(location.pathname);
+  }
+
+  function chatNorm(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  }
+
+  function chatText(el) {
+    if (!el) return '';
+    return chatNorm(el.innerText != null ? el.innerText : el.textContent);
+  }
+
+  function chatUnreadOf(row) {
+    let max = 0;
+    let nodes = [];
+    try {
+      nodes = row.querySelectorAll('[class*="badge"],[class*="unread"],[class*="count"],[class*="num"]');
+    } catch (error) {
+      nodes = [];
+    }
+    for (const node of nodes) {
+      const cls = String(node.className || '');
+      if (cls.indexOf('friend-content') !== -1) continue;
+      const text = chatNorm(node.textContent);
+      if (/^\d{1,3}\+?$/.test(text)) {
+        const n = Math.min(999, Number(text.replace('+', '')));
+        if (n > max) max = n;
+        continue;
+      }
+      // 红点样式没有数字：只在 class 明说 badge/unread 时按 1 条算
+      if (!text && /(badge|unread)/i.test(cls)) max = Math.max(max, 1);
+    }
+    return max;
+  }
+
+  function chatNameOf(row) {
+    let nodes = [];
+    try {
+      nodes = row.querySelectorAll('[class*="name"]');
+    } catch (error) {
+      nodes = [];
+    }
+    for (const node of nodes) {
+      const cls = String(node.className || '');
+      if (/company|brand|boss/i.test(cls)) continue;
+      const text = chatText(node);
+      if (!text || text.length > 24) continue;
+      if (/^\d{2,}$/.test(text)) continue;
+      if (typeof ChatWatch !== 'undefined' && ChatWatch.isTimeLike(text)) continue;
+      return text;
+    }
+    // 兜底：整行逐行文本里找第一个既不是时间、也不是纯数字、也不是公司名的短行
+    const lines = String(row.innerText || row.textContent || '').split(/\n+/).map(chatNorm).filter(Boolean);
+    for (const line of lines) {
+      if (line.length > 24) continue;
+      if (/^\d{1,4}\+?$/.test(line)) continue;
+      if (typeof ChatWatch !== 'undefined' && ChatWatch.isTimeLike(line)) continue;
+      return line;
+    }
+    return '';
+  }
+
+  function chatCompanyOf(row) {
+    let node = null;
+    try {
+      node = row.querySelector('[class*="company"],[class*="brand"]');
+    } catch (error) {
+      node = null;
+    }
+    const text = chatText(node);
+    return text.length > 40 ? text.slice(0, 40) : text;
+  }
+
+  const CHAT_PREVIEW_SELECTORS = [
+    '.last-message', '.last-msg', '.latest-message', '.message-text', '.message-content', '.msg-text', '.msg-content',
+    '[class*="last-message"]', '[class*="last-msg"]', '[class*="message"]', '[class*="msg"]',
+    '.preview', '[class*="preview"]', '.desc', '[class*="desc"]',
+    '.text', '[class*="text"]', '.content', '[class*="content"]'
+  ];
+
+  function chatPreviewOf(row, name, company) {
+    for (const selector of CHAT_PREVIEW_SELECTORS) {
+      let nodes = [];
+      try {
+        nodes = row.querySelectorAll(selector);
+      } catch (error) {
+        nodes = [];
+      }
+      for (const node of nodes) {
+        const cls = String(node.className || '');
+        if (/friend-content/.test(cls)) continue;
+        if (/badge|unread|count|name|time/i.test(cls)) continue;
+        const text = chatText(node);
+        if (!text || text === name || text === company) continue;
+        if (typeof ChatWatch !== 'undefined' && ChatWatch.isTimeLike(text)) continue;
+        return text.slice(0, 200);
+      }
+    }
+    // 结构兜底：把整行文本里姓名/公司/时间/未读数字去掉，取剩下的最后一行
+    const unread = chatUnreadOf(row);
+    const lines = String(row.innerText || row.textContent || '').split(/\n+/).map(chatNorm).filter(Boolean);
+    const keep = lines.filter((line) => {
+      if (!line || line === name || line === company) return false;
+      if (typeof ChatWatch !== 'undefined' && ChatWatch.isTimeLike(line)) return false;
+      if (unread > 0 && line === String(unread)) return false;
+      return true;
+    });
+    return keep.length ? keep[keep.length - 1].slice(0, 200) : '';
+  }
+
+  function snapshotChatRows() {
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll('.friend-content'));
+      if (nodes.length === 0) nodes = Array.from(document.querySelectorAll('[class*="friend-content"]'));
+    } catch (error) {
+      nodes = [];
+    }
+    const rows = [];
+    const used = new Set();
+    for (const node of nodes) {
+      const name = chatNameOf(node);
+      const company = chatCompanyOf(node);
+      const preview = chatPreviewOf(node, name, company);
+      const unread = chatUnreadOf(node);
+      if (!name && !preview) continue;
+      const base = (name || preview).slice(0, 30) + '|' + company;
+      let key = base;
+      let n = 2;
+      while (used.has(key)) {
+        key = base + '#' + n;
+        n++;
+      }
+      used.add(key);
+      rows.push({ key: key, name: name || 'BOSS 联系人', company: company, preview: preview, unread: unread });
+    }
+    return rows;
+  }
+
+  // 当前打开的会话：只认对方发来的消息（.item-friend），自己发出的（.item-myself）不算。
+  function snapshotOpenChat() {
+    let record = null;
+    try {
+      record = document.querySelector('.chat-record');
+    } catch (error) {
+      record = null;
+    }
+    if (!record) return null;
+    let name = '';
+    try {
+      const nameNode = document.querySelector('.conversation-main .name-box .name, .conversation-main .base-name, .conversation-main .name-box, .conversation-main .name');
+      name = chatText(nameNode);
+    } catch (error) {
+      name = '';
+    }
+    name = name.slice(0, 30);
+    if (!name) name = '当前会话';
+    let items = [];
+    try {
+      items = Array.from(record.querySelectorAll('.message-item'));
+    } catch (error) {
+      items = [];
+    }
+    let count = 0;
+    let last = '';
+    for (const item of items) {
+      const cls = String(item.className || '');
+      const isMine = cls.indexOf('item-myself') !== -1 || !!item.querySelector('.item-myself');
+      const isFriend = cls.indexOf('item-friend') !== -1 || !!item.querySelector('.item-friend');
+      if (isMine || !isFriend) continue;
+      count++;
+      let textNode = null;
+      try {
+        textNode = item.querySelector('.message-content .text') || item.querySelector('.text');
+      } catch (error) {
+        textNode = null;
+      }
+      const text = chatText(textNode || item);
+      if (text) last = text.slice(0, 200);
+    }
+    return { name: name, count: count, last: last };
+  }
+
+  const chatWatch = {
+    started: false,
+    observer: null,
+    debounce: 0,
+    interval: 0,
+    rows: null,
+    known: null,
+    settleUntil: 0,
+    open: null,
+    lastKey: '',
+    lastSentAt: 0,
+    lastScanAt: 0
+  };
+
+  function sendChatScan(events, rows, diag) {
+    try {
+      chrome.runtime.sendMessage({
+        action: 'chatScan',
+        events: events || [],
+        total: typeof ChatWatch !== 'undefined' ? ChatWatch.sumUnread(rows || []) : 0,
+        diag: diag
+      }, () => { void chrome.runtime.lastError; });
+    } catch (error) {
+      /* 后台暂时不在也不影响页面 */
+    }
+  }
+
+  function scanChat(force) {
+    if (!isChatPage() || typeof ChatWatch === 'undefined') return;
+    const now = Date.now();
+    chatWatch.lastScanAt = now;
+    const rows = snapshotChatRows();
+    const events = [];
+    let baseline = false;
+    if (!chatWatch.known) {
+      if (rows.length > 0) {
+        // 首屏：整批判为基线，并给 5 秒稳定期吸收首屏分批渲染/懒加载出来的历史未读
+        chatWatch.known = ChatWatch.diffKnown(null, rows, { silent: true }).known;
+        chatWatch.settleUntil = now + 5000;
+        baseline = true;
+      }
+    } else {
+      const settling = now < chatWatch.settleUntil;
+      const result = ChatWatch.diffKnown(chatWatch.known, rows, { silent: settling });
+      chatWatch.known = result.known;
+      chatWatch.rows = rows;
+      if (!settling) {
+        for (const ev of result.events) events.push(ev);
+      }
+    }
+
+    const open = snapshotOpenChat();
+    if (!open) {
+      chatWatch.open = null;
+    } else if (!chatWatch.open || chatWatch.open.name !== open.name) {
+      // 首次打开 / 切换会话：只重置基线，不把历史消息当新消息
+      chatWatch.open = open;
+    } else if (open.count > chatWatch.open.count && open.last) {
+      const delta = open.count - chatWatch.open.count;
+      if (now >= chatWatch.settleUntil) {
+        events.push({
+          key: 'open|' + open.name,
+          name: open.name,
+          company: '',
+          preview: open.last,
+          unread: Math.max(1, delta),
+          delta: Math.max(1, delta),
+          reason: 'open',
+          source: 'open'
+        });
+      }
+      chatWatch.open = open;
+    } else {
+      chatWatch.open = open;
+    }
+
+    const total = ChatWatch.sumUnread(rows);
+    const sample = rows.slice(0, 3).map((row) => ({
+      name: row.name,
+      company: row.company,
+      preview: row.preview.slice(0, 40),
+      unread: row.unread
+    }));
+    const diag = { path: location.pathname, rows: rows.length, unread: total, sample: sample };
+    const diagKey = JSON.stringify(diag);
+    const due = force || baseline || events.length > 0 || diagKey !== chatWatch.lastKey || now - chatWatch.lastSentAt > 15000;
+    if (!due) return;
+    chatWatch.lastKey = diagKey;
+    chatWatch.lastSentAt = now;
+    sendChatScan(events, rows, diag);
+  }
+
+  // 关键：聊天页通常被放在后台标签长期挂着，Chrome 会节流后台页的 setTimeout
+  // （隐藏 5 分钟后甚至拖到每分钟一次）。通知不能押在定时器上：
+  // 距上次扫描超过 500ms 的变更直接同步扫（MutationObserver 回调本来就是成批的），
+  // 噪声密集时才用定时器把后续变更合并到 450ms 后。
+  function scheduleChatScan() {
+    if (Date.now() - chatWatch.lastScanAt >= 500) {
+      // 即使上一次挂的定时器还被节流着，也不让它拦住这次及时扫描
+      if (chatWatch.debounce) {
+        clearTimeout(chatWatch.debounce);
+        chatWatch.debounce = 0;
+      }
+      scanChat(false);
+      return;
+    }
+    if (chatWatch.debounce) return;
+    chatWatch.debounce = setTimeout(() => {
+      chatWatch.debounce = 0;
+      scanChat(false);
+    }, 450);
+  }
+
+  function startChatWatch() {
+    if (chatWatch.started || !isChatPage() || typeof ChatWatch === 'undefined') return;
+    chatWatch.started = true;
+    try {
+      chatWatch.observer = new MutationObserver(scheduleChatScan);
+      chatWatch.observer.observe(document.documentElement || document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['class']
+      });
+    } catch (error) {
+      /* 观察失败还有 4 秒兜底轮询 */
+    }
+    chatWatch.interval = setInterval(() => scanChat(false), 4000);
+    scanChat(true);
+    glog('新消息监听已启动 · ' + location.pathname);
+  }
+
+  // 点击通知后打开对应会话：按与快照相同的 key / 姓名找到列表行并点击
+  function openChatByKey(key, name) {
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll('.friend-content'));
+    } catch (error) {
+      nodes = [];
+    }
+    for (const node of nodes) {
+      const rowName = chatNameOf(node);
+      const company = chatCompanyOf(node);
+      const preview = chatPreviewOf(node, rowName, company);
+      const rowKey = (rowName || preview).slice(0, 30) + '|' + company;
+      if ((key && rowKey === key) || (name && rowName === name)) {
+        try {
+          node.click();
+        } catch (error) {
+          /* ignore */
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const action = message && message.action;
 
@@ -2318,6 +2670,19 @@
       return false;
     }
 
+    // 通知被点击：后台把聊天页切回前台后，让这里点开对应会话
+    if (action === 'chatOpen') {
+      sendResponse({ ok: openChatByKey(message.key || '', message.name || '') });
+      return false;
+    }
+
+    // 诊断用：options 页 / 测试脚本问当前页是不是聊天页、扫到几行
+    if (action === 'chatPing') {
+      const rows = isChatPage() ? snapshotChatRows() : [];
+      sendResponse({ ok: true, chatPage: isChatPage(), path: location.pathname, rows: rows.length, sample: rows.slice(0, 3) });
+      return false;
+    }
+
     return false;
   });
 
@@ -2325,4 +2690,11 @@
   setTimeout(autoBackfill, 2500);
   // 打招呼任务要更早执行：人已经在等聊天框出现，等 2.5 秒太慢
   setTimeout(maybeGreet, 600);
+
+  // 聊天页在 document_idle 时可能还没渲染出会话列表，监听器一开始就挂上（观察器会等节点出现）。
+  // BOSS 站内偶尔有 SPA 式切页（不整页刷新），所以额外每 3 秒检查一次路径，进了聊天页再启动。
+  if (isChatPage()) startChatWatch();
+  setInterval(() => {
+    if (!chatWatch.started && isChatPage()) startChatWatch();
+  }, 3000);
 })();

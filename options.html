@@ -221,6 +221,8 @@
     .field.wide { grid-column: 1 / -1; }
     .ai-foot { display: flex; align-items: center; gap: 14px; margin-top: 16px; flex-wrap: wrap; }
     .hint.ok { color: var(--brand-fg); }
+    .switch-row { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+    .switch-row input { width: 15px; height: 15px; margin: 0; accent-color: var(--brand); cursor: pointer; }
 
     /* 话术模板：textarea 和 input 共用一套边框/焦点语言，只是允许换行 */
     textarea {
@@ -278,6 +280,8 @@
       <nav class="side" aria-label="设置分区">
         <button class="nav-item active" type="button" aria-current="page">求职画像</button>
         <button class="nav-item" type="button" data-target="aiCard">AI 打分</button>
+        <button class="nav-item" type="button" data-target="greetCard">打招呼话术</button>
+        <button class="nav-item" type="button" data-target="notifyCard">新消息提醒</button>
         <button class="nav-item" type="button" disabled>授权<span class="soon">v2.3</span></button>
         <button class="nav-item" type="button" disabled>采集设置<span class="soon">待定</span></button>
       </nav>
@@ -405,6 +409,31 @@
           </div>
         </section>
 
+        <section class="card" id="notifyCard">
+          <div class="card-head">
+            <h2>新消息提醒</h2>
+            <span class="counter" id="chatNotifyState">未监听</span>
+          </div>
+          <p class="hint" style="margin:0 0 14px">
+            HR 回消息时弹 Chrome 系统通知，并在扩展图标上显示未读数；点通知会切回聊天页并打开对应会话。
+            需要<b>保留一个 BOSS 消息页标签</b>（<code>www.zhipin.com/web/geek/chat</code>，建议固定住）开着；
+            首次打开只建立基线，不会把历史未读补弹一遍。
+          </p>
+          <label class="switch-row">
+            <input type="checkbox" id="fChatNotify">
+            <span>启用桌面通知与角标（关掉后不再弹通知，角标也清空）</span>
+          </label>
+          <label class="field wide">
+            <span class="lbl">关键词过滤（可选）</span>
+            <input id="fChatKeywords" type="text" placeholder="留空 = 所有 HR 新消息都提醒；例：面试, 简历, 电话" autocomplete="off">
+          </label>
+          <p class="hint" style="margin:10px 0 0">多个关键词用逗号或空格分隔；命中姓名、公司或消息预览任意一项才提醒。角标仍按会话未读显示。</p>
+          <div class="ai-foot">
+            <button class="btn-ghost" id="chatTestBtn" type="button">发送测试通知</button>
+            <span class="hint" id="chatDiagHint">打开 BOSS 消息页后，这里会显示最近一次扫描结果</span>
+          </div>
+        </section>
+
         <div class="savebar">
           <span class="save-state" id="saveState">画像改动后需要重新打分</span>
           <button class="btn-primary" id="saveBtn" type="button">保存画像</button>
@@ -416,6 +445,7 @@
   <div class="toast" id="toast"></div>
   <script src="provider.js"></script>
   <script src="greet.js"></script>
+  <script src="chat-watch.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

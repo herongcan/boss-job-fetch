@@ -29,6 +29,9 @@ const VALIDATE_KEY = 'validateTask';
 const GREET_TABS_KEY = 'greetTabs';
 // 发出去之后先让人看清浮层上的结果，再收页面。关太快会显得像闪退。
 const CLOSE_DELAY = 1800;
+// 聊天新消息提醒的去重表。service worker 随时可能被回收，冷启动后还认「刚弹过的」，
+// 避免列表重渲染或页面刷新把同一条消息再弹一遍。
+const CHAT_RECENT_KEY = 'chatNotifyRecent';
 // 需要人判断的结论（待确认、预设语不一致）留足阅读时间
 const HOLD_DELAY = 5000;
 
@@ -97,7 +100,7 @@ function summaryLine(task) {
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
-importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js', 'validate-plan.js', 'collector-tab.js');
+importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js', 'validate-plan.js', 'collector-tab.js', 'chat-watch.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -440,6 +443,170 @@ async function sendToCollector(message) {
   return CollectorTab.send(chrome, message, { lastIds: lastIds });
 }
 
+/* ---------------- 聊天新消息提醒 ---------------- */
+// 聊天页（content.js）扫 .friend-content 会话列表，把「未读数增加 / 预览变了」作为事件发过来；
+// 这里负责去重、按配置（总开关 + 关键词）过滤、弹系统通知、维护图标角标与点击跳转。
+// 为什么要存状态：MV3 的 SW 随时会被回收，角标数量、最近弹过的会话、诊断行都要落 storage，
+// 下次醒来还能接着判重，options 页也能看到「上次扫到几个会话」来判断页面结构是否失效。
+let chatScanChain = Promise.resolve();
+
+function setChatBadge(text) {
+  try {
+    if (!chrome.action) return;
+    if (chrome.action.setBadgeBackgroundColor) {
+      const p1 = chrome.action.setBadgeBackgroundColor({ color: '#00b38a' });
+      if (p1 && p1.catch) p1.catch(() => {});
+    }
+    const p2 = chrome.action.setBadgeText({ text: text || '' });
+    if (p2 && p2.catch) p2.catch(() => {});
+  } catch (error) {
+    /* 角标失败不影响通知 */
+  }
+}
+
+async function restoreChatBadge() {
+  try {
+    const data = await chrome.storage.local.get(ChatWatch.STATE_KEY);
+    const state = data[ChatWatch.STATE_KEY];
+    setChatBadge(state && state.unread ? ChatWatch.badgeText(state.unread) : '');
+  } catch (error) {
+    /* 读不到就不设 */
+  }
+}
+
+function handleChatScan(message, sender) {
+  const run = chatScanChain.then(() => doChatScan(message, sender));
+  chatScanChain = run.catch(() => {});
+  return run;
+}
+
+async function doChatScan(message, sender) {
+  const stored = await chrome.storage.local.get([ChatWatch.CONFIG_KEY, ChatWatch.STATE_KEY, CHAT_RECENT_KEY]);
+  const config = ChatWatch.normalizeConfig(stored[ChatWatch.CONFIG_KEY]);
+  const prevState = stored[ChatWatch.STATE_KEY] || {};
+  const now = Date.now();
+  const tab = sender && sender.tab ? sender.tab : null;
+
+  const events = Array.isArray(message.events) ? message.events : [];
+  const total = Math.max(0, Number(message.total) || 0);
+  const deduped = ChatWatch.acceptEvents(events, stored[CHAT_RECENT_KEY], now);
+  const filtered = ChatWatch.filterEvents(deduped.accepted, config);
+
+  let notified = 0;
+  let lastNotify = prevState.lastNotify || null;
+  const known = Object.assign({}, prevState.notifications || {});
+  for (const id of Object.keys(known)) {
+    if (!known[id] || now - (Number(known[id].at) || 0) > 3600000) delete known[id];
+  }
+
+  for (const ev of filtered) {
+    const note = ChatWatch.buildNotification(ev);
+    let notifyError = '';
+    if (chrome.notifications && chrome.notifications.create) {
+      await new Promise((resolve) => {
+        try {
+          chrome.notifications.create(note.id, {
+            type: 'basic',
+            iconUrl: chrome.runtime.getURL('icon.png'),
+            title: note.title,
+            message: note.message,
+            contextMessage: 'BOSS直聘 · 点击打开会话',
+            priority: 2
+          }, () => {
+            if (chrome.runtime.lastError) notifyError = String(chrome.runtime.lastError.message || chrome.runtime.lastError);
+            resolve();
+          });
+        } catch (error) {
+          notifyError = String((error && error.message) || error);
+          resolve();
+        }
+      });
+    } else {
+      notifyError = 'notifications API 不可用';
+    }
+    notified++;
+    lastNotify = {
+      id: note.id,
+      key: ev.key,
+      name: ev.name,
+      company: ev.company,
+      preview: ev.preview,
+      title: note.title,
+      message: note.message,
+      tabId: tab ? tab.id : null,
+      windowId: tab ? tab.windowId : null,
+      at: now,
+      error: notifyError
+    };
+    known[note.id] = { key: ev.key, name: ev.name, tabId: tab ? tab.id : null, windowId: tab ? tab.windowId : null, at: now };
+  }
+  const entries = Object.keys(known).map((id) => [id, known[id]]);
+  if (entries.length > 30) {
+    entries.sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+    for (let i = 0; i < entries.length - 30; i++) delete known[entries[i][0]];
+  }
+
+  // 角标优先跟聊天页的未读总数（含历史未读，直观）；页面没报总数但刚弹了通知（比如当前打开的会话）
+  // 就往上加一条；关掉提醒时角标一并清空。页面把未读清零后下一轮自然回到 0。
+  let unread;
+  if (!config.enabled) unread = 0;
+  else if (total > 0) unread = total;
+  else if (notified > 0) unread = Math.min(99, (Number(prevState.unread) || 0) + notified);
+  else unread = 0;
+
+  const diag = {
+    tabId: tab ? tab.id : null,
+    windowId: tab ? tab.windowId : null,
+    at: now
+  };
+  if (message.diag && typeof message.diag === 'object') {
+    diag.path = String(message.diag.path || '');
+    diag.rows = Number(message.diag.rows) || 0;
+    diag.unread = Number(message.diag.unread) || 0;
+    diag.sample = Array.isArray(message.diag.sample) ? message.diag.sample.slice(0, 3) : [];
+  }
+  const state = { unread: unread, diag: diag, lastNotify: lastNotify, notifications: known, updatedAt: now };
+  await chrome.storage.local.set({ [ChatWatch.STATE_KEY]: state, [CHAT_RECENT_KEY]: deduped.recent });
+  setChatBadge(ChatWatch.badgeText(unread));
+  if (deduped.accepted.length > 0) {
+    blog('新消息：事件 ' + deduped.accepted.length + ' 条，提醒 ' + notified + ' 条（关键词滤掉 ' +
+      (deduped.accepted.length - filtered.length) + '），未读 ' + unread);
+  }
+  return {
+    success: true,
+    notified: notified,
+    unread: unread,
+    filteredOut: deduped.accepted.length - filtered.length
+  };
+}
+
+async function sendChatTestNotification() {
+  if (!chrome.notifications || !chrome.notifications.create) {
+    return { success: false, error: '当前浏览器不支持系统通知' };
+  }
+  const id = 'bzp-chat-test-' + Date.now();
+  let error = '';
+  await new Promise((resolve) => {
+    try {
+      chrome.notifications.create(id, {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icon.png'),
+        title: 'BOSS 新消息 · 通知测试',
+        message: '桌面通知链路正常：HR 回复时会在这里提醒你',
+        contextMessage: 'BOSS直聘 · 测试通知',
+        priority: 2
+      }, () => {
+        if (chrome.runtime.lastError) error = String(chrome.runtime.lastError.message || chrome.runtime.lastError);
+        resolve();
+      });
+    } catch (e) {
+      error = String((e && e.message) || e);
+      resolve();
+    }
+  });
+  return error ? { success: false, error: error } : { success: true, id: id };
+}
+
 /* ---------------- 批量 AI 打分队列 ---------------- */
 // 为什么不用定时器：SW 30 秒空闲就被杀，setInterval 活不过一轮。
 // alarms 是持久化的，浏览器重启都能触发，所以「断点续跑」不需要专门写代码——
@@ -696,6 +863,15 @@ async function applyNavigate(task, options) {
 
 async function handle(message, sender) {
   const action = message && message.action;
+
+  // 聊天页上报的扫描结果（会话未读变化 / 当前会话新消息）
+  if (action === 'chatScan') {
+    return handleChatScan(message, sender);
+  }
+
+  if (action === 'chatTestNotify') {
+    return sendChatTestNotification();
+  }
 
   if (action === 'saveJobs') {
     const incoming = Array.isArray(message.jobs) ? message.jobs : [];
@@ -1410,16 +1586,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
+// 点系统通知：把聊天页切回前台并点开对应会话（content.js 的 chatOpen）。
+// 通知 id 形如 bzp-chat-<hash>；映射存在 state.notifications 里，SW 重启也不丢。
+if (chrome.notifications && chrome.notifications.onClicked) {
+  chrome.notifications.onClicked.addListener((notificationId) => {
+    if (!notificationId || notificationId.indexOf('bzp-chat-') !== 0) return;
+    try {
+      chrome.notifications.clear(notificationId, () => { void chrome.runtime.lastError; });
+    } catch (error) { /* 清除失败不影响跳转 */ }
+    if (notificationId.indexOf('bzp-chat-test-') === 0) return;
+    chatScanChain = chatScanChain.then(async () => {
+      const data = await chrome.storage.local.get(ChatWatch.STATE_KEY);
+      const state = data[ChatWatch.STATE_KEY] || {};
+      const target = (state.notifications && state.notifications[notificationId]) ||
+        (state.lastNotify && state.lastNotify.id === notificationId ? state.lastNotify : null);
+      if (!target || target.tabId == null) {
+        setChatBadge('');
+        return;
+      }
+      try {
+        await chrome.tabs.update(target.tabId, { active: true });
+        if (target.windowId != null && chrome.windows && chrome.windows.update) {
+          await chrome.windows.update(target.windowId, { focused: true });
+        }
+      } catch (error) {
+        // 聊天页标签已经被关掉：清角标，避免挂着一个打不开的数字
+        setChatBadge('');
+        return;
+      }
+      try {
+        await chrome.tabs.sendMessage(target.tabId, { action: 'chatOpen', key: target.key || '', name: target.name || '' });
+      } catch (error) {
+        /* 内容脚本不在（扩展刚重载过）：切过去就够了 */
+      }
+    }).catch(() => { /* 点击处理失败不冒泡 */ });
+  });
+}
+
 // Service Worker 每次冷启动都重新挂一次，确保"点图标开侧边栏"在重启后依然生效
 chrome.runtime.onInstalled.addListener(() => {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
   restoreQueueAlarm();
+  restoreChatBadge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   restoreQueueAlarm();
+  restoreChatBadge();
 });
 
 /**
