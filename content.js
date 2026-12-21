@@ -349,6 +349,46 @@
     return matched ? matched[1] : '';
   }
 
+  // ---------------- 上线时间的唯一官方线索：jobStatusDesc ----------------
+  // BOSS 在 2024-05 之后把详情接口里的 lastModifyTime 移除了，精确发布时间已经拿不到；
+  // 只剩 jobStatusDesc 这个粗标签：「最新」≈ 一周内发布，「招聘中」≈ 超过一周。
+  // 它一般躺在详情页 SSR 的内联状态 JSON 里（可能被转义成 \" 或 \uXXXX），
+  // 所以直接从文档源码里按字段名抠，比依赖某个具体选择器稳。
+  const HINT_ALIAS = { 最新: 'new', 招聘中: 'recruiting' };
+
+  function normalizePublishHint(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    return HINT_ALIAS[text] || '';
+  }
+
+  function decodeJsString(raw) {
+    return String(raw || '').replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+
+  /** 从详情页文档里读 BOSS 的发布粗标签：'new'（一周内）| 'recruiting'（超一周）| '' */
+  function readPublishHint(doc) {
+    if (!doc) return '';
+    let html = '';
+    try {
+      html = doc.documentElement ? doc.documentElement.innerHTML : '';
+    } catch (error) {
+      return '';
+    }
+    if (!html || html.indexOf('jobStatusDesc') === -1) return '';
+    const patterns = [
+      /"jobStatusDesc"\s*:\s*"((?:[^"\\]|\\.)*)"/,
+      /\\"jobStatusDesc\\"\s*:\s*\\"((?:[^"\\]|\\.)*)\\"/,
+      /jobStatusDesc\s*[:=]\s*["']([^"']{1,20})["']/
+    ];
+    for (const pattern of patterns) {
+      const matched = html.match(pattern);
+      if (!matched) continue;
+      const hint = normalizePublishHint(decodeJsString(matched[1]));
+      if (hint) return hint;
+    }
+    return '';
+  }
+
   /** 这个文档标注的是哪一条岗位：canonical → og:url → JSON-LD。取不到返回 '' */
   function pageJobId(doc) {
     if (!doc) return '';
@@ -433,6 +473,7 @@
       education: pickText(doc, ['.job-banner .text-degree', '.job-primary .job-degree', '.job-degree']),
       skills: tags,
       description: description.slice(0, 3000),
+      publishHint: readPublishHint(doc),
       url: DETAIL_URL(id),
       detailSource: 'detail-page'
     };
@@ -621,7 +662,10 @@
     // 302 到别的岗位页（推荐位/列表页）：原岗位已经不在了，也不能拿别人的 JD 当「在招」
     const pageId = pageJobId(doc);
     if (pageId && pageId !== String(id)) return { state: 'closed', reason: 'redirect' };
-    if (doc.querySelector(JD_SELECTOR_QUERY) || looksLikeDetail(doc)) return { state: 'alive', reason: '' };
+    if (doc.querySelector(JD_SELECTOR_QUERY) || looksLikeDetail(doc)) {
+      // 顺手带出发布粗标签；页面里没有就空着，不额外发请求
+      return { state: 'alive', reason: '', hint: readPublishHint(doc) };
+    }
     if (bodyText.trim().length < 60) return { state: 'unknown', reason: 'short' };
     return { state: 'unknown', reason: 'empty' };
   }
@@ -730,7 +774,7 @@
       } else if (verdict.state === 'alive') {
         vstate.alive += 1;
         streak = 0;
-        pending.push({ id: String(task.id), state: 'alive', at: Date.now() });
+        pending.push({ id: String(task.id), state: 'alive', at: Date.now(), hint: verdict.hint || '' });
       } else {
         vstate.unknown += 1;
         streak += 1;

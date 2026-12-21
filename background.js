@@ -260,6 +260,12 @@ function rankOf(job) {
  * 合并岗位：同 id 的字段做并集，但受 shouldAccept 约束——
  * 残值（如 "-K"）永远不会覆盖已经拿到的合法值（如 "30-50K"）。
  */
+// BOSS 详情页里的发布粗标签：最新 ≈ 一周内，招聘中 ≈ 超一周（精确 lastModifyTime 已被移除）
+const PUBLISH_HINT_ALIAS = { new: 'new', recruiting: 'recruiting', 最新: 'new', 招聘中: 'recruiting' };
+function normalizePublishHint(raw) {
+  return PUBLISH_HINT_ALIAS[String(raw == null ? '' : raw).trim()] || '';
+}
+
 function mergeJobs(base, incoming) {
   const map = new Map();
   for (const job of base) {
@@ -277,12 +283,20 @@ function mergeJobs(base, incoming) {
     const previousRank = rankOf(prev);
 
     for (const [key, value] of Object.entries(raw)) {
-      // detailSource 是状态字段，不参与来源优先级比较，单独处理（见下方）
-      if (key === 'id' || key === 'detailSource') continue;
+      // id / detailSource 是身份与状态字段，不参与来源优先级比较，单独处理
+      // crawlTime 是首次发现时间，一旦落库就不再被后来的采集覆盖
+      // publishHint / publishHintAt 成对写，不能只被通用字段比较覆盖掉时间戳
+      if (key === 'id' || key === 'detailSource' || key === 'crawlTime' || key === 'publishHint' || key === 'publishHintAt') continue;
       if (isBlank(value)) continue;
       const clean = typeof value === 'string' ? value.trim() : value;
       if (!shouldAccept(key, clean, prev ? prev[key] : undefined, incomingRank, previousRank)) continue;
       next[key] = clean;
+    }
+
+    const hint = normalizePublishHint(raw.publishHint);
+    if (hint) {
+      next.publishHint = hint;
+      next.publishHintAt = new Date().toISOString();
     }
 
     next.id = id;
@@ -829,6 +843,12 @@ async function handle(message, sender) {
               copy.aliveAt = Number(hit.at) || Date.now();
               delete copy.closedAt;
               delete copy.closedReason;
+              // 详情页如果带出 jobStatusDesc，顺手更新发布粗标签
+              const hint = normalizePublishHint(hit.hint);
+              if (hint) {
+                copy.publishHint = hint;
+                copy.publishHintAt = new Date().toISOString();
+              }
             }
             touched += 1;
             return copy;

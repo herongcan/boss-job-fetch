@@ -598,6 +598,9 @@ function renderDetail(job) {
     ['失败次数', job.detailAttempts ? job.detailAttempts + ' 次' : ''],
     ['岗位 ID', job.id],
     ['采集时间', timeText(job.crawlTime)],
+    ['BOSS 发布标签', job.publishHint === 'new' ? '一周内发布（最新）' : job.publishHint === 'recruiting' ? '超过一周（招聘中）' : ''],
+    ['上次确认在招', job.aliveAt ? timeText(job.aliveAt) : ''],
+    ['下架发现时间', job.closedAt ? timeText(job.closedAt) : ''],
     ['更新时间', timeText(job.updateTime)]
   ].filter(([, value]) => value !== undefined && value !== null && value !== '');
 

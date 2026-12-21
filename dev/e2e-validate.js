@@ -118,7 +118,7 @@ const BACKFILL_ID = 'valBackfillClosed';
 const head = (title, extraHead) => `<html><head><meta charset="utf-8"><title>${title}</title>${extraHead || ''}</head><body>`;
 const JD_TEXT = '负责核心交易系统的设计与开发，参与需求评审与架构演进。要求熟悉 Java、Spring Boot、MySQL 与消息中间件，有高并发经验者优先。';
 
-const alivePage = () => head('Java 后端开发工程师 - BOSS直聘') + `
+const alivePage = () => head('Java 后端开发工程师 - BOSS直聘', '<script>window.__INITIAL_STATE__ = {"jobInfo":{"jobStatusDesc":"最新"}};</script>') + `
   <div class="job-banner"><h1 class="name">Java 后端开发工程师</h1><span class="salary">30-45K</span></div>
   <div class="job-sec"><h3>职位描述</h3><div class="job-sec-text">${JD_TEXT}</div></div>
 </body></html>`;
@@ -279,6 +279,8 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
       else bad('在招标记不对', JSON.stringify(j));
       if (j && j.description === '旧 JD') ok('校验不覆盖原 JD');
       else bad('JD 被改了', j && j.description);
+      if (j && j.publishHint === 'new' && typeof j.publishHintAt === 'string' && j.publishHintAt) ok('顺手读出 BOSS 发布标签：最新 → 一周内');
+      else bad('发布标签没记上', JSON.stringify(j && { hint: j.publishHint, at: j.publishHintAt }));
     }
     {
       const j = byId[DEAD404_ID];
@@ -338,6 +340,35 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     if (view.validate === '校验下架（待查 1）') ok('校验按钮显示待查 1 条（只有 403 那条还没结论）');
     else bad('校验按钮文案不对', view.validate);
 
+    const timeView = await driver.eval(`(() => {
+      const cell = (id) => {
+        const el = document.querySelector('tr[data-row="' + id + '"] td.time-cell');
+        return el ? {
+          text: el.textContent.replace(/\\s+/g, ' ').trim(),
+          titles: Array.from(el.querySelectorAll('[title]')).map((n) => n.getAttribute('title')).join(' | ')
+        } : null;
+      };
+      return {
+        head: Array.from(document.querySelectorAll('#tableWrap thead th')).map((th) => th.textContent.trim()),
+        alive: cell(${JSON.stringify(ALIVE_ID)}),
+        unknown: cell(${JSON.stringify(UNKNOWN_ID)})
+      };
+    })()`);
+    if (timeView.head.indexOf('时间') !== -1) ok('表头有时间列');
+    else bad('表头缺时间列', JSON.stringify(timeView.head));
+    if (timeView.alive && timeView.alive.text.indexOf('发现 ') !== -1 && timeView.alive.text.indexOf('一周内') !== -1) {
+      ok('在招行时间列：发现日期 + 一周内标签 → ' + timeView.alive.text);
+    } else {
+      bad('在招行时间列不对', JSON.stringify(timeView.alive));
+    }
+    if (timeView.alive && timeView.alive.titles.indexOf('首次发现') !== -1) ok('时间格 tooltip 说明了首次发现的口径');
+    else bad('tooltip 缺口径', timeView.alive && timeView.alive.titles);
+    if (timeView.unknown && timeView.unknown.text.indexOf('发现 ') !== -1 && timeView.unknown.text.indexOf('一周内') === -1) {
+      ok('未读标签的行只有发现日期，不瞎编标签');
+    } else {
+      bad('未读标签行不对', JSON.stringify(timeView.unknown));
+    }
+
     const only = await driver.eval(`(() => {
       const sel = document.getElementById('filterOffline');
       sel.value = 'only';
@@ -353,6 +384,31 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     else bad('只看已下架不对', JSON.stringify(only));
     if (only.note.indexOf('只看已下架') !== -1) ok('筛选说明包含「只看已下架」');
     else bad('筛选说明不对', only.note);
+
+    const deadTime = await driver.eval(`(() => {
+      const el = document.querySelector('tr[data-row="${DEADTEXT_ID}"] td.time-cell');
+      return el ? {
+        text: el.textContent.replace(/\\s+/g, ' ').trim(),
+        titles: Array.from(el.querySelectorAll('[title]')).map((n) => n.getAttribute('title')).join(' | ')
+      } : null;
+    })()`);
+    if (deadTime && deadTime.text.indexOf('下架 ') !== -1) ok('已下架行时间列带「下架 日期」：' + deadTime.text);
+    else bad('已下架行时间列不对', JSON.stringify(deadTime));
+    if (deadTime && deadTime.titles.indexOf('真实下架时间') !== -1) ok('下架 tooltip 说明了真实下架时间是不确定的区间');
+    else bad('下架 tooltip 缺口径', deadTime && deadTime.titles);
+
+    const csv = await driver.eval(`toCsv([{
+      id: 't1', title: '示例', crawlTime: '2026-12-18T02:00:00.000Z',
+      publishHint: 'new', publishHintAt: '2026-12-20T02:00:00.000Z',
+      aliveAt: 1766200000000, closedAt: 1766300000000, closedReason: 'http-404'
+    }])`);
+    const csvHead = csv.split('\\r\\n')[0];
+    for (const col of ['首次发现时间', 'BOSS发布标签', '发布标签采集时间', '上次确认在招时间', '下架发现时间', '下架依据']) {
+      if (csvHead.indexOf('"' + col + '"') !== -1) ok('CSV 含字段：' + col);
+      else bad('CSV 缺字段：' + col);
+    }
+    if (csv.indexOf('"一周内发布（BOSS标注：最新）"') !== -1) ok('CSV 把发布标签翻成了可读文案');
+    else bad('CSV 发布标签没翻译', csv.split('\\r\\n')[1]);
 
     const allView = await driver.eval(`(() => {
       const sel = document.getElementById('filterOffline');

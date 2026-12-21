@@ -72,8 +72,22 @@ const CSV_COLUMNS = [
   ['detailSource', '详情来源'],
   ['detailError', '失败原因'],
   ['detailAttempts', '失败次数'],
-  ['crawlTime', '采集时间']
+  ['crawlTime', '首次发现时间'],
+  ['publishHint', 'BOSS发布标签'],
+  ['publishHintAt', '发布标签采集时间'],
+  ['aliveAt', '上次确认在招时间'],
+  ['closedAt', '下架发现时间'],
+  ['closedReason', '下架依据']
 ];
+
+// BOSS 详情页里的发布粗标签：精确的 lastModifyTime 已被移除，只剩「最新/招聘中」
+const PUBLISH_HINT_LABEL = { new: '一周内发布（BOSS标注：最新）', recruiting: '超过一周（BOSS标注：招聘中）' };
+const PUBLISH_HINT_SHORT = { new: '一周内', recruiting: '超一周' };
+const PUBLISH_HINT_TITLE = {
+  new: 'BOSS 标注「最新」：约一周内发布',
+  recruiting: 'BOSS 标注「招聘中」：发布已超过一周'
+};
+const PUBLISH_HINT_NOTE = '这是 BOSS 详情页的粗标签（jobStatusDesc），只能区分是否一周内，不是精确发布时间';
 
 // 与 content.js 的 classifyPage 返回码对应
 const FAIL_REASON = {
@@ -668,12 +682,13 @@ const COLUMNS = [
   ['experience', '经验/学历'],
   ['skills', '技能'],
   ['description', '详情'],
+  ['time', '时间'],
   ['source', '来源'],
   ['', '']
 ];
 
 // 数字列首次点击按降序（薪资、完整度这类默认想看高的）
-const DESC_FIRST = new Set(['salary', 'description', 'source', 'score']);
+const DESC_FIRST = new Set(['salary', 'description', 'source', 'score', 'time']);
 
 // 取值函数：返回 null 表示该字段为空，排序时永远沉底，不随升降序翻转
 const SORT_VALUE = {
@@ -688,6 +703,10 @@ const SORT_VALUE = {
   experience: (job) => job.experience || job.education || null,
   skills: (job) => (Array.isArray(job.skills) && job.skills.length ? job.skills.join(' / ') : null),
   description: (job) => (job.description ? job.description.length : null),
+  time: (job) => {
+    const at = Date.parse(job.crawlTime || '');
+    return Number.isNaN(at) ? null : at;
+  },
   source: (job) => SOURCE_RANK[job.detailSource] ?? 0
 };
 
@@ -1303,8 +1322,55 @@ function greetTitle(id) {
   return '打开岗位页并自动点「立即沟通」';
 }
 
-function rowHtml(job) {
-  const desc = job.description ? `${job.description.length} 字` : '待补';
+// 时间列：首次发现（本地第一次采集入库）+ BOSS 发布粗标签 + 下架区间。
+// 精确上线/下架时间 BOSS 都不给：上线只能给首次发现 + 一周内/超一周粗标签；
+// 下架只能靠「校验下架」的检查点，真实下架落在「上次确认在招」与「首次发现下架」之间。
+function shortDate(ms) {
+  const date = new Date(Number(ms));
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  return (sameYear ? '' : date.getFullYear() + '-') + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+}
+
+function timeCellHtml(job) {
+  const seenAt = Date.parse(job.crawlTime || '');
+  const hint = job.publishHint && PUBLISH_HINT_SHORT[job.publishHint] ? job.publishHint : '';
+  const closedAt = job.closedAt ? Number(job.closedAt) : 0;
+  const aliveAt = Number(job.aliveAt) || 0;
+  const lines = [];
+
+  if (Number.isFinite(seenAt)) {
+    const tip = '首次发现：' + new Date(seenAt).toLocaleString('zh-CN') +
+      '（本地第一次采集到这条岗位的时间，不等于 BOSS 发布时间）';
+    let line = `<div class="time-line" title="${escapeAttr(tip)}">发现 ${escapeHtml(shortDate(seenAt))}`;
+    if (hint) {
+      const hintAt = job.publishHintAt ? '；取于 ' + new Date(job.publishHintAt).toLocaleString('zh-CN') : '';
+      line += ` <span class="tag hint" title="${escapeAttr(PUBLISH_HINT_TITLE[hint] + '；' + PUBLISH_HINT_NOTE + hintAt)}">${PUBLISH_HINT_SHORT[hint]}</span>`;
+    }
+    line += '</div>';
+    lines.push(line);
+  } else if (hint) {
+    // 没有采集时间的老记录：标签也照样显示
+    lines.push(`<div class="time-line"><span class="tag hint" title="${escapeAttr(PUBLISH_HINT_TITLE[hint] + '；' + PUBLISH_HINT_NOTE)}">${PUBLISH_HINT_SHORT[hint]}</span></div>`);
+  }
+
+  if (closedAt) {
+    const tip = '首次发现下架：' + new Date(closedAt).toLocaleString('zh-CN') +
+      (aliveAt
+        ? '；上次确认在招：' + new Date(aliveAt).toLocaleString('zh-CN') + '（真实下架时间在这两者之间）'
+        : '；没有更早的在招确认记录，真实下架时间可能更早');
+    let line = `<div class="time-line off" title="${escapeAttr(tip)}">下架 ${escapeHtml(shortDate(closedAt))}`;
+    if (aliveAt) line += `<span class="dim"> · 在招至 ${escapeHtml(shortDate(aliveAt))}</span>`;
+    line += '</div>';
+    lines.push(line);
+  }
+
+  if (!lines.length) return '<td class="dim time-cell">—</td>';
+  return `<td class="time-cell">${lines.join('')}</td>`;
+}
+
+function rowHtml(job) {  const desc = job.description ? `${job.description.length} 字` : '待补';
   let source;
   if (job.detailSource === 'detail-page') {
     source = '<span class="tag detail">详情页</span>';
@@ -1325,6 +1391,7 @@ function rowHtml(job) {
   const offline = !!job.closedAt;
   const offlineTip = '校验下架时确认岗位已下架' + (job.aliveAt ? '；上次确认在招：' + new Date(job.aliveAt).toLocaleString('zh-CN') : '');
   const offlineBadge = offline ? ` <span class="tag warn" title="${escapeAttr(offlineTip)}">已下架</span>` : '';
+  const timeCell = timeCellHtml(job);
 
   const isPicked = picked.has(String(job.id));
   // 两个状态可能同时存在，必须拼成一个 class 属性，写两个 class= 后者会把前者吃掉
@@ -1343,6 +1410,7 @@ function rowHtml(job) {
     <td class="dim">${escapeHtml([job.experience, job.education].filter(Boolean).join(' / ') || '—')}</td>
     <td class="dim">${escapeHtml(skills)}</td>
     <td class="dim len">${desc}</td>
+    ${timeCell}
     <td>${source}</td>
     <td class="act">
       <button class="icon-act greet${greetState(id) ? ' ' + greetState(id) : ''}" data-greet="${id}" title="${greetTitle(id)}" aria-label="打招呼">${ICON_GREET}</button>
@@ -1527,7 +1595,8 @@ function toCsv(rows) {
   const lines = [header.map(csvCell).join(',')];
   for (const job of rows) {
     const line = CSV_COLUMNS.map(([key]) => {
-      const value = job[key];
+      const raw = job[key];
+      const value = key === 'publishHint' ? (PUBLISH_HINT_LABEL[raw] || raw) : raw;
       if (Array.isArray(value)) return csvCell(value.join(' / '));
       return csvCell(value === undefined || value === null ? '' : value);
     });
