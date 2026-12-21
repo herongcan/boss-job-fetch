@@ -149,7 +149,12 @@
     empty: '页面里找不到 JD 正文',
     short: '返回内容为空',
     network: '网络异常',
-    'iframe-timeout': '详情页加载超时'
+    'iframe-timeout': '详情页加载超时',
+    'closed-text': '页面提示职位已关闭',
+    redirect: '跳转到了别的岗位',
+    'http-404': '详情页 404',
+    'http-410': '详情页 410',
+    unknown: '原因未知'
   };
   const reasonLabel = (code) => REASON_TEXT[code] || code;
 
@@ -316,12 +321,60 @@
     return '';
   }
 
+  // 岗位下架/关闭的文案。补全和「校验下架」共用，避免一边认「已下线」另一边不认。
+  const CLOSED_RE = /职位已关闭|该职位已下线|职位不存在|已停止招聘|职位已失效|职位已下架/;
+
+  /**
+   * 页面里有没有明确的「岗位没了」文案。返回命中位置（'' 表示没有）。
+   * 命中整页命中的情况下还要排除推荐区块：推荐卡片是别的岗位，可能带「已关闭」字样，
+   * 不摘掉就会把正常岗位误判为下架。
+   */
+  function closedText(doc) {
+    if (!doc) return '';
+    if (CLOSED_RE.test(doc.title || '')) return '标题';
+    const body = doc.body;
+    if (!body) return '';
+    if (!CLOSED_RE.test(body.textContent || '')) return ''; // 快路径：整页没这几个词就不用克隆
+    const main = body.querySelector('.job-banner, .job-detail, .job-detail-box, #main, .main');
+    if (main && CLOSED_RE.test(main.textContent || '')) return '主区域';
+    const clone = body.cloneNode(true);
+    clone.querySelectorAll('[class*="recommend"], [class*="similar"], [class*="related"], .job-list, .hot-job')
+      .forEach((el) => el.remove());
+    if (CLOSED_RE.test(clone.textContent || '')) return '正文';
+    return '';
+  }
+
+  function idFromUrl(url) {
+    const matched = String(url || '').match(/job_detail\/([^/?#.]+)/);
+    return matched ? matched[1] : '';
+  }
+
+  /** 这个文档标注的是哪一条岗位：canonical → og:url → JSON-LD。取不到返回 '' */
+  function pageJobId(doc) {
+    if (!doc) return '';
+    const canonical = doc.querySelector('link[rel="canonical"]');
+    const fromCanonical = idFromUrl(canonical && canonical.getAttribute ? canonical.getAttribute('href') : '');
+    if (fromCanonical) return fromCanonical;
+    for (const meta of Array.from(doc.querySelectorAll('meta[property="og:url"], meta[name="url"]'))) {
+      const id = idFromUrl(meta.getAttribute('content'));
+      if (id) return id;
+    }
+    for (const item of ldItems(doc)) {
+      const id = idFromUrl(item && (item.url || item['@id']));
+      if (id) return id;
+    }
+    return '';
+  }
+
   /**
    * 判定一个已加载文档的状态。
    * 返回 'ok' | 'security' | 'login' | 'closed' | 'short' | 'empty'
    */
   function classifyPage(doc) {
     if (!doc) return 'empty';
+    // 关闭判定排在「有 JD 容器」前面：下架页有时仍留着 JD 容器，
+    // 先看容器会把已关闭岗位当成正常页解析出正文（校验和补全都会中招）。
+    if (closedText(doc)) return 'closed';
     if (doc.querySelector(JD_SELECTOR_QUERY)) return 'ok';
 
     const title = (doc.title || '').trim();
@@ -331,7 +384,6 @@
     // BOSS 的 JS 挑战页：标题是"请稍候"，内含 SecurityJsHelper / __zp_stoken__
     if (title.indexOf('请稍候') !== -1) return 'security';
     if (html.indexOf('SecurityJsHelper') !== -1 || html.indexOf('__zp_stoken__') !== -1) return 'security';
-    if (/职位已关闭|该职位已下线|职位不存在|已停止招聘|职位已失效/.test(body)) return 'closed';
     if (/\/web\/user\//.test(html) && /登录|注册/.test(body.slice(0, 400))) return 'login';
     if (body.trim().length < 60) return 'short';
     return 'empty';
@@ -489,8 +541,7 @@
 
   /** 详情页的终态：岗位没了，等下去也不会变成可解析的页面 */
   function isClosedDoc(doc) {
-    const body = doc.body ? doc.body.textContent || '' : '';
-    return /职位已关闭|该职位已下线|职位不存在|已停止招聘|职位已失效/.test(body);
+    return !!closedText(doc);
   }
 
   /** 兼容老调用点：批量补全要的是详情页 */
@@ -514,6 +565,223 @@
     }
 
     return first;
+  }
+
+  // ---------------- 下架校验：按 jobId 静默复查「还在不在招」 ----------------
+  // 和补全共用取数通道（fetch → 屏外 iframe），但不回写 JD，只回答三态：
+  //   alive   详情页解析出这条岗位的 JD 容器 → 写 aliveAt
+  //   closed  404 / 明确的关闭文案 / 页面标的是别的岗位 → 写 closedAt
+  //   unknown 风控、登录、限流、超时、空壳 → 什么都不写（宁可不删，不误删）
+  // 节奏和熔断沿用补全那套：连续 3 次环境类失败就停，别把 IP 送进验证码。
+  const vstate = {
+    running: false,
+    total: 0,
+    done: 0,
+    alive: 0,
+    closed: 0,
+    unknown: 0,
+    reasons: {},
+    aborted: '',
+    startedAt: 0
+  };
+
+  function bumpVReason(reason) {
+    vstate.reasons[reason] = (vstate.reasons[reason] || 0) + 1;
+  }
+
+  function reportValidate(patch, note, results) {
+    try {
+      chrome.runtime.sendMessage({
+        action: 'validateProgress',
+        patch: patch || {},
+        note: note || '',
+        results: results && results.length ? results : null
+      }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (error) {
+      // 后台暂时不可用不影响校验本身
+    }
+  }
+
+  // 只给结论，不解析字段
+  function classifyCheck(doc, id) {
+    if (!doc) return { state: 'unknown', reason: 'empty' };
+    if (closedText(doc)) return { state: 'closed', reason: 'closed-text' };
+    const title = (doc.title || '').trim();
+    if (title.indexOf('请稍候') !== -1) return { state: 'unknown', reason: 'security' };
+    const html = doc.documentElement ? doc.documentElement.innerHTML.slice(0, 30000) : '';
+    if (html.indexOf('SecurityJsHelper') !== -1 || html.indexOf('__zp_stoken__') !== -1) {
+      return { state: 'unknown', reason: 'security' };
+    }
+    const bodyText = doc.body ? (doc.body.textContent || '') : '';
+    if (/\/web\/user\//.test(html) && /登录|注册/.test(bodyText.slice(0, 400))) {
+      return { state: 'unknown', reason: 'login' };
+    }
+    // 302 到别的岗位页（推荐位/列表页）：原岗位已经不在了，也不能拿别人的 JD 当「在招」
+    const pageId = pageJobId(doc);
+    if (pageId && pageId !== String(id)) return { state: 'closed', reason: 'redirect' };
+    if (doc.querySelector(JD_SELECTOR_QUERY) || looksLikeDetail(doc)) return { state: 'alive', reason: '' };
+    if (bodyText.trim().length < 60) return { state: 'unknown', reason: 'short' };
+    return { state: 'unknown', reason: 'empty' };
+  }
+
+  async function checkOnce(id) {
+    try {
+      const response = await fetch(DETAIL_URL(id), { credentials: 'include' });
+      if (response.status === 404 || response.status === 410) {
+        return { state: 'closed', reason: 'http-' + response.status };
+      }
+      if (response.status === 429) return { state: 'unknown', reason: 'rate-limit', retryIframe: true };
+      if (response.status === 403) return { state: 'unknown', reason: 'security', retryIframe: true };
+      if (!response.ok) return { state: 'unknown', reason: 'http-' + response.status };
+      const html = await response.text();
+      if (!html || html.length < 200) return { state: 'unknown', reason: 'short', retryIframe: true };
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const verdict = classifyCheck(doc, id);
+      if (verdict.state === 'unknown' && (verdict.reason === 'security' || verdict.reason === 'short' || verdict.reason === 'empty')) {
+        verdict.retryIframe = true;
+      }
+      return verdict;
+    } catch (error) {
+      return { state: 'unknown', reason: 'network' };
+    }
+  }
+
+  async function resolveCheck(id) {
+    const first = await checkOnce(id);
+    if (first.state !== 'unknown' || !first.retryIframe) return first;
+
+    // 挑战页 / 空壳页：用屏外 iframe 走一次真实导航再判
+    const frameReady = (d) => {
+      if (closedText(d) || looksLikeDetail(d)) return true;
+      const title = (d.title || '').trim();
+      if (title.indexOf('请稍候') !== -1) return false;
+      const html = d.documentElement ? d.documentElement.innerHTML.slice(0, 3000) : '';
+      if (html.indexOf('SecurityJsHelper') !== -1 || html.indexOf('__zp_stoken__') !== -1) return false;
+      // 不是挑战页、也不是详情页：加载完就收，别白等 12 秒
+      return d.readyState === 'complete';
+    };
+    const doc = await loadFrame(DETAIL_URL(id), frameReady, (d) => !!closedText(d));
+    if (!doc) return { state: 'unknown', reason: 'iframe-timeout', viaIframe: true };
+    const verdict = classifyCheck(doc, id);
+    verdict.viaIframe = true;
+    return verdict;
+  }
+
+  async function runValidate(tasks) {
+    if (vstate.running) return { started: false, reason: '已有校验任务进行中' };
+    if (state.running) return { started: false, reason: '补全 JD 正在跑，等它结束再校验' };
+    if (!Array.isArray(tasks) || tasks.length === 0) return { started: false, reason: '没有需要校验的记录' };
+
+    vstate.running = true;
+    vstate.total = tasks.length;
+    vstate.done = 0;
+    vstate.alive = 0;
+    vstate.closed = 0;
+    vstate.unknown = 0;
+    vstate.reasons = {};
+    vstate.aborted = '';
+    vstate.startedAt = Date.now();
+
+    reportValidate({
+      status: 'running',
+      total: vstate.total,
+      done: 0,
+      alive: 0,
+      closed: 0,
+      unknown: 0,
+      reasons: {},
+      aborted: '',
+      startedAt: vstate.startedAt
+    }, `开始校验下架，共 ${vstate.total} 条`, null);
+
+    let streak = 0;
+    let processed = 0;
+    let seq = 0;
+    const pending = [];
+    const flush = (nextStatus, note) => {
+      const batch = pending.splice(0, pending.length);
+      reportValidate({
+        status: nextStatus || 'running',
+        total: vstate.total,
+        done: vstate.done,
+        alive: vstate.alive,
+        closed: vstate.closed,
+        unknown: vstate.unknown,
+        reasons: vstate.reasons,
+        aborted: vstate.aborted
+      }, note, batch);
+    };
+
+    for (const task of tasks) {
+      if (!task || !task.id) continue;
+      seq += 1;
+      const verdict = await resolveCheck(String(task.id));
+      processed += 1;
+      vstate.done += 1;
+      let note = '';
+
+      if (verdict.state === 'closed') {
+        vstate.closed += 1;
+        streak = 0;
+        pending.push({ id: String(task.id), state: 'closed', reason: verdict.reason || 'closed', at: Date.now() });
+        note = `#${seq} 已下架 · ${task.title || task.id} · ${reasonLabel(verdict.reason || 'closed')}`;
+      } else if (verdict.state === 'alive') {
+        vstate.alive += 1;
+        streak = 0;
+        pending.push({ id: String(task.id), state: 'alive', at: Date.now() });
+      } else {
+        vstate.unknown += 1;
+        streak += 1;
+        bumpVReason(verdict.reason || 'unknown');
+        note = `#${seq} 未确认 · ${task.title || task.id} · ${reasonLabel(verdict.reason || 'unknown')}`;
+      }
+
+      const milestone = processed % 10 === 0 || processed === tasks.length;
+      if (!note && milestone) {
+        note = `校验进度 ${processed}/${tasks.length}（下架 ${vstate.closed} · 在招 ${vstate.alive} · 未确认 ${vstate.unknown}）`;
+      }
+      // 结果攒 5 条再落库：每次写整份 jobs 很贵（可能几 MB），状态变更时立即冲掉
+      if (pending.length >= 5 || verdict.state !== 'alive' || milestone) flush('running', note);
+
+      if (streak >= BREAKER_THRESHOLD) {
+        vstate.aborted = verdict.reason || 'unknown';
+        vstate.running = false;
+        flush('aborted', `校验中断：连续 ${BREAKER_THRESHOLD} 次「${reasonLabel(vstate.aborted)}」，已确认下架 ${vstate.closed} 条，剩余记录未校验`);
+        return {
+          started: true,
+          total: vstate.total,
+          done: vstate.done,
+          closed: vstate.closed,
+          alive: vstate.alive,
+          unknown: vstate.unknown,
+          aborted: vstate.aborted
+        };
+      }
+
+      if (processed < tasks.length) {
+        await sleep(DELAY_MIN + Math.random() * (DELAY_MAX - DELAY_MIN));
+        if (processed % COOLDOWN_EVERY === 0) {
+          await sleep(COOLDOWN_MIN + Math.random() * (COOLDOWN_MAX - COOLDOWN_MIN));
+        }
+      }
+    }
+
+    vstate.running = false;
+    const distribution = Object.keys(vstate.reasons)
+      .map((code) => `${reasonLabel(code)}×${vstate.reasons[code]}`)
+      .join('、');
+    flush('done', `校验完成：在招 ${vstate.alive} 条，下架 ${vstate.closed} 条，未确认 ${vstate.unknown} 条${distribution ? '（' + distribution + '）' : ''}`);
+    return {
+      started: true,
+      total: vstate.total,
+      done: vstate.done,
+      closed: vstate.closed,
+      alive: vstate.alive,
+      unknown: vstate.unknown,
+      aborted: ''
+    };
   }
 
   // ---------------- 公司简介：按 jobId 静默回捞 ----------------
@@ -1937,9 +2205,30 @@
         sendResponse({ started: false, reason: '已有任务进行中', backfill: state });
         return false;
       }
+      if (vstate.running) {
+        sendResponse({ started: false, reason: '下架校验正在进行，等它跑完再补全' });
+        return false;
+      }
       // 立刻回执，进度靠 progress 轮询
       runBackfill(message.tasks).catch(() => {
         state.running = false;
+      });
+      sendResponse({ started: true, total: (message.tasks || []).length });
+      return false;
+    }
+
+    // 下架校验：按 jobId 逐条复查「还在不在招」，结果通过 validateProgress 回写
+    if (action === 'validate') {
+      if (vstate.running) {
+        sendResponse({ started: false, reason: '已有校验任务进行中' });
+        return false;
+      }
+      if (state.running) {
+        sendResponse({ started: false, reason: '补全 JD 正在跑，等它结束再校验' });
+        return false;
+      }
+      runValidate(message.tasks || []).catch(() => {
+        vstate.running = false;
       });
       sendResponse({ started: true, total: (message.tasks || []).length });
       return false;

@@ -20,6 +20,8 @@
   function isClosed(job) {
     if (!job) return false;
     if (job.closed === true) return true;
+    // 「校验下架」确认过的记录（有 JD 也可能下架，和 detailError 那条路径无关）
+    if (job.closedAt) return true;
     const err = String(job.detailError || '');
     return err === 'closed' || err === 'gone' || /已关闭|已下线|停止招聘/.test(err);
   }

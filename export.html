@@ -338,6 +338,8 @@
     tbody tr.detail-active td { background: var(--brand-tint); }
     tbody tr.detail-active td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
     tbody tr.detail-active:hover td { background: var(--brand-tint-hover); }
+    /* 校验确认已下架的记录：默认隐藏，切到「全部 / 只看已下架」时灰显，提醒不用再投 */
+    tbody tr.offline td { opacity: .55; }
     td.title { font-weight: 500; max-width: 260px; }
     /* 已收藏：标题前一颗星。星标是给扫列表用的，别的地方不用重复提示 */
     td.title .star { color: var(--brand); margin-right: 4px; }
@@ -546,6 +548,11 @@
         <option value="">全部岗位</option>
         <option value="1">只看已收藏</option>
       </select>
+      <select id="filterOffline" aria-label="按是否下架筛选" title="校验下架确认的记录默认隐藏，可切换查看或显示全部">
+        <option value="">隐藏已下架</option>
+        <option value="only">只看已下架</option>
+        <option value="all">全部（含已下架）</option>
+      </select>
       <span class="filter-note" id="filterNote"></span>
       <span class="filter-note" id="scoreNote"></span>
       <button class="ghost filter-reset" id="filterReset" type="button" hidden>清除筛选</button>
@@ -560,6 +567,8 @@
       <button class="ghost" id="btnRestore" type="button" title="从备份文件恢复岗位、评分、收藏与画像">导入备份</button>
       <button class="ghost" id="btnCopy">复制 JSON 到剪贴板</button>
       <button class="ghost" id="btnDiag">数据体检</button>
+      <button class="ghost" id="btnValidate" type="button" title="逐条重新打开岗位详情页，判断是否还在招；只做标记、不自动删除，一次最多 50 条，可续跑">校验下架</button>
+      <button class="ghost" id="btnPurgeOffline" type="button" title="删除「校验下架」确认下架的记录">清理已下架</button>
       <button class="ghost" id="btnPurge">清理已关闭</button>
       <button class="ghost" id="btnReload">刷新</button>
       <button class="danger" id="btnClear">清空数据</button>
@@ -656,6 +665,7 @@
   <script src="apply-queue.js"></script>
   <script src="open-tab.js"></script>
   <script src="industry-taxonomy.js"></script>
+  <script src="validate-plan.js"></script>
   <script src="export.js"></script>
 </body>
 </html>

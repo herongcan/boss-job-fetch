@@ -21,6 +21,9 @@ const APPLY_KEY = 'applyTask';
 const APPLY_LOG_KEY = 'applyLog';
 const GREETED_KEY = 'greeted';
 const APPLY_CONFIG_KEY = 'applyConfig';
+// 「校验下架」任务状态。与 PROGRESS_KEY（补全）分开存：两者可以先后跑，
+// 但进度与计数含义完全不同，混用会让侧边栏把校验当成补全在刷进度。
+const VALIDATE_KEY = 'validateTask';
 // 数据页为单条打招呼开的标签页。只用来判断「这个页面是不是我开的」，
 // 关的时候只认登记过的 id，用户自己打开的详情页永远不在这个表里。
 const GREET_TABS_KEY = 'greetTabs';
@@ -94,7 +97,7 @@ function summaryLine(task) {
 // AI 打分的两个模块。请求只在 SW 里发——页面不碰 key 明文，被 XSS 也读不出来。
 // 必须是 classic worker 的 importScripts 顶层调用，MV3 下可用（manifest 未声明 type: module）。
 // 顺序有讲究：score-queue 的 planBatch 里要用 ScoreRules 算规则分，规则模块必须先就位。
-importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js');
+importScripts('provider.js', 'score-rules.js', 'score-ai.js', 'score-queue.js', 'apply-queue.js', 'validate-plan.js');
 
 // 点击工具栏图标直接开侧边栏（manifest 里不再有 default_popup）
 if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
@@ -318,6 +321,8 @@ const TERMINAL_REASONS = new Set(['closed']);
 // includeFailed 为 true 时连同已被熔断的记录一起返回（用于手动重试）。
 function needsDetail(job, includeFailed) {
   if (!job || !job.id) return false;
+  // 校验已确认下架：补不回来了，不该继续占着待补名额
+  if (job.closedAt) return false;
   if (!job.description || job.salaryStatus === 'invalid') {
     if (includeFailed) return true;
     if (TERMINAL_REASONS.has(job.detailError)) return false;
@@ -368,6 +373,17 @@ async function purgeClosedJobs() {
   return withLock(async () => {
     const jobs = await readJobs();
     const keep = jobs.filter((job) => !(job && !job.description && job.detailError === 'closed'));
+    const removed = jobs.length - keep.length;
+    if (removed > 0) await chrome.storage.local.set({ [STORAGE_KEY]: keep });
+    return { removed, total: keep.length };
+  });
+}
+
+// 删除已被「校验下架」标为 closedAt 的记录（数据页「清理已下架」）
+async function purgeOfflineJobs() {
+  return withLock(async () => {
+    const jobs = await readJobs();
+    const keep = jobs.filter((job) => !(job && job.closedAt));
     const removed = jobs.length - keep.length;
     if (removed > 0) await chrome.storage.local.set({ [STORAGE_KEY]: keep });
     return { removed, total: keep.length };
@@ -708,11 +724,13 @@ async function handle(message, sender) {
     const failedDetail = jobs.filter((job) => !job.description && (job.detailSource === 'failed' || job.detailAttempts)).length;
     // 其中岗位已关闭/不存在的终态记录，重试无意义
     const closedDetail = jobs.filter((job) => !job.description && job.detailError === 'closed').length;
+    // 已抓到 JD、但被「校验下架」确认下架的记录（默认隐藏，等清理）
+    const offline = jobs.filter((job) => !!job.closedAt).length;
     let updatedAt = '';
     for (const job of jobs) {
       if (job.updateTime && job.updateTime > updatedAt) updatedAt = job.updateTime;
     }
-    return { success: true, total: jobs.length, withDesc, badSalary, pendingDetail, failedDetail, closedDetail, updatedAt };
+    return { success: true, total: jobs.length, withDesc, badSalary, pendingDetail, failedDetail, closedDetail, offline, updatedAt };
   }
 
   if (action === 'getPendingDetails') {
@@ -749,6 +767,106 @@ async function handle(message, sender) {
       return { success: false, started: false, reason: (reply && reply.reason) || '未能启动' };
     }
     return { success: true, started: true, total: tasks.tasks.length, remaining: tasks.remaining, tabId: tab.id };
+  }
+
+  // 数据页下发「校验下架」：任务规划用 ValidatePlan，和按钮上的「待查 N 条」同一套判定
+  if (action === 'startValidate') {
+    const jobs = await readJobs();
+    const plan = ValidatePlan.buildTasks(jobs, ValidatePlan.BATCH);
+    if (plan.tasks.length === 0) {
+      return { success: true, started: false, reason: '没有需要校验的记录（都确认在招或已标下架）', remaining: 0 };
+    }
+
+    const stored = await chrome.storage.local.get([PROGRESS_KEY, VALIDATE_KEY]);
+    const backfill = stored[PROGRESS_KEY];
+    if (backfill && backfill.status === 'running' && Date.now() - (backfill.updatedAt || 0) < 12000) {
+      return { success: false, started: false, reason: '补全 JD 还在跑，等它结束再校验' };
+    }
+    const current = stored[VALIDATE_KEY];
+    if (current && current.status === 'running' && Date.now() - (current.updatedAt || 0) < 12000) {
+      return { success: false, started: false, reason: '校验任务已经在跑' };
+    }
+
+    const tab = await pickCollectorTab();
+    if (!tab) return { success: false, started: false, reason: '没有可用的 BOSS 页面（先打开一个 BOSS 标签页）' };
+
+    // 先落 running 再发消息：内容脚本的第一条进度可能比 sendMessage 回执还早到
+    const initial = {
+      status: 'running',
+      total: plan.tasks.length,
+      done: 0,
+      alive: 0,
+      closed: 0,
+      unknown: 0,
+      reasons: {},
+      aborted: '',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      tabId: tab.id
+    };
+    await chrome.storage.local.set({ [VALIDATE_KEY]: initial });
+
+    let reply = null;
+    try {
+      reply = await chrome.tabs.sendMessage(tab.id, { action: 'validate', tasks: plan.tasks });
+    } catch (error) {
+      await chrome.storage.local.remove(VALIDATE_KEY);
+      return { success: false, started: false, reason: '页面未就绪，请刷新 BOSS 页面' };
+    }
+    if (!reply || !reply.started) {
+      await chrome.storage.local.remove(VALIDATE_KEY);
+      return { success: false, started: false, reason: (reply && reply.reason) || '未能启动' };
+    }
+    return { success: true, started: true, total: plan.tasks.length, remaining: plan.remaining, tabId: tab.id };
+  }
+
+  // 内容脚本上报校验进度：进度写 validateTask，同时把攒下来的结果落到 jobs
+  if (action === 'validateProgress') {
+    const patch = message.patch && typeof message.patch === 'object' ? message.patch : {};
+    const results = Array.isArray(message.results) ? message.results : [];
+    const tabId = sender && sender.tab ? sender.tab.id : undefined;
+    return withLock(async () => {
+      const stored = await chrome.storage.local.get([VALIDATE_KEY, STORAGE_KEY, LOG_KEY]);
+      const previous = stored[VALIDATE_KEY] || {};
+      const next = { ...previous, ...patch, updatedAt: Date.now() };
+      if (tabId != null && patch.startedAt) next.tabId = tabId;
+
+      let jobs = Array.isArray(stored[STORAGE_KEY]) ? stored[STORAGE_KEY] : [];
+      let touched = 0;
+      if (results.length) {
+        const byId = new Map();
+        for (const item of results) {
+          if (item && item.id && (item.state === 'alive' || item.state === 'closed')) {
+            byId.set(String(item.id), item);
+          }
+        }
+        if (byId.size) {
+          jobs = jobs.map((job) => {
+            if (!job || !job.id) return job;
+            const hit = byId.get(String(job.id));
+            if (!hit) return job;
+            const copy = { ...job };
+            if (hit.state === 'closed') {
+              copy.closedAt = Number(hit.at) || Date.now();
+              copy.closedReason = hit.reason || 'closed';
+            } else {
+              // 复查又在招了（之前可能误判/重新上架）：清掉下架标记
+              copy.aliveAt = Number(hit.at) || Date.now();
+              delete copy.closedAt;
+              delete copy.closedReason;
+            }
+            touched += 1;
+            return copy;
+          });
+        }
+      }
+
+      const payload = { [VALIDATE_KEY]: next };
+      if (touched) payload[STORAGE_KEY] = jobs;
+      if (message.note) payload[LOG_KEY] = appendLog(stored[LOG_KEY], message.note);
+      await chrome.storage.local.set(payload);
+      return { success: true, touched };
+    });
   }
 
   // 内容脚本上报进度（每条一次），带 note 时同时写日志
@@ -813,6 +931,15 @@ async function handle(message, sender) {
   if (action === 'purgeClosed') {
     try {
       return { success: true, ...(await purgeClosedJobs()) };
+    } catch (error) {
+      return { success: false, error: String((error && error.message) || error) };
+    }
+  }
+
+  // 删除「校验下架」标记为 closedAt 的记录（数据页「清理已下架」）
+  if (action === 'purgeOffline') {
+    try {
+      return { success: true, ...(await purgeOfflineJobs()) };
     } catch (error) {
       return { success: false, error: String((error && error.message) || error) };
     }

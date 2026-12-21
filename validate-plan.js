@@ -1,0 +1,77 @@
+// 「校验下架」的任务规划（纯函数，不碰 DOM、不碰 storage）。
+// 后台（Service Worker）和导出页都要用同一套判定，否则按钮上写的「待查 N 条」
+// 和真正下发的任务会对不上。
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.ValidatePlan = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  // 已确认在招的记录 7 天内不再复查：越新的岗位越可能还在，反复查它既慢又招风控
+  const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
+  // 一次最多 50 条：0.7–1.5 秒一条，一批大约 1–2 分钟，中途被拦也损失不大
+  const BATCH = 50;
+
+  /**
+   * 这条记录还需不需要校验。
+   * - 已经标了下架（closedAt）：等用户清理或查看，不再浪费请求
+   * - 有效期内确认过在招（aliveAt）：跳过
+   * - 其余（尤其是有 JD、从没校验过的老记录）：要查
+   *
+   * @param {object} job 岗位记录
+   * @param {number} [now] 当前时间戳（毫秒），便于测试注入
+   * @returns {boolean}
+   */
+  function needsCheck(job, now) {
+    if (!job || !job.id) return false;
+    if (job.closedAt) return false;
+    const at = now == null ? Date.now() : now;
+    if (job.aliveAt && at - job.aliveAt < FRESH_MS) return false;
+    return true;
+  }
+
+  function pendingCount(jobs, now) {
+    const at = now == null ? Date.now() : now;
+    return (Array.isArray(jobs) ? jobs : []).filter((job) => needsCheck(job, at)).length;
+  }
+
+  // 从未校验过的排在前面（先处理最可能是死数据的），同档按时间从旧到新
+  function stampOf(job) {
+    if (job.aliveAt) return job.aliveAt;
+    const parsed = Date.parse(job.crawlTime || '');
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  /**
+   * 生成一批校验任务。
+   *
+   * @param {object[]} jobs 全部岗位
+   * @param {number} [limit] 本次最多下发多少条，默认 BATCH
+   * @param {number} [now] 当前时间戳（毫秒）
+   * @returns {{remaining:number, tasks:Array<{id:string, title:string}>}}
+   */
+  function buildTasks(jobs, limit, now) {
+    const at = now == null ? Date.now() : now;
+    const cap = Number(limit) > 0 ? Math.floor(Number(limit)) : BATCH;
+    const all = (Array.isArray(jobs) ? jobs : [])
+      .filter((job) => needsCheck(job, at))
+      .sort((a, b) => {
+        const aSeen = a.aliveAt ? 1 : 0;
+        const bSeen = b.aliveAt ? 1 : 0;
+        if (aSeen !== bSeen) return aSeen - bSeen;
+        const diff = stampOf(a) - stampOf(b);
+        if (diff !== 0) return diff;
+        return String(a.id).localeCompare(String(b.id));
+      });
+    return {
+      remaining: all.length,
+      tasks: all.slice(0, cap).map((job) => ({ id: String(job.id), title: job.title || '' }))
+    };
+  }
+
+  return {
+    FRESH_MS: FRESH_MS,
+    BATCH: BATCH,
+    needsCheck: needsCheck,
+    pendingCount: pendingCount,
+    buildTasks: buildTasks
+  };
+});

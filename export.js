@@ -84,7 +84,12 @@ const FAIL_REASON = {
   empty: '页面无 JD 正文',
   short: '返回内容为空',
   network: '网络异常',
-  'iframe-timeout': '加载超时'
+  'iframe-timeout': '加载超时',
+  // 校验下架的判定码
+  'closed-text': '页面提示职位已关闭',
+  redirect: '跳转到了别的岗位',
+  'http-404': '详情页 404',
+  'http-410': '详情页 410'
 };
 
 let jobs = [];
@@ -107,6 +112,8 @@ let industryFilter = '';
 let industryGroup = '';
 // '' = 全部岗位；'1' = 只看已收藏。与其它筛选并列叠加
 let favFilter = '';
+// 已下架：'' = 隐藏（默认，校验标记为下架的不占列表）/ 'only' = 只看已下架 / 'all' = 全部
+let offlineFilter = '';
 const filtered = [];
 
 const AREA_SEP = /[·•・>›\/\\|,，、;；\s]+/;
@@ -209,6 +216,9 @@ function applyFilters() {
     }
     if (searchTerm && !searchBlob(job).includes(searchTerm)) continue;
     if (favFilter && !isFaved(job.id)) continue;
+    // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
+    if (offlineFilter === '' && job.closedAt) continue;
+    if (offlineFilter === 'only' && !job.closedAt) continue;
     if (!passesScoreFilter(job)) continue;
     filtered.push(job);
   }
@@ -230,11 +240,12 @@ function filterLabel() {
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
+  if (offlineFilter === 'only') bits.push('只看已下架');
   return bits.join(' · ');
 }
 
 function filterActive() {
-  return !!(areaFilter || industryFilter || industryGroup || searchTerm || scoreFilter || favFilter);
+  return !!(areaFilter || industryFilter || industryGroup || searchTerm || scoreFilter || favFilter || offlineFilter === 'only');
 }
 
 // 选项来自当前数据，按命中条数排；切换数据后保留仍然有效的选择
@@ -1231,16 +1242,20 @@ function rowHtml(job) {
   const skills = Array.isArray(job.skills) && job.skills.length ? job.skills.slice(0, 3).join(' / ') : '—';
   const id = escapeAttr(job.id || '');
   const salaryBadge = job.salaryStatus === 'invalid' ? ' <span class="tag warn">异常</span>' : '';
+  const offline = !!job.closedAt;
+  const offlineTip = '校验下架时确认岗位已下架' + (job.aliveAt ? '；上次确认在招：' + new Date(job.aliveAt).toLocaleString('zh-CN') : '');
+  const offlineBadge = offline ? ` <span class="tag warn" title="${escapeAttr(offlineTip)}">已下架</span>` : '';
 
   const isPicked = picked.has(String(job.id));
   // 两个状态可能同时存在，必须拼成一个 class 属性，写两个 class= 后者会把前者吃掉
   const rowClass = [
     activeDetailId && String(job.id) === activeDetailId ? 'detail-active' : '',
-    isPicked ? 'picked' : ''
+    isPicked ? 'picked' : '',
+    offline ? 'offline' : ''
   ].filter(Boolean).join(' ');
   return `<tr data-row="${id}"${rowClass ? ` class="${rowClass}"` : ''} title="点击在侧边栏查看岗位详情">
     <td class="pick"><input type="checkbox" data-pick="${id}"${isPicked ? ' checked' : ''} aria-label="选择这条岗位"></td>
-    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}</td>
+    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}${offlineBadge}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
     ${scoreCellHtml(job)}
     <td>${escapeHtml(job.company || '—')}</td>
@@ -1275,6 +1290,40 @@ function renderFavOption() {
   }
 }
 
+// ---- 「校验下架」任务状态 ----
+// 判定逻辑与后台共用 ValidatePlan，按钮上的「待查 N 条」和真正下发的任务才不会对不上
+const VALIDATE_PLAN = typeof ValidatePlan !== 'undefined' ? ValidatePlan : null;
+let validateTask = null;
+
+function checkPendingCount() {
+  return VALIDATE_PLAN ? VALIDATE_PLAN.pendingCount(jobs) : 0;
+}
+
+function renderValidateButton() {
+  const btn = $('btnValidate');
+  if (!btn) return;
+  const running = validateTask && validateTask.status === 'running'
+    && Date.now() - (validateTask.updatedAt || 0) < 12000;
+  if (running) {
+    btn.disabled = true;
+    btn.textContent = `校验中 ${validateTask.done || 0}/${validateTask.total || 0}（下架 ${validateTask.closed || 0}）`;
+    return;
+  }
+  const pending = checkPendingCount();
+  btn.disabled = pending === 0;
+  btn.textContent = pending > 0 ? `校验下架（待查 ${pending}）` : '校验下架';
+}
+
+async function syncValidateState() {
+  try {
+    const data = await chrome.storage.local.get('validateTask');
+    validateTask = data.validateTask || null;
+    renderValidateButton();
+  } catch (error) {
+    // 读不到就当没有任务
+  }
+}
+
 function render() {
   // 必须在算出可见列表之前调用：收藏清空时它会把筛选条件收回去
   renderFavOption();
@@ -1299,7 +1348,15 @@ function render() {
   $('btnPurge').disabled = closed === 0;
   // 刷新/数据变更会重绘按钮，顺手取消等待中的确认，避免文字复原但定时器还在
   resetTwoClick($('btnPurge'), purgeLabel);
+
+  // 校验下架：确认下架的记录默认隐藏，按钮上给出去重后的条数
+  const offlineCount = jobs.filter((job) => !!job.closedAt).length;
+  const purgeOfflineLabel = offlineCount > 0 ? `清理已下架（${offlineCount}）` : '清理已下架';
+  $('btnPurgeOffline').textContent = purgeOfflineLabel;
+  $('btnPurgeOffline').disabled = offlineCount === 0;
+  resetTwoClick($('btnPurgeOffline'), purgeOfflineLabel);
   resetTwoClick($('btnClear'), '清空数据');
+  renderValidateButton();
 
   const downloadDisabled = shown === 0;
   $('btnJson').disabled = downloadDisabled;
@@ -1311,12 +1368,17 @@ function render() {
   const scoreNote = $('scoreNote');
   if (scoreNote) scoreNote.textContent = scoreNoteText();
 
+  const hiddenOffline = !offlineFilter && offlineCount > 0 ? ` · 已隐藏 ${offlineCount} 条已下架` : '';
+
   if (shown === 0) {
+    const allOffline = total > 0 && offlineCount === total && !offlineFilter;
     const message = total === 0
       ? '暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。'
-      : '没有匹配的岗位<br>换个关键词，或点上方「清除筛选」试试。';
+      : allOffline
+        ? `没有可展示的岗位<br>全部 ${total} 条都被标记为「已下架」，可在筛选里切到「只看已下架」查看或清理。`
+        : '没有匹配的岗位<br>换个关键词，或点上方「清除筛选」试试。';
     wrap.innerHTML = `<div class="empty">${message}</div>`;
-    $('previewNote').textContent = `共 0 条${filterLabel() ? ' · ' + filterLabel() : ''}`;
+    $('previewNote').textContent = `共 0 条${filterLabel() ? ' · ' + filterLabel() : ''}${hiddenOffline}`;
     $('filterReset').hidden = !filterActive();
     return;
   }
@@ -1326,7 +1388,7 @@ function render() {
   const rows = visible.slice(0, loaded);
   $('previewNote').textContent =
     `共 ${shown} 条${shown !== total ? `（从 ${total} 条中筛选）` : ''}` +
-    `${filterLabel() ? ' · ' + filterLabel() : ''}${sortKey ? ' · ' + sortLabel() : ''}`;
+    `${filterLabel() ? ' · ' + filterLabel() : ''}${sortKey ? ' · ' + sortLabel() : ''}${hiddenOffline}`;
   $('filterReset').hidden = !filterActive();
 
   const body = rows.map(rowHtml).join('');
@@ -2038,6 +2100,11 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterOffline').addEventListener('change', (event) => {
+    offlineFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterReset').addEventListener('click', () => {
     clearTimeout(searchTimer);
     searchTerm = '';
@@ -2046,18 +2113,22 @@ document.addEventListener('DOMContentLoaded', () => {
     industryGroup = '';
     scoreFilter = '';
     favFilter = '';
+    offlineFilter = '';
     closeIndustryPanel();
     $('filterSearch').value = '';
     $('filterArea').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
+    $('filterOffline').value = '';
     loaded = LOAD_STEP;
     renderIndustryUI();
     render();
     toast('已清除筛选');
   });
 
-  loadJobs().catch((error) => toast('读取失败：' + ((error && error.message) || error)));
+  loadJobs()
+    .then(() => syncValidateState())
+    .catch((error) => toast('读取失败：' + ((error && error.message) || error)));
   // 上次没跑完的批量沟通会在这里恢复成可见的进度条
   refreshApplyState();
   // 上次没跑完的任务（可能浏览器重开过）在这里接着显示进度
@@ -2212,6 +2283,23 @@ document.addEventListener('DOMContentLoaded', () => {
   // 后台每推进一条都会写 applyTask，页面靠这个即时刷新，不需要轮询
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if (changes.validateTask) {
+      const before = validateTask;
+      const next = changes.validateTask.newValue || null;
+      validateTask = next;
+      renderValidateButton();
+      const wasRunning = before && before.status === 'running';
+      if (wasRunning && next && (next.status === 'done' || next.status === 'aborted')) {
+        if (next.status === 'aborted') {
+          const why = FAIL_REASON[next.aborted] || next.aborted || '原因未知';
+          toast(`校验中断：连续「${why}」，已确认下架 ${next.closed || 0} 条，其余未校验`);
+        } else {
+          toast(`校验完成：在招 ${next.alive || 0} · 下架 ${next.closed || 0} · 未确认 ${next.unknown || 0}`);
+        }
+        // 结果已落到 jobs：重新读一遍，已下架的行会从默认列表里消失
+        loadJobs().catch(() => {});
+      }
+    }
     if (changes.applyTask) paintApply(changes.applyTask.newValue);
     if (changes.greeted) {
       greetedMap = changes.greeted.newValue && typeof changes.greeted.newValue === 'object' ? changes.greeted.newValue : {};
@@ -2253,6 +2341,51 @@ document.addEventListener('DOMContentLoaded', () => {
   $('bulkClose').addEventListener('click', () => {
     $('bulkBox').dataset.open = '';
     $('bulkBox').hidden = true;
+  });
+
+  // 校验下架：只做标记、不自动删；后台在任意 BOSS 标签页里逐条复查
+  $('btnValidate').addEventListener('click', async () => {
+    const btn = $('btnValidate');
+    btn.disabled = true;
+    let result = null;
+    try {
+      result = await chrome.runtime.sendMessage({ action: 'startValidate' });
+    } catch (error) {
+      result = { success: false, reason: (error && error.message) || '后台无响应' };
+    }
+    if (!result || !result.success || !result.started) {
+      renderValidateButton();
+      toast('无法开始校验：' + ((result && (result.reason || result.error)) || '后台无响应'));
+      return;
+    }
+    toast(`开始校验 ${result.total} 条` + (result.remaining > result.total ? `（共 ${result.remaining} 条待查，本批 ${result.total} 条）` : ''));
+  });
+
+  // 清理已下架：删的只是校验确认过 closedAt 的记录，二次确认防误点
+  $('btnPurgeOffline').addEventListener('click', () => {
+    const btn = $('btnPurgeOffline');
+    const count = jobs.filter((job) => !!job.closedAt).length;
+    if (count === 0) return;
+    const label = `清理已下架（${count}）`;
+    armTwoClick(
+      btn,
+      label,
+      `确认删除 ${count} 条已下架记录？再点一次`,
+      async () => {
+        btn.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({ action: 'purgeOffline' });
+          if (!result || !result.success) throw new Error((result && result.error) || '后台无响应');
+          await loadJobs();
+          toast(`已清理 ${result.removed} 条已下架记录，剩 ${result.total} 条`);
+        } catch (error) {
+          toast('清理失败：' + ((error && error.message) || error));
+          btn.disabled = false;
+          resetTwoClick(btn, label);
+        }
+      },
+      3500
+    );
   });
 
   // 下线岗位一次性清掉：这些岗位补不到 JD，留着只占列表
