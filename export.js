@@ -236,6 +236,78 @@ let timeFrom = '';
 let timeTo = '';
 // 选「下架发现」时默认隐藏会让结果恒为空：自动把下架记录放出来，切走时再恢复，避免动到用户自己的设置
 let timeOfflineAuto = false;
+
+// ---- 薪资筛选（纯逻辑，dev/test-salary-filter.js 直接抠这段做单测） ----
+// 薪资按月薪（K）比较，不算薪数（14 薪等）。岗位区间 [salaryMin, salaryMax] 与所填范围
+// 有交集即命中（只贴端点不算）：只填「最低 20K」时，15-25K 的岗位也会出现（上限高过 20K）。
+// 面议 / 薪资异常 / 没填薪资的记录没有数值区间，不参与筛选（与时间筛「缺字段不命中」同口径）。
+const SALARY_PRESETS = {
+  lt10: { label: '10K以下', from: null, to: 10 },
+  '10-20': { label: '10-20K', from: 10, to: 20 },
+  '20-30': { label: '20-30K', from: 20, to: 30 },
+  '30-50': { label: '30-50K', from: 30, to: 50 },
+  gt50: { label: '50K以上', from: 50, to: null }
+};
+
+function salaryReadNumber(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
+/**
+ * 把最低 / 最高输入换算成区间；两头都无效返回 null（不过滤）。
+ * 只填一头也生效；两头填反了自动摆正。
+ *
+ * @param {string|number} fromText 最低月薪（K）
+ * @param {string|number} toText 最高月薪（K）
+ * @returns {{from:number|null, to:number|null}|null}
+ */
+function salaryBoundsOf(fromText, toText) {
+  let from = salaryReadNumber(fromText);
+  let to = salaryReadNumber(toText);
+  if (from == null && to == null) return null;
+  if (from != null && to != null && from > to) {
+    const tmp = from;
+    from = to;
+    to = tmp;
+  }
+  return { from: from, to: to };
+}
+
+// 岗位的月薪数值区间；没有结构化薪资（面议/异常/空）返回 null
+function salaryRangeOf(job) {
+  if (!job) return null;
+  const min = job.salaryMin;
+  const max = job.salaryMax;
+  if (typeof min !== 'number' || typeof max !== 'number') return null;
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
+  return min <= max ? { min: min, max: max } : { min: max, max: min };
+}
+
+// 岗位区间与筛选区间是否有交集（只贴一个端点不算：10-15K 不算进「10K以下」，30-35K 不算进「20-30K」）
+function salaryHit(job, bounds) {
+  if (!bounds) return true;
+  const range = salaryRangeOf(job);
+  if (!range) return false;
+  if (bounds.from != null && range.max <= bounds.from) return false;
+  if (bounds.to != null && range.min >= bounds.to) return false;
+  return true;
+}
+
+function salaryPresetKey(bounds) {
+  if (!bounds) return '';
+  for (const key of Object.keys(SALARY_PRESETS)) {
+    const preset = SALARY_PRESETS[key];
+    if (preset.from === bounds.from && preset.to === bounds.to) return key;
+  }
+  return '';
+}
+// ---- 薪资筛选纯逻辑结束 ----
+
+let salaryFrom = '';
+let salaryTo = '';
 // 已下架：'' = 隐藏（默认，校验标记为下架的不占列表）/ 'only' = 只看已下架 / 'all' = 全部
 let offlineFilter = '';
 const filtered = [];
@@ -361,6 +433,7 @@ function matchesIndustry(job) {
 function applyFilters() {
   filtered.length = 0;
   const timeBounds = timeBoundsOf(timeRange, timeFrom, timeTo, Date.now());
+  const salaryBounds = salaryBoundsOf(salaryFrom, salaryTo);
   for (const job of jobs) {
     if (areaFilter.size && !areaFilter.has(areaOf(job.location))) continue;
     if (!matchesIndustry(job)) continue;
@@ -368,6 +441,7 @@ function applyFilters() {
     if (favFilter && !isFaved(job.id)) continue;
     if (contactFilter === 'yes' && !greetState(job.id)) continue;
     if (contactFilter === 'no' && greetState(job.id)) continue;
+    if (!salaryHit(job, salaryBounds)) continue;
     if (!timeHit(job, timeField, timeBounds)) continue;
     // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
     if (offlineFilter === '' && job.closedAt) continue;
@@ -431,10 +505,23 @@ function timeFilterLabel() {
   return `${TIME_FIELDS[timeField]}：${text}`;
 }
 
+function salaryRangeText() {
+  const bounds = salaryBoundsOf(salaryFrom, salaryTo);
+  if (!bounds) return '';
+  if (bounds.from != null && bounds.to != null) return `${bounds.from}-${bounds.to}K`;
+  if (bounds.from != null) return `${bounds.from}K以上`;
+  return `${bounds.to}K以下`;
+}
+
+function salaryActive() {
+  return !!salaryBoundsOf(salaryFrom, salaryTo);
+}
+
 function filterLabel() {
   const bits = [];
   if (areaFilter.size) bits.push(areaLabel());
   if (industryPicked.size) bits.push(industryLabel());
+  if (salaryRangeText()) bits.push(`薪资：${salaryRangeText()}`);
   if (timeRangeText()) bits.push(timeFilterLabel());
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
@@ -446,7 +533,7 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter.size || industryPicked.size || timeIsActive() || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
+  return !!(areaFilter.size || industryPicked.size || salaryActive() || timeIsActive() || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
 }
 
 function areaButtonText() {
@@ -603,6 +690,7 @@ function openIndustryPanel() {
   if (!panel) return;
   closeAreaPanel();
   closeTimePanel();
+  closeSalaryPanel();
   const idx = industryIndex();
   // 打开时如果当前浏览的组已不存在，优先跳到已选叶子所在的组
   if (!industryActive || !idx.byGroup.has(industryActive)) {
@@ -630,6 +718,7 @@ function openAreaPanel() {
   if (!panel) return;
   closeIndustryPanel();
   closeTimePanel();
+  closeSalaryPanel();
   renderAreaOptions();
   panel.hidden = false;
   $('areaBtn').setAttribute('aria-expanded', 'true');
@@ -648,6 +737,7 @@ function openTimePanel() {
   if (!panel) return;
   closeIndustryPanel();
   closeAreaPanel();
+  closeSalaryPanel();
   renderTimeUI();
   panel.hidden = false;
   $('timeBtn').setAttribute('aria-expanded', 'true');
@@ -659,6 +749,25 @@ function closeTimePanel() {
   if (!panel || panel.hidden) return;
   panel.hidden = true;
   $('timeBtn').setAttribute('aria-expanded', 'false');
+}
+
+function openSalaryPanel() {
+  const panel = $('salaryPanel');
+  if (!panel) return;
+  closeIndustryPanel();
+  closeAreaPanel();
+  closeTimePanel();
+  renderSalaryUI();
+  panel.hidden = false;
+  $('salaryBtn').setAttribute('aria-expanded', 'true');
+  placePanel(panel, $('salaryBtn'));
+}
+
+function closeSalaryPanel() {
+  const panel = $('salaryPanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  $('salaryBtn').setAttribute('aria-expanded', 'false');
 }
 
 // 统一入口：整组、叶子和「未标注」都从这里切换，多选面板保持展开方便连点
@@ -1681,6 +1790,33 @@ function renderTimeUI() {
   $('filterReset').hidden = !filterActive();
 }
 
+function renderSalaryUI() {
+  const btn = $('salaryBtn');
+  if (!btn) return;
+  const bounds = salaryBoundsOf(salaryFrom, salaryTo);
+  const activeKey = salaryPresetKey(bounds);
+  document.querySelectorAll('#salaryPresets [data-salary]').forEach((chip) => {
+    chip.classList.toggle('on', activeKey === chip.getAttribute('data-salary'));
+  });
+  $('salaryBtnText').textContent = salaryRangeText() || '全部薪资';
+  btn.classList.toggle('on', !!salaryRangeText());
+  const hint = $('salaryHint');
+  if (hint) {
+    const rawF = salaryFrom === '' ? null : Number(salaryFrom);
+    const rawT = salaryTo === '' ? null : Number(salaryTo);
+    const reversed = rawF != null && rawT != null && Number.isFinite(rawF) && Number.isFinite(rawT) && rawF > rawT;
+    hint.textContent = (reversed ? '最低/最高填反了，已按前后顺序查；' : '')
+      + '按月薪（K）比较，与所填范围有交集即命中；面议/异常不参与';
+  }
+  $('filterReset').hidden = !filterActive();
+}
+
+function commitSalaryFilter() {
+  renderSalaryUI();
+  loaded = LOAD_STEP;
+  render();
+}
+
 function commitTimeFilter() {
   syncTimeOffline();
   renderTimeUI();
@@ -1738,6 +1874,7 @@ function render() {
   // 必须在算出可见列表之前调用：收藏/沟通记录清空时它会把筛选条件收回去
   renderFavOption();
   renderContactOption();
+  renderSalaryUI();
   renderTimeUI();
   const visible = sortedJobs(); // 先按当前筛选 + 排序算出可见列表
   const shown = visible.length;
@@ -2525,12 +2662,56 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!$('industryPanel').hidden && !$('industryWrap').contains(event.target)) closeIndustryPanel();
     if (!$('areaPanel').hidden && !$('areaWrap').contains(event.target)) closeAreaPanel();
     if (!$('timePanel').hidden && !$('timeWrap').contains(event.target)) closeTimePanel();
+    if (!$('salaryPanel').hidden && !$('salaryWrap').contains(event.target)) closeSalaryPanel();
   });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     closeIndustryPanel();
     closeAreaPanel();
     closeTimePanel();
+    closeSalaryPanel();
+  });
+  $('salaryBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if ($('salaryPanel').hidden) openSalaryPanel();
+    else closeSalaryPanel();
+  });
+  $('salaryPanel').addEventListener('click', (event) => event.stopPropagation());
+  const onSalaryInput = () => {
+    salaryFrom = $('salaryFrom').value.trim();
+    salaryTo = $('salaryTo').value.trim();
+    commitSalaryFilter();
+  };
+  $('salaryFrom').addEventListener('change', onSalaryInput);
+  $('salaryTo').addEventListener('change', onSalaryInput);
+  $('salaryPresets').addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-salary]');
+    if (!chip) return;
+    const key = chip.getAttribute('data-salary');
+    // 再点一次同一档位 = 取消
+    if (salaryPresetKey(salaryBoundsOf(salaryFrom, salaryTo)) === key) {
+      salaryFrom = '';
+      salaryTo = '';
+    } else {
+      const preset = SALARY_PRESETS[key];
+      salaryFrom = preset.from == null ? '' : String(preset.from);
+      salaryTo = preset.to == null ? '' : String(preset.to);
+    }
+    $('salaryFrom').value = salaryFrom;
+    $('salaryTo').value = salaryTo;
+    commitSalaryFilter();
+  });
+  $('salaryClear').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!salaryBoundsOf(salaryFrom, salaryTo)) {
+      closeSalaryPanel();
+      return;
+    }
+    salaryFrom = '';
+    salaryTo = '';
+    $('salaryFrom').value = '';
+    $('salaryTo').value = '';
+    commitSalaryFilter();
   });
   $('timeBtn').addEventListener('click', (event) => {
     event.stopPropagation();
@@ -2610,9 +2791,12 @@ document.addEventListener('DOMContentLoaded', () => {
     timeFrom = '';
     timeTo = '';
     timeOfflineAuto = false;
+    salaryFrom = '';
+    salaryTo = '';
     closeIndustryPanel();
     closeAreaPanel();
     closeTimePanel();
+    closeSalaryPanel();
     $('filterSearch').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
@@ -2621,6 +2805,8 @@ document.addEventListener('DOMContentLoaded', () => {
     $('timeField').value = 'crawlTime';
     $('timeFrom').value = '';
     $('timeTo').value = '';
+    $('salaryFrom').value = '';
+    $('salaryTo').value = '';
     loaded = LOAD_STEP;
     renderAreaOptions();
     renderIndustryUI();

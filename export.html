@@ -306,6 +306,13 @@
     .time-chip:hover { border-color: var(--brand); color: var(--brand-fg); }
     .time-chip.on { background: var(--brand-tint); border-color: var(--brand); color: var(--brand-fg); font-weight: 600; }
     .time-hint { font-size: 11.5px; color: var(--sub); line-height: 1.5; }
+    /* 薪资筛选面板：最低/最高月薪 + 快捷档位 */
+    .salary-panel { width: 330px; }
+    .salary-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+    .salary-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--fg); }
+    .filters .salary-panel input[type="number"] {
+      flex: 1 1 0; min-width: 0; width: auto; max-width: none; height: 30px; padding: 0 8px; font-size: 12.5px;
+    }
     .ind-empty {
       grid-column: 1 / -1;
       padding: 16px 8px;
@@ -586,6 +593,35 @@
           <div class="ind-body">
             <div class="ind-rail" id="industryRail"></div>
             <div class="ind-grid" id="industryGrid"></div>
+          </div>
+        </div>
+      </div>
+      <div class="ind-wrap" id="salaryWrap">
+        <button class="ind-btn" id="salaryBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="salaryPanel" title="按薪资筛选：填最低 / 最高月薪（K），或点快捷档位；岗位薪资区间与所填范围有交集即命中，面议/异常不参与">
+          <span id="salaryBtnText">全部薪资</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ind-panel salary-panel" id="salaryPanel" role="dialog" aria-label="按薪资筛选" hidden>
+          <div class="ind-hd">
+            <span class="ind-title">按薪资筛选</span>
+            <span class="ind-sub">月薪（K），区间有交集即命中</span>
+            <button class="ind-clear" id="salaryClear" type="button">清空</button>
+          </div>
+          <div class="salary-body">
+            <div class="salary-row">
+              <span class="time-label">月薪范围</span>
+              <input id="salaryFrom" type="number" min="0" step="0.5" inputmode="decimal" placeholder="最低" aria-label="最低月薪（K）">
+              <span class="time-sep">至</span>
+              <input id="salaryTo" type="number" min="0" step="0.5" inputmode="decimal" placeholder="最高" aria-label="最高月薪（K）">
+              <span class="time-sep">K</span>
+            </div>
+            <div class="time-presets" id="salaryPresets" role="group" aria-label="快捷薪资档位">
+              <button class="time-chip" type="button" data-salary="lt10">10K以下</button>
+              <button class="time-chip" type="button" data-salary="10-20">10-20K</button>
+              <button class="time-chip" type="button" data-salary="20-30">20-30K</button>
+              <button class="time-chip" type="button" data-salary="30-50">30-50K</button>
+              <button class="time-chip" type="button" data-salary="gt50">50K以上</button>
+            </div>
+            <div class="time-hint" id="salaryHint">按月薪（K）比较，与所填范围有交集即命中；面议/异常不参与</div>
           </div>
         </div>
       </div>
