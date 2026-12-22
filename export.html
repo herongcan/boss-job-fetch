@@ -286,6 +286,26 @@
       overflow-y: auto;
     }
     .area-list .ind-empty { grid-column: 1 / -1; }
+    /* 时间查询面板：字段 + 快捷档位 + 自定义起止日期 */
+    .time-panel { width: 360px; }
+    .time-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+    .time-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--fg); }
+    .time-label { flex: 0 0 56px; font-size: 12px; color: var(--sub); }
+    .filters .time-panel select,
+    .time-panel select { flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 8px; font-size: 12.5px; }
+    .filters .time-panel input[type="date"],
+    .time-panel input[type="date"] {
+      flex: 0 0 auto; min-width: 0; width: 128px; max-width: none; height: 30px; padding: 0 6px; font-size: 12.5px;
+    }
+    .time-sep { color: var(--sub); font-size: 12px; }
+    .time-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+    .time-chip {
+      padding: 5px 10px; height: 28px; border: 1px solid var(--border-strong); border-radius: 999px;
+      background: var(--card); color: var(--fg); font-size: 12.5px; line-height: 1;
+    }
+    .time-chip:hover { border-color: var(--brand); color: var(--brand-fg); }
+    .time-chip.on { background: var(--brand-tint); border-color: var(--brand); color: var(--brand-fg); font-weight: 600; }
+    .time-hint { font-size: 11.5px; color: var(--sub); line-height: 1.5; }
     .ind-empty {
       grid-column: 1 / -1;
       padding: 16px 8px;
@@ -566,6 +586,41 @@
           <div class="ind-body">
             <div class="ind-rail" id="industryRail"></div>
             <div class="ind-grid" id="industryGrid"></div>
+          </div>
+        </div>
+      </div>
+      <div class="ind-wrap" id="timeWrap">
+        <button class="ind-btn" id="timeBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="timePanel" title="按时间查询：可选首次发现 / 上次确认在招 / 下架发现，支持今天 / 近3天 / 近7天 / 近30天或自定义起止日期，与其它筛选取交集">
+          <span id="timeBtnText">全部时间</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ind-panel time-panel" id="timePanel" role="dialog" aria-label="按时间筛选" hidden>
+          <div class="ind-hd">
+            <span class="ind-title">按时间筛选</span>
+            <span class="ind-sub">选字段与范围，与其它条件取交集</span>
+            <button class="ind-clear" id="timeClear" type="button">清空</button>
+          </div>
+          <div class="time-body">
+            <label class="time-row">
+              <span class="time-label">时间字段</span>
+              <select id="timeField" aria-label="按哪个时间字段筛选">
+                <option value="crawlTime">首次发现时间</option>
+                <option value="aliveAt">上次确认在招时间</option>
+                <option value="closedAt">下架发现时间</option>
+              </select>
+            </label>
+            <div class="time-presets" id="timePresets" role="group" aria-label="快捷时间范围">
+              <button class="time-chip" type="button" data-range="today">今天</button>
+              <button class="time-chip" type="button" data-range="3d">近3天</button>
+              <button class="time-chip" type="button" data-range="7d">近7天</button>
+              <button class="time-chip" type="button" data-range="30d">近30天</button>
+            </div>
+            <div class="time-row">
+              <span class="time-label">自定义</span>
+              <input id="timeFrom" type="date" aria-label="起始日期">
+              <span class="time-sep">至</span>
+              <input id="timeTo" type="date" aria-label="结束日期">
+            </div>
+            <div class="time-hint" id="timeHint">按本地自然日计算；近3天 = 今天及前2天</div>
           </div>
         </div>
       </div>

@@ -133,6 +133,109 @@ let industryActive = '';
 let favFilter = '';
 // 沟通状态：'' = 全部 / 'yes' = 已沟通（greeted 里有记录，含待核对）/ 'no' = 未沟通
 let contactFilter = '';
+
+// ---- 时间筛选（纯逻辑，dev/test-time-filter.js 直接抠这段做单测） ----
+// 职位每天更新，数据页的「时间」列只是一个展示列；这里给一个可按字段 + 范围查的入口。
+// 字段：首次发现（crawlTime）/ 上次确认在招（aliveAt）/ 下架发现（closedAt）。
+// 范围：今天 / 近3天 / 近7天 / 近30天 / 自定义起止日期，均按本地自然日算。
+const TIME_DAY_MS = 24 * 60 * 60 * 1000;
+const TIME_FIELDS = {
+  crawlTime: '首次发现',
+  aliveAt: '上次确认在招',
+  closedAt: '下架发现'
+};
+const TIME_RANGE_DAYS = { today: 1, '3d': 3, '7d': 7, '30d': 30 };
+const TIME_RANGE_LABELS = { today: '今天', '3d': '近3天', '7d': '近7天', '30d': '近30天' };
+
+function timeToMs(value) {
+  if (value == null || value === '') return NaN;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  const text = String(value).trim();
+  if (!text) return NaN;
+  if (/^\d+$/.test(text)) return Number(text);
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function timeValueOf(job, field) {
+  if (!job) return NaN;
+  if (field === 'crawlTime') return timeToMs(job.crawlTime);
+  if (field === 'aliveAt') return timeToMs(job.aliveAt);
+  if (field === 'closedAt') return timeToMs(job.closedAt);
+  return NaN;
+}
+
+// 本地自然日零点，offsetDays 可为负 / 正；用日期构造而不是加减 24h，避开夏令时那些坑
+function localDayStart(ms, offsetDays) {
+  const d = new Date(Number(ms));
+  if (!Number.isFinite(d.getTime())) return NaN;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + (Number(offsetDays) || 0)).getTime();
+}
+
+// 'YYYY-MM-DD'（input[type=date] 的值）→ 本地零点毫秒；非法日期返回 NaN
+function parseLocalDay(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || '').trim());
+  if (!m) return NaN;
+  const y = Number(m[1]);
+  const mon = Number(m[2]);
+  const day = Number(m[3]);
+  const d = new Date(y, mon - 1, day);
+  if (d.getFullYear() !== y || d.getMonth() !== mon - 1 || d.getDate() !== day) return NaN;
+  return d.getTime();
+}
+
+/**
+ * 把范围换算成时间戳闭区间；无有效范围返回 null（= 不过滤）。
+ * 预设档位按自然日含今天：今天 = [今天00:00, 明天00:00)，近3天 = [今天往前2天00:00, 明天00:00)。
+ * 自定义：只填起 / 只填止都生效；起止填反了自动摆正。
+ *
+ * @param {string} range '' | 'today' | '3d' | '7d' | '30d' | 'custom'
+ * @param {string} fromText 起始日期 YYYY-MM-DD
+ * @param {string} toText 结束日期 YYYY-MM-DD
+ * @param {number} [now] 当前时间，测试可注入
+ * @returns {{from:number,to:number}|null}
+ */
+function timeBoundsOf(range, fromText, toText, now) {
+  if (!range) return null;
+  const at = now == null ? Date.now() : now;
+  const days = TIME_RANGE_DAYS[range];
+  if (days) {
+    return {
+      from: localDayStart(at, -(days - 1)),
+      to: localDayStart(at, 1) - 1
+    };
+  }
+  if (range !== 'custom') return null;
+  let f = parseLocalDay(fromText);
+  let t = parseLocalDay(toText);
+  const hasF = Number.isFinite(f);
+  const hasT = Number.isFinite(t);
+  if (!hasF && !hasT) return null;
+  if (hasF && hasT && f > t) {
+    const tmp = f;
+    f = t;
+    t = tmp;
+  }
+  return {
+    from: hasF ? f : -Infinity,
+    to: hasT ? localDayStart(t, 1) - 1 : Infinity
+  };
+}
+
+// 这条岗位在所选字段上有没有落在区间里；没有该字段的记录不命中（不是「时间未知也算」）
+function timeHit(job, field, bounds) {
+  if (!bounds) return true;
+  const at = timeValueOf(job, field);
+  return Number.isFinite(at) && at >= bounds.from && at <= bounds.to;
+}
+// ---- 时间筛选纯逻辑结束 ----
+
+let timeField = 'crawlTime';
+let timeRange = '';
+let timeFrom = '';
+let timeTo = '';
+// 选「下架发现」时默认隐藏会让结果恒为空：自动把下架记录放出来，切走时再恢复，避免动到用户自己的设置
+let timeOfflineAuto = false;
 // 已下架：'' = 隐藏（默认，校验标记为下架的不占列表）/ 'only' = 只看已下架 / 'all' = 全部
 let offlineFilter = '';
 const filtered = [];
@@ -257,6 +360,7 @@ function matchesIndustry(job) {
 
 function applyFilters() {
   filtered.length = 0;
+  const timeBounds = timeBoundsOf(timeRange, timeFrom, timeTo, Date.now());
   for (const job of jobs) {
     if (areaFilter.size && !areaFilter.has(areaOf(job.location))) continue;
     if (!matchesIndustry(job)) continue;
@@ -264,6 +368,7 @@ function applyFilters() {
     if (favFilter && !isFaved(job.id)) continue;
     if (contactFilter === 'yes' && !greetState(job.id)) continue;
     if (contactFilter === 'no' && greetState(job.id)) continue;
+    if (!timeHit(job, timeField, timeBounds)) continue;
     // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
     if (offlineFilter === '' && job.closedAt) continue;
     if (offlineFilter === 'only' && !job.closedAt) continue;
@@ -300,10 +405,37 @@ function areaLabel() {
   return `地区已选 ${areaFilter.size} 个`;
 }
 
+function timeRangeText() {
+  if (TIME_RANGE_LABELS[timeRange]) return TIME_RANGE_LABELS[timeRange];
+  if (timeRange !== 'custom') return '';
+  const f = parseLocalDay(timeFrom);
+  const t = parseLocalDay(timeTo);
+  const hasF = Number.isFinite(f);
+  const hasT = Number.isFinite(t);
+  if (!hasF && !hasT) return '';
+  if (hasF && hasT) {
+    const lo = f <= t ? f : t;
+    const hi = f <= t ? t : f;
+    return `${shortDate(lo)}~${shortDate(hi)}`;
+  }
+  return hasF ? `${shortDate(f)} 起` : `截至 ${shortDate(t)}`;
+}
+
+function timeIsActive() {
+  return !!timeBoundsOf(timeRange, timeFrom, timeTo, Date.now());
+}
+
+function timeFilterLabel() {
+  const text = timeRangeText();
+  if (!text) return '';
+  return `${TIME_FIELDS[timeField]}：${text}`;
+}
+
 function filterLabel() {
   const bits = [];
   if (areaFilter.size) bits.push(areaLabel());
   if (industryPicked.size) bits.push(industryLabel());
+  if (timeRangeText()) bits.push(timeFilterLabel());
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
   if (favFilter) bits.push('只看已收藏');
@@ -314,7 +446,7 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter.size || industryPicked.size || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
+  return !!(areaFilter.size || industryPicked.size || timeIsActive() || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
 }
 
 function areaButtonText() {
@@ -469,6 +601,8 @@ function placePanel(panel, btn) {
 function openIndustryPanel() {
   const panel = $('industryPanel');
   if (!panel) return;
+  closeAreaPanel();
+  closeTimePanel();
   const idx = industryIndex();
   // 打开时如果当前浏览的组已不存在，优先跳到已选叶子所在的组
   if (!industryActive || !idx.byGroup.has(industryActive)) {
@@ -494,6 +628,8 @@ function closeIndustryPanel() {
 function openAreaPanel() {
   const panel = $('areaPanel');
   if (!panel) return;
+  closeIndustryPanel();
+  closeTimePanel();
   renderAreaOptions();
   panel.hidden = false;
   $('areaBtn').setAttribute('aria-expanded', 'true');
@@ -505,6 +641,24 @@ function closeAreaPanel() {
   if (!panel || panel.hidden) return;
   panel.hidden = true;
   $('areaBtn').setAttribute('aria-expanded', 'false');
+}
+
+function openTimePanel() {
+  const panel = $('timePanel');
+  if (!panel) return;
+  closeIndustryPanel();
+  closeAreaPanel();
+  renderTimeUI();
+  panel.hidden = false;
+  $('timeBtn').setAttribute('aria-expanded', 'true');
+  placePanel(panel, $('timeBtn'));
+}
+
+function closeTimePanel() {
+  const panel = $('timePanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  $('timeBtn').setAttribute('aria-expanded', 'false');
 }
 
 // 统一入口：整组、叶子和「未标注」都从这里切换，多选面板保持展开方便连点
@@ -1482,6 +1636,58 @@ function renderContactOption() {
   }
 }
 
+const TIME_FIELD_HINTS = {
+  crawlTime: '首次发现 = 本地第一次采集到这条岗位的时间，老记录都有',
+  aliveAt: '上次确认在招 = 「校验下架」最近一次确认还在招的时间；没校验过的记录不参与',
+  closedAt: '下架发现 = 「校验下架」确认下架的时间；查这个字段会自动显示已下架记录'
+};
+
+// 「下架发现」配合默认「隐藏已下架」会恒为空：自动把下架记录放出来，切走时恢复
+function syncTimeOffline() {
+  const select = $('filterOffline');
+  if (!select) return;
+  const active = timeIsActive();
+  if (timeField === 'closedAt' && active && offlineFilter === '') {
+    offlineFilter = 'all';
+    timeOfflineAuto = true;
+    select.value = 'all';
+    return;
+  }
+  if (timeOfflineAuto && (timeField !== 'closedAt' || !active)) {
+    if (offlineFilter === 'all') {
+      offlineFilter = '';
+      select.value = '';
+    }
+    timeOfflineAuto = false;
+  }
+}
+
+function renderTimeUI() {
+  const btn = $('timeBtn');
+  if (!btn) return;
+  if ($('timeField')) $('timeField').value = timeField;
+  document.querySelectorAll('#timePresets [data-range]').forEach((chip) => {
+    chip.classList.toggle('on', timeRange === chip.getAttribute('data-range'));
+  });
+  $('timeBtnText').textContent = timeRangeText() || '全部时间';
+  btn.classList.toggle('on', !!timeRangeText());
+  const hint = $('timeHint');
+  if (hint) {
+    const f = parseLocalDay(timeFrom);
+    const t = parseLocalDay(timeTo);
+    const reversed = timeRange === 'custom' && Number.isFinite(f) && Number.isFinite(t) && f > t;
+    hint.textContent = (reversed ? '起止日期填反了，已按前后顺序查询；' : '') + TIME_FIELD_HINTS[timeField];
+  }
+  $('filterReset').hidden = !filterActive();
+}
+
+function commitTimeFilter() {
+  syncTimeOffline();
+  renderTimeUI();
+  loaded = LOAD_STEP;
+  render();
+}
+
 // ---- 「校验下架」任务状态 ----
 // 判定逻辑与后台共用 ValidatePlan，按钮上的「待查 N 条」和真正下发的任务才不会对不上
 const VALIDATE_PLAN = typeof ValidatePlan !== 'undefined' ? ValidatePlan : null;
@@ -1532,6 +1738,7 @@ function render() {
   // 必须在算出可见列表之前调用：收藏/沟通记录清空时它会把筛选条件收回去
   renderFavOption();
   renderContactOption();
+  renderTimeUI();
   const visible = sortedJobs(); // 先按当前筛选 + 排序算出可见列表
   const shown = visible.length;
   const total = jobs.length;
@@ -1581,7 +1788,7 @@ function render() {
       ? '暂无数据<br>打开 BOSS 直聘职位列表页，扩展会自动采集；<br>或回到侧边栏点击「补全岗位详情」。'
       : allOffline
         ? `没有可展示的岗位<br>全部 ${total} 条都被标记为「已下架」，可在筛选里切到「只看已下架」查看或清理。`
-        : '没有匹配的岗位<br>换个关键词，或点上方「清除筛选」试试。';
+        : '没有匹配的岗位<br>换个关键词或时间范围，或点上方「清除筛选」试试。';
     wrap.innerHTML = `<div class="empty">${message}</div>`;
     $('previewNote').textContent = `共 0 条${filterLabel() ? ' · ' + filterLabel() : ''}${hiddenOffline}`;
     $('filterReset').hidden = !filterActive();
@@ -2317,11 +2524,56 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (event) => {
     if (!$('industryPanel').hidden && !$('industryWrap').contains(event.target)) closeIndustryPanel();
     if (!$('areaPanel').hidden && !$('areaWrap').contains(event.target)) closeAreaPanel();
+    if (!$('timePanel').hidden && !$('timeWrap').contains(event.target)) closeTimePanel();
   });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     closeIndustryPanel();
     closeAreaPanel();
+    closeTimePanel();
+  });
+  $('timeBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if ($('timePanel').hidden) openTimePanel();
+    else closeTimePanel();
+  });
+  $('timePanel').addEventListener('click', (event) => event.stopPropagation());
+  $('timeField').addEventListener('change', (event) => {
+    timeField = event.target.value;
+    commitTimeFilter();
+  });
+  $('timePresets').addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-range]');
+    if (!chip) return;
+    const range = chip.getAttribute('data-range');
+    // 再点一次同一个档位 = 取消
+    timeRange = timeRange === range ? '' : range;
+    timeFrom = '';
+    timeTo = '';
+    $('timeFrom').value = '';
+    $('timeTo').value = '';
+    commitTimeFilter();
+  });
+  const onTimeDateChange = () => {
+    timeFrom = $('timeFrom').value || '';
+    timeTo = $('timeTo').value || '';
+    timeRange = (timeFrom || timeTo) ? 'custom' : '';
+    commitTimeFilter();
+  };
+  $('timeFrom').addEventListener('change', onTimeDateChange);
+  $('timeTo').addEventListener('change', onTimeDateChange);
+  $('timeClear').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!timeRange && !timeFrom && !timeTo) {
+      closeTimePanel();
+      return;
+    }
+    timeRange = '';
+    timeFrom = '';
+    timeTo = '';
+    $('timeFrom').value = '';
+    $('timeTo').value = '';
+    commitTimeFilter();
   });
   $('filterScore').addEventListener('change', (event) => {
     scoreFilter = event.target.value;
@@ -2340,6 +2592,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('filterOffline').addEventListener('change', (event) => {
     offlineFilter = event.target.value;
+    timeOfflineAuto = false;
     loaded = LOAD_STEP;
     render();
   });
@@ -2352,13 +2605,22 @@ document.addEventListener('DOMContentLoaded', () => {
     favFilter = '';
     contactFilter = '';
     offlineFilter = '';
+    timeField = 'crawlTime';
+    timeRange = '';
+    timeFrom = '';
+    timeTo = '';
+    timeOfflineAuto = false;
     closeIndustryPanel();
     closeAreaPanel();
+    closeTimePanel();
     $('filterSearch').value = '';
     $('filterScore').value = '';
     $('filterFav').value = '';
     $('filterContact').value = '';
     $('filterOffline').value = '';
+    $('timeField').value = 'crawlTime';
+    $('timeFrom').value = '';
+    $('timeTo').value = '';
     loaded = LOAD_STEP;
     renderAreaOptions();
     renderIndustryUI();
