@@ -1272,6 +1272,40 @@
     return { box: box, text: sentTextOf(box) };
   }
 
+  /**
+   * 找「您与该Boss已沟通过，是否就新职位…继续沟通」弹窗。
+   * 点「立即沟通」时，如果这个 Boss 之前聊过（但投的是另一个岗位），BOSS 会弹这个框；
+   * 不点「沟通新职位」，要么停在这一步，要么跳到聊天页后旧脚本已被销毁、队列永远等不到结果。
+   */
+  function findSwitchDialog() {
+    let tip = null;
+    const marks = Array.from(document.querySelectorAll('div, section, span, h3, p'));
+    for (const el of marks) {
+      if (!visible(el)) continue;
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text.length > 260) continue;
+      if (text.indexOf('已沟通过') >= 0 && text.indexOf('新职位') >= 0 && text.indexOf('继续沟通') >= 0) {
+        tip = el;
+        break;
+      }
+    }
+    if (!tip) return null;
+    let okBtn = null;
+    for (const el of Array.from(document.querySelectorAll('button, a, [role="button"]'))) {
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text === '沟通新职位' && visible(el)) { okBtn = el; break; }
+    }
+    if (!okBtn) {
+      for (const el of Array.from(document.querySelectorAll('span, div'))) {
+        if ((el.children || []).length) continue;
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text === '沟通新职位' && visible(el)) { okBtn = el; break; }
+      }
+    }
+    if (!okBtn) return null;
+    return { box: tip, okBtn: okBtn, text: (tip.textContent || '').replace(/\s+/g, ' ').trim() };
+  }
+
   // BOSS 拒绝发送时不会弹确认框，只在页面顶部飘一句提示。
   // 这类提示必须认出来：点了按钮却没有确认弹窗，如果一律记成「已发」，
   // 会把被拒的岗位算成联系过，后面再也不会重试。
@@ -1687,6 +1721,254 @@
     return matched ? matched[1] : '';
   }
 
+  // 跨页接力的活跃打招呼任务：点「立即沟通」可能整页跳到聊天页（同一位 Boss 换职位），
+  // 旧详情页脚本会被销毁。把「扩展正在替谁发、发什么」落一份到 storage，
+  // 新页面才能认出「已沟通过」弹窗并接着回传结果。5 分钟过期，避免残留。
+  const GREET_ACTIVE_KEY = 'greetActive';
+  const GREET_ACTIVE_TTL = 5 * 60 * 1000;
+
+  function cleanActiveMap(map, now) {
+    const out = map && typeof map === 'object' ? Object.assign({}, map) : {};
+    const t = now || Date.now();
+    for (const key of Object.keys(out)) {
+      if (!out[key] || t - (out[key].at || 0) > GREET_ACTIVE_TTL) delete out[key];
+    }
+    return out;
+  }
+
+  async function markGreetActive(entry) {
+    if (!entry || !entry.jobId) return;
+    try {
+      const st = await chrome.storage.local.get(GREET_ACTIVE_KEY);
+      const map = cleanActiveMap(st && st[GREET_ACTIVE_KEY]);
+      map[entry.jobId] = Object.assign({}, entry, { at: Date.now() });
+      await chrome.storage.local.set({ [GREET_ACTIVE_KEY]: map });
+    } catch (error) {
+      // 写不进去只会影响换页后的接力，不影响当前页流程
+    }
+  }
+
+  async function clearGreetActive(jobId) {
+    const id = String(jobId || '');
+    if (!id) return;
+    try {
+      const st = await chrome.storage.local.get(GREET_ACTIVE_KEY);
+      const raw = st && st[GREET_ACTIVE_KEY];
+      if (!raw || typeof raw !== 'object' || !raw[id]) return;
+      const map = cleanActiveMap(raw);
+      delete map[id];
+      await chrome.storage.local.set({ [GREET_ACTIVE_KEY]: map });
+    } catch (error) {
+      // 清不掉也有过期兜底
+    }
+  }
+
+  // 结果回传只在这里落一次：单条/批量、详情页/聊天页都汇到 report。
+  function makeGreetReport(jobId, batch) {
+    const tag = gtag(batch || null);
+    return function report(status, reason, sent) {
+      gpanel(tag + ' · ' + gresult(status, reason, sent));
+      clearGreetActive(jobId);
+      if (batch) {
+        glog('回传后台 · ' + status + (reason ? '/' + reason : '') + ' · 游标前进到下一条');
+        reportGreet({
+          jobId: jobId,
+          status: status,
+          reason: reason || '',
+          sent: sent || '',
+          taskId: batch.taskId
+        });
+        return;
+      }
+      if (status !== 'greeted' || !jobId) {
+        glog('不记「已联系」· status=' + status + (reason ? '/' + reason : '') + '（单条只在真发出后落库）');
+        return;
+      }
+      try {
+        const reply = chrome.runtime.sendMessage({
+          action: 'greetDone',
+          jobId: jobId,
+          sent: sent || '',
+          unverified: reason === 'unverified',
+          hold: reason === 'unverified' || reason === 'preset-mismatch'
+        });
+        glog('回传后台 greetDone · ' + (sent ? '「' + gcut(sent, 40) + '」' : '未读到正文') +
+          (reason ? ' · reason=' + reason : ''));
+        if (reply && reply.then) {
+          reply.then((res) => {
+            if (res && res.success) {
+              glog('已记「已联系」· ' + (reason === 'unverified'
+                ? '没抓到确认，列表标黄待核对'
+                : reason === 'preset-mismatch'
+                  ? '内容与话术不一致，列表标绿（去 BOSS 改预设语）'
+                  : '已确认，列表标绿'));
+            } else {
+              gwarn('记账失败 · ' + ((res && res.reason) || '后台无响应'));
+            }
+          }).catch(() => gwarn('记账失败 · 后台未响应'));
+        }
+      } catch (error) {
+        gwarn('记账失败 · ' + (error && error.message ? error.message : error));
+      }
+    };
+  }
+
+  // 当前会话里「我」发出的消息按文本计数。弹窗点「沟通新职位」后 BOSS 若自动发了招呼语，
+  // 会话里会多出一条己方消息；按计数比较能兼容列表整体重渲染。
+  function outgoingTextsOfChat() {
+    const counts = new Map();
+    let record = null;
+    try { record = document.querySelector('.chat-record'); } catch (error) { record = null; }
+    if (!record) return counts;
+    let items = [];
+    try { items = Array.from(record.querySelectorAll('.message-item')); } catch (error) { items = []; }
+    for (const item of items) {
+      const cls = String(item.className || '');
+      const mine = cls.indexOf('item-myself') !== -1 || !!item.querySelector('.item-myself');
+      if (!mine) continue;
+      let node = null;
+      try { node = item.querySelector('.message-content .text') || item.querySelector('.text'); } catch (error) { node = null; }
+      const text = chatText(node || item);
+      if (!text) continue;
+      counts.set(text, (counts.get(text) || 0) + 1);
+    }
+    return counts;
+  }
+
+  // 聊天页等「同一位 Boss 已沟通过」弹窗出现，匹配到活跃任务后接管。
+  let switchWatchStarted = false;
+  async function watchSwitchFromChat() {
+    if (switchWatchStarted) return;
+    switchWatchStarted = true;
+    let map = null;
+    try {
+      const st = await chrome.storage.local.get(GREET_ACTIVE_KEY);
+      map = st && st[GREET_ACTIVE_KEY];
+    } catch (error) {
+      map = null;
+    }
+    const cleaned = cleanActiveMap(map);
+    const entries = Object.keys(cleaned).map((k) => cleaned[k]).filter((e) => e && e.jobId);
+    if (!entries.length) {
+      switchWatchStarted = false;
+      return;
+    }
+    const norm = (str) => String(str || '').replace(/[\s()（）\-—_·•【】\[\]]+/g, '').toLowerCase();
+    const pick = (text) => {
+      const nt = norm(text);
+      const hit = entries.find((e) => e.title && nt.indexOf(norm(e.title)) >= 0);
+      if (hit) return hit;
+      // 标题没匹配上时，只有一条活跃任务才认，避免误点别的弹窗
+      return entries.length === 1 ? entries[0] : null;
+    };
+    const deadline = Date.now() + 20000;
+    glog('聊天页等待「同一位 Boss 换职位」弹窗 · 活跃任务 ' + entries.length + ' 条');
+    const timer = setInterval(() => {
+      if (Date.now() > deadline) {
+        clearInterval(timer);
+        switchWatchStarted = false;
+        return;
+      }
+      const dlg = findSwitchDialog();
+      if (!dlg) return;
+      const entry = pick(dlg.text);
+      if (!entry) return;
+      clearInterval(timer);
+      switchWatchStarted = false;
+      runSwitchFromChat(dlg, entry);
+    }, 300);
+  }
+
+  // 已经跳到聊天页后的接管：点「沟通新职位」，再看 BOSS 是自动发了招呼语、
+  // 弹了「已向BOSS发送消息」确认框，还是切换后给了输入框（那就由扩展填话术并发送）。
+  function runSwitchFromChat(dlg, entry) {
+    const jobId = String(entry.jobId || (entry.batch && entry.batch.jobId) || '');
+    if (!jobId) return;
+    const batch = entry.batch && typeof entry.batch === 'object' ? entry.batch : null;
+    const task = {
+      text: entry.text || '',
+      closeOnDone: !!entry.closeOnDone,
+      company: entry.company || '',
+      title: entry.title || '',
+      batch: batch
+    };
+    const tag = gtag(batch);
+    const who = gcut(entry.company || '', 18);
+    if (batch) batchBanner(batch, jobId);
+    const report = makeGreetReport(jobId, batch);
+    const before = outgoingTextsOfChat();
+    glog('命中「已沟通过，是否就新职位继续沟通」弹窗 · 新职位「' + (entry.title || '') + '」→ 自动点「沟通新职位」');
+    gpanel(tag + (who ? ' · ' + who : '') + ' · 同一位 Boss 已沟通过 → 自动点「沟通新职位」');
+    overlay('ok', '同一位 Boss，已点「沟通新职位」', '更换沟通职位会通知 Boss，正在确认这条招呼是否发出…', '');
+
+    let settled = false;
+    let observer = null;
+    let timer = null;
+    const clickedAt = Date.now();
+    const stop = () => {
+      if (observer) { try { observer.disconnect(); } catch (error) { /* ignore */ } observer = null; }
+      if (timer) { clearInterval(timer); timer = null; }
+    };
+    const finish = (status, reason, sent) => {
+      if (settled) return;
+      settled = true;
+      stop();
+      report(status, reason, sent);
+    };
+    const inspect = () => {
+      if (settled) return;
+      const dialog = findSentDialog();
+      if (dialog) {
+        const sent = dialog.text || '';
+        glog('命中信号 = 「已向BOSS发送消息」弹窗' + (sent ? ' · 正文「' + gcut(sent, 40) + '」' : ' · 但正文为空'));
+        setTimeout(() => closeDialog(dialog.box), 1200);
+        overlay('ok', '已发出', 'BOSS 已发送「' + (sent || '预设招呼语').slice(0, 60) + '」。', '');
+        if (task.text && sent && !sameText(task.text, sent)) return finish('greeted', 'preset-mismatch', sent);
+        return finish('greeted', 'auto-preset', sent);
+      }
+      // 点完「沟通新职位」后会话里新增了己方消息：BOSS 已就新职位发出招呼语
+      const nowCounts = outgoingTextsOfChat();
+      for (const [text, count] of nowCounts) {
+        if (count > (before.get(text) || 0)) {
+          glog('命中信号 = 会话里新增己方消息「' + gcut(text, 40) + '」');
+          overlay('ok', '已发出', 'BOSS 已就新职位发出「' + text.slice(0, 60) + '」。', '');
+          if (task.text && !sameText(task.text, text)) return finish('greeted', 'preset-mismatch', text);
+          return finish('greeted', 'switch-sent', text);
+        }
+      }
+      // 留 1.8 秒给 BOSS 切换职位上下文：旧会话本来就有输入框，立刻填会发错上下文
+      if (Date.now() - clickedAt > 1800 && !findSwitchDialog()) {
+        const editor = findEditor();
+        if (editor) {
+          glog('命中信号 = 切换职位后出现聊天输入框 → 填话术并自动发送');
+          settled = true;
+          stop();
+          finishWithEditor(editor, task, report, true);
+        }
+      }
+    };
+    try {
+      observer = new MutationObserver(inspect);
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    } catch (error) {
+      observer = null;
+    }
+    timer = setInterval(inspect, 350);
+    dispatchClick(dlg.okBtn);
+    setTimeout(() => {
+      if (settled) return;
+      const quota = findQuotaToast();
+      if (quota) {
+        gwarn('BOSS 拒了这一条 · 页面提示「' + gcut(quota, 40) + '」');
+        overlay('warn', 'BOSS 拒了这一条', quota, '');
+        return finish('failed', 'quota');
+      }
+      gwarn('点「沟通新职位」后 15 秒没等到发送信号 → 记「待确认」');
+      overlay('warn', '已切换职位，但没抓到发送确认', '先去【消息】里看一眼这条有没有发出去，列表会标黄待确认。', '');
+      finish('greeted', 'unverified');
+    }, 15000);
+  }
+
   /**
    * 打开详情页后检查有没有待填的话术。
    * 任务由数据页写进 storage（greetTasks 以 jobId 为键），这里按当前 URL 取自己那条，
@@ -1696,11 +1978,12 @@
     let tasks;
     try {
       const stored = await chrome.storage.local.get('greetTasks');
-      tasks = stored && stored.greetTasks && typeof stored.greetTasks === 'object' ? stored.greetTasks : null;
+      tasks = stored && stored.greetTasks && typeof stored.greetTasks === 'object' ? stored.greetTasks : {};
     } catch (error) {
+      if (isChatPage()) watchSwitchFromChat();
       return;
     }
-    if (!tasks) return;
+    if (!tasks) tasks = {};
 
     // 过期的顺手清掉：5 分钟还没用上的任务，多半是人已经走开了
     const now = Date.now();
@@ -1725,11 +2008,23 @@
         // 清理失败不影响主流程
       }
     }
-    if (!task) return;
+    if (!task) {
+      // 已经跳到聊天页（同一位 Boss 换职位）：等弹窗出现并接管
+      if (isChatPage()) watchSwitchFromChat();
+      return;
+    }
 
     // 批量任务会带 batch 元信息：用它画顶部进度条，并把结果回报给后台推进游标
     const batch = task.batch && typeof task.batch === 'object' ? task.batch : null;
     const jobId = batch ? String(batch.jobId || id) : String(id || '');
+    await markGreetActive({
+      jobId: jobId,
+      text: task.text || '',
+      company: (batch && batch.company) || task.company || '',
+      title: (batch && batch.title) || task.title || '',
+      closeOnDone: !!task.closeOnDone,
+      batch: batch
+    });
     if (batch) batchBanner(batch, jobId);
 
     // 单条与批量都代点。差别只剩「等多久才点」：
@@ -1756,6 +2051,7 @@
       overlay('warn', '没找到「立即沟通」按钮', '页面可能改版了。话术已复制，手动贴进聊天框即可。', '复制话术', () =>
         copyText(task.text)
       );
+      clearGreetActive(jobId);
       if (batch) reportGreet({ jobId: jobId, status: 'failed', reason: 'no-button', taskId: batch.taskId });
       return;
     }
@@ -1767,58 +2063,7 @@
         (dwell > 0 ? '停留 ' + gsec(dwell) + ' 后自动发送' : '立即自动发送')
     );
 
-    const report = (status, reason, sent) => {
-      // 第二/三行：结论只在这里落一次（单条、批量、填话术路径最后都汇到 report）
-      gpanel(tag + ' · ' + gresult(status, reason, sent));
-      if (batch) {
-        glog('回传后台 · ' + status + (reason ? '/' + reason : '') + ' · 游标前进到下一条');
-        reportGreet({
-          jobId: jobId,
-          status: status,
-          reason: reason || '',
-          sent: sent || '',
-          taskId: batch.taskId
-        });
-        return;
-      }
-      // 单条也要在「真的发出去」之后才落痕迹。数据页原来一点就写 greeted，
-      // 会把没发的算成已发，去重就失效了。
-      // unverified 是「点了但没抓到 BOSS 确认」——仍要记，只是标黄，
-      // 静默丢弃会让同一家 HR 被重复打扰。
-      if (status !== 'greeted' || !jobId) {
-        glog('不记「已联系」· status=' + status + (reason ? '/' + reason : '') + '（单条只在真发出后落库）');
-        return;
-      }
-      try {
-        const reply = chrome.runtime.sendMessage({
-          action: 'greetDone',
-          jobId: jobId,
-          sent: sent || '',
-          unverified: reason === 'unverified',
-          // 「待确认」「BOSS 发的是预设语」这两个结论要人再看一眼，
-          // 页面别按默认节奏关，多留几秒。
-          hold: reason === 'unverified' || reason === 'preset-mismatch'
-        });
-        glog('回传后台 greetDone · ' + (sent ? '「' + gcut(sent, 40) + '」' : '未读到正文') +
-          (reason ? ' · reason=' + reason : ''));
-        // 落库结果在后台，这里顺带把它带回控制台，省得再去开 Service Worker 面板
-        if (reply && reply.then) {
-          reply.then((res) => {
-            if (res && res.success) {
-              glog('已记「已联系」· ' + (reason === 'unverified'
-                ? '没抓到确认，列表标黄待核对'
-                : reason === 'preset-mismatch'
-                  ? '内容与话术不一致，列表标绿（去 BOSS 改预设语）'
-                  : '已确认，列表标绿'));
-            } else {
-              gwarn('记账失败 · ' + ((res && res.reason) || '后台无响应'));
-            }
-          }).catch(() => gwarn('记账失败 · 后台未响应'));
-        }
-      } catch (error) {
-        gwarn('记账失败 · ' + (error && error.message ? error.message : error));
-      }
-    };
+    const report = makeGreetReport(jobId, batch);
 
     // 按钮文案决定 BOSS 接下来做什么，这不能猜：
     // 「立即沟通」= 服务端直接发出预设招呼语，不打开输入框；
@@ -1955,6 +2200,9 @@
     let cancelWait = null;
     // 数据页上的暂停/结束不经过这个页面，只能靠任务状态变化得知
     let taskWatch = null;
+    // 同一位 Boss 换职位时的二次确认框只代点一次
+    let switchClicked = false;
+    let silenceTimer = null;
     const batchId = task.batch && task.batch.taskId ? String(task.batch.taskId) : '';
     const startedId = currentJobId();
     const startLabel = (button.textContent || '').trim();
@@ -1970,6 +2218,7 @@
       if (glowTimer) clearInterval(glowTimer);
       if (observer) observer.disconnect();
       if (countdownTimer) clearInterval(countdownTimer);
+      if (silenceTimer) clearTimeout(silenceTimer);
       if (cancelScheduled === cancelWait) cancelScheduled = null;
       if (taskWatch) {
         chrome.storage.onChanged.removeListener(taskWatch);
@@ -1979,6 +2228,7 @@
       glowTimer = null;
       observer = null;
       countdownTimer = null;
+      silenceTimer = null;
     };
 
     const finish = (status, reason, sent) => {
@@ -1999,6 +2249,22 @@
     // 顺序即可信度：弹窗正文 > 按钮翻成「继续沟通」> 聊天框打开 > 整页跳走
     const inspect = () => {
       if (settled) return;
+
+      // 同一 Boss 之前聊过、但投的是另一个岗位：BOSS 会先弹这个框。
+      // 不点「沟通新职位」这条就停住了，所以由扩展代点一次，再继续等后续信号。
+      const sw = findSwitchDialog();
+      if (sw) {
+        if (!switchClicked) {
+          switchClicked = true;
+          glog('命中「已沟通过，是否就新职位继续沟通」弹窗 → 自动点「沟通新职位」');
+          gpanel(tag + ' · 同一位 Boss 已沟通过 → 自动点「沟通新职位」');
+          overlay('ok', '同一位 Boss，已点「沟通新职位」', '更换沟通职位会通知 Boss，正在确认这条招呼是否发出…', '');
+          clickedAt = Date.now();
+          dispatchClick(sw.okBtn);
+          armSilence(15000);
+        }
+        return;
+      }
 
       const dialog = findSentDialog();
       if (dialog) {
@@ -2058,6 +2324,28 @@
     const WAY_NAME = { auto: '自动 · 单条立即', timer: '自动 · 倒计时到点', key: '键盘提前', mouse: '人工点击' };
     // 侧边栏那一行用更短的写法：面板窄，一行太长会被截掉尾巴
     const WAY_SHORT = { auto: '自动（单条立即）', timer: '自动（倒计时到点）', key: '你按空格提前', mouse: '你自己点的' };
+    // 迟迟等不到任何信号时兜底记「待确认」；点了「沟通新职位」会重置成 15 秒
+    function armSilence(ms) {
+      if (silenceTimer) clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => {
+        if (settled) return;
+        const quota = findQuotaToast();
+        if (quota) {
+          gwarn('BOSS 拒了这一条 · 页面提示「' + gcut(quota, 40) + '」');
+          overlay('warn', 'BOSS 拒了这一条', quota, '');
+          return finish('failed', 'quota');
+        }
+        gwarn('点击后 ' + Math.round(ms / 1000) + ' 秒没等到任何信号（无弹窗 / 按钮未变 / 无输入框 / 未跳转）→ 记「待确认」');
+        overlay(
+          'warn',
+          '点了但没抓到确认',
+          'BOSS 没弹确认框，先记为「待确认」。去【消息】里看一眼这条到底发出去没有。',
+          ''
+        );
+        finish('greeted', 'unverified');
+      }, ms);
+    }
+
     function begin(way) {
       // begun 防重复：倒计时到点会自动调一次，人在这之前按了空格又会调一次，
       // 没有这个门就会连点两下——那是最容易被看成脚本的行为
@@ -2096,23 +2384,7 @@
 
       // 12 秒没有任何可见结果：先查是不是被 BOSS 拒了。查不出就记「待确认」，
       // 宁可标黄让人去看一眼，也不要静默丢掉——丢掉就会重复骚扰。
-      setTimeout(() => {
-        if (settled) return;
-        const quota = findQuotaToast();
-        if (quota) {
-          gwarn('BOSS 拒了这一条 · 页面提示「' + gcut(quota, 40) + '」');
-          overlay('warn', 'BOSS 拒了这一条', quota, '');
-          return finish('failed', 'quota');
-        }
-        gwarn('点击后 12 秒没等到任何信号（无弹窗 / 按钮未变 / 无输入框 / 未跳转）→ 记「待确认」');
-        overlay(
-          'warn',
-          '点了但没抓到确认',
-          'BOSS 没弹确认框，先记为「待确认」。去【消息】里看一眼这条到底发出去没有。',
-          ''
-        );
-        finish('greeted', 'unverified');
-      }, 12000);
+      armSilence(12000);
     }
 
     function onMouse(event) {
