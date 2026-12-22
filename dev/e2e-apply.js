@@ -586,6 +586,29 @@ function makeCert(dir) {
     fs.writeFileSync(path.join(shotDir, 'apply-progress.png'), Buffer.from(shot.data, 'base64'));
     info('截图 → dev/shots/apply-progress.png');
 
+    // 完成后面板不能一直挂着：有「关闭」按钮，点了清 idle 但保留 greeted
+    const closeState = await seed.eval(`({
+      hidden: document.getElementById('applyClose').hidden,
+      abortHidden: document.getElementById('applyAbort').hidden
+    })`);
+    if (!closeState.hidden && closeState.abortHidden) ok('完成后显示「关闭」、隐藏「放弃」');
+    else bad('完成态按钮不对', JSON.stringify(closeState));
+    await seed.eval(`document.getElementById('applyClose').click()`);
+    await sleep(900);
+    const afterClose = await seed.eval(`(async () => {
+      const st = await chrome.storage.local.get(['applyTask', 'greeted']);
+      const t = st.applyTask || {};
+      return {
+        status: t.status,
+        boxHidden: document.getElementById('applyBox').hidden,
+        greeted: !!((st.greeted || {})['job-2'])
+      };
+    })()`);
+    if (afterClose.status === 'idle' && afterClose.boxHidden) ok('点「关闭」后任务清成 idle，完成面板收起');
+    else bad('关闭没生效', JSON.stringify(afterClose));
+    if (afterClose.greeted) ok('关闭只收起面板，不动已沟通记录');
+    else bad('关闭把 greeted 弄丢了');
+
     console.log('\n== 10. 侧边栏：打分 / 沟通两条进度（只读 + 转发既有 action）==');
     // 这块补的是「人只盯着侧栏」的场景。批量在跑时看不到还剩几条，
     // 就会误判成卡住而手动去点页面——那正是我们最不想要的人工干预。

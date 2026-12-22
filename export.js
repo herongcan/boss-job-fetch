@@ -1880,8 +1880,11 @@ function render() {
   const shown = visible.length;
   const total = jobs.length;
   const withDesc = jobs.filter((job) => job.description).length;
+  const offlineCount = jobs.filter((job) => !!job.closedAt).length;
 
   $('statTotal').textContent = total;
+  $('statOffline').textContent = `已下架 ${offlineCount}`;
+  $('statOffline').classList.toggle('has', offlineCount > 0);
   $('statDesc').textContent = withDesc;
   $('statCoverage').textContent = total === 0 ? '0%' : Math.round((withDesc / total) * 100) + '%';
 
@@ -1899,7 +1902,6 @@ function render() {
   resetTwoClick($('btnPurge'), purgeLabel);
 
   // 校验下架：确认下架的记录默认隐藏，按钮上给出去重后的条数
-  const offlineCount = jobs.filter((job) => !!job.closedAt).length;
   const purgeOfflineLabel = offlineCount > 0 ? `清理已下架（${offlineCount}）` : '清理已下架';
   $('btnPurgeOffline').textContent = purgeOfflineLabel;
   $('btnPurgeOffline').disabled = offlineCount === 0;
@@ -2304,6 +2306,7 @@ function paintApply(task) {
   $('applyPause').hidden = !running;
   $('applyResume').hidden = t.status !== 'paused';
   $('applyAbort').hidden = t.status === 'done';
+  $('applyClose').hidden = t.status !== 'done';
 
   const notes = [];
   if (t.status === 'waiting') {
@@ -2998,6 +3001,13 @@ document.addEventListener('DOMContentLoaded', () => {
       resetTwoClick($('applyAbort'), '放弃');
       toast('已放弃本轮');
     });
+  });
+
+  // 完成后的「关闭」：只把已结束的任务清成 idle，不动 greeted / applyLog，
+  // 否则刷新页面后这块完成面板还会一直挂在顶上
+  $('applyClose').addEventListener('click', async () => {
+    const reply = await chrome.runtime.sendMessage({ action: 'applyDismiss' });
+    paintApply(reply && reply.task);
   });
 
   // 后台每推进一条都会写 applyTask，页面靠这个即时刷新，不需要轮询

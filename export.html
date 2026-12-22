@@ -130,6 +130,9 @@
       box-shadow: var(--card-shadow);
     }
     .card .label { font-size: 12px; color: var(--sub); margin-bottom: 6px; }
+    .card .label-row { display: flex; align-items: baseline; gap: 8px; }
+    .card .label-sub { font-size: 11px; color: var(--sub); white-space: nowrap; }
+    .card .label-sub.has { color: var(--tag-warn-fg); font-weight: 600; }
     .card .value { font-size: 22px; font-weight: 600; color: var(--brand); line-height: 1; }
     .card .value.muted { color: var(--muted); font-size: 15px; font-weight: 500; }
 
@@ -559,7 +562,7 @@
     </header>
 
     <div class="cards">
-      <div class="card"><div class="label">岗位总数</div><div class="value" id="statTotal">0</div></div>
+      <div class="card"><div class="label label-row"><span>岗位总数</span><span class="label-sub" id="statOffline" title="「校验下架」确认已下架、默认隐藏的记录数">已下架 0</span></div><div class="value" id="statTotal">0</div></div>
       <div class="card"><div class="label">含岗位详情</div><div class="value" id="statDesc">0</div></div>
       <div class="card"><div class="label">字段完整度</div><div class="value" id="statCoverage">0%</div></div>
       <div class="card"><div class="label">最近更新</div><div class="value muted" id="statUpdated">—</div></div>
@@ -722,6 +725,7 @@
           <button class="ghost" id="applyPause" type="button">暂停</button>
           <button class="ghost" id="applyResume" type="button" hidden>继续</button>
           <button class="ghost" id="applyAbort" type="button">放弃</button>
+          <button class="ghost" id="applyClose" type="button" hidden>关闭</button>
         </div>
       </div>
       <div class="bulk-track" id="applyTrack"><div class="bulk-fill" id="applyFill"></div></div>

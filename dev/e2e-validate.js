@@ -330,6 +330,8 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
       purge: document.getElementById('btnPurgeOffline').textContent,
       purgeDisabled: document.getElementById('btnPurgeOffline').disabled,
       validate: document.getElementById('btnValidate').textContent,
+      statOffline: document.getElementById('statOffline').textContent,
+      statOfflineHas: document.getElementById('statOffline').classList.contains('has'),
       badges: Array.from(document.querySelectorAll('#tableWrap tbody tr .tag')).map((el) => el.textContent).filter((t) => t === '已下架').length
     }))()`);
     if (view.rows === 3) ok('默认只展示 3 条（在招 / 未确认 / 刚确认在招）');
@@ -340,6 +342,8 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     else bad('清理按钮不对', JSON.stringify({ purge: view.purge, disabled: view.purgeDisabled }));
     if (view.validate === '校验下架（待查 1）') ok('校验按钮显示待查 1 条（只有 403 那条还没结论）');
     else bad('校验按钮文案不对', view.validate);
+    if (view.statOffline === '已下架 4' && view.statOfflineHas) ok('岗位总数旁显示已下架数：' + view.statOffline);
+    else bad('已下架计数不对', JSON.stringify({ text: view.statOffline, has: view.statOfflineHas }));
 
     const timeView = await driver.eval(`(() => {
       const cell = (id) => {

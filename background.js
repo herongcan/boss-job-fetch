@@ -1434,6 +1434,19 @@ async function handle(message, sender) {
     return { success: true, task: task, summary: ApplyQueue.summarize(task) };
   }
 
+  if (action === 'applyDismiss') {
+    // 已完成的任务点「关闭」：清成 idle 让面板收起，保留 greeted / applyLog 记录
+    const state = await readApply();
+    if (state.task.status !== 'done') {
+      return { success: true, task: state.task, summary: ApplyQueue.summarize(state.task) };
+    }
+    const staleTabId = state.task.tabId;
+    const task = ApplyQueue.normalizeTask({});
+    await writeApplyTask(task);
+    closeTabSoon(staleTabId);
+    return { success: true, task: task, summary: ApplyQueue.summarize(task) };
+  }
+
   if (action === 'applyReset') {
     // 放弃本轮：队列页也没必要留着，否则会一直停在某个详情页上没人管
     const state = await readApply();
