@@ -5,17 +5,25 @@
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.ValidatePlan = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
-  // 已确认在招的记录 7 天内不再复查：越新的岗位越可能还在，反复查它既慢又招风控
-  const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
   // 一次下发全部待查记录：不再按 50 条分批，点一次就把所有需要复查的岗位都查完。
   // 单条节奏、冷却与熔断仍在内容脚本里（遇到连续风控会自动中断，已下的结论照常回写）。
   const BATCH = Infinity;
 
+  // 按本地自然日比较：职位每天都会更新，当天确认在招的当天不重复查，
+  // 过了零点自动回到「待查」——这就是每日重置可校验数量的口径。
+  function sameLocalDay(a, b) {
+    const da = new Date(Number(a));
+    const db = new Date(Number(b));
+    return da.getFullYear() === db.getFullYear()
+      && da.getMonth() === db.getMonth()
+      && da.getDate() === db.getDate();
+  }
+
   /**
    * 这条记录还需不需要校验。
-   * - 已经标了下架（closedAt）：等用户清理或查看，不再浪费请求
-   * - 有效期内确认过在招（aliveAt）：跳过
-   * - 其余（尤其是有 JD、从没校验过的老记录）：要查
+   * - 已经标了下架（closedAt）：永久退出校验，不参与每日重置
+   * - 今天已经确认过在招（aliveAt 与当前同一自然日）：今天跳过，明天重新可查
+   * - 其余（从没查过、昨天或更早确认在招）：要查
    *
    * @param {object} job 岗位记录
    * @param {number} [now] 当前时间戳（毫秒），便于测试注入
@@ -25,7 +33,7 @@
     if (!job || !job.id) return false;
     if (job.closedAt) return false;
     const at = now == null ? Date.now() : now;
-    if (job.aliveAt && at - job.aliveAt < FRESH_MS) return false;
+    if (job.aliveAt && sameLocalDay(job.aliveAt, at)) return false;
     return true;
   }
 
@@ -69,8 +77,8 @@
   }
 
   return {
-    FRESH_MS: FRESH_MS,
     BATCH: BATCH,
+    sameLocalDay: sameLocalDay,
     needsCheck: needsCheck,
     pendingCount: pendingCount,
     buildTasks: buildTasks

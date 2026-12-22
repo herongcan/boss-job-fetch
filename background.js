@@ -943,7 +943,7 @@ async function handle(message, sender) {
     const jobs = await readJobs();
     const plan = ValidatePlan.buildTasks(jobs);
     if (plan.tasks.length === 0) {
-      return { success: true, started: false, reason: '没有需要校验的记录（都确认在招或已标下架）', remaining: 0 };
+      return { success: true, started: false, reason: '今天没有需要校验的记录（今天都已确认在招，或已标下架）', remaining: 0 };
     }
 
     const stored = await chrome.storage.local.get([PROGRESS_KEY, VALIDATE_KEY]);

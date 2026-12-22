@@ -1516,6 +1516,18 @@ async function syncValidateState() {
   }
 }
 
+// 「待查 N 条」按自然日重置：跨零点或页面从后台切回来时刷新按钮，
+// 否则一个开着的标签页会一直停在昨天的数字上。
+function scheduleValidateRollover() {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1);
+  const wait = Math.min(Math.max(next.getTime() - now.getTime(), 1000), 2147483647);
+  setTimeout(() => {
+    renderValidateButton();
+    scheduleValidateRollover();
+  }, wait);
+}
+
 function render() {
   // 必须在算出可见列表之前调用：收藏/沟通记录清空时它会把筛选条件收回去
   renderFavOption();
@@ -2355,8 +2367,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   loadJobs()
-    .then(() => syncValidateState())
+    .then(() => {
+      syncValidateState();
+      scheduleValidateRollover();
+    })
     .catch((error) => toast('读取失败：' + ((error && error.message) || error)));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) renderValidateButton();
+  });
   // 上次没跑完的批量沟通会在这里恢复成可见的进度条
   refreshApplyState();
   // 上次没跑完的任务（可能浏览器重开过）在这里接着显示进度

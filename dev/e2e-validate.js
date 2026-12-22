@@ -5,7 +5,7 @@
  * 覆盖：
  *   1. 三态判定：在招 / 明确下架（404、关闭文案、跳转到别的岗位）/ 未知（403）不误标；
  *   2. 下架页仍保留 JD 容器时也必须判 closed（关闭文案优先），补全同样不把关闭页当正文；
- *   3. 任务选择：7 天内确认在招的、已标下架的都不发请求；
+ *   3. 任务选择：今天已确认在招的、已标下架的都不发请求（次日会重置回待查）；
  *   4. 结果落库：aliveAt / closedAt + closedReason，未知不写任何字段；
  *   5. 数据页：默认隐藏已下架、可切「只看已下架」、行上有标记、清理已下架二次确认后只删这些；
  *   6. 进度写 validateTask（与补全的 progress 分开），日志进侧边栏 logs。
@@ -198,13 +198,14 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     await sleep(1000);
 
     const now = Date.now();
+    const todayStart = new Date(now).setHours(0, 0, 0, 0);
     const seed = [
       { id: ALIVE_ID, title: '在招岗位', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${ALIVE_ID}.html`, detailSource: 'detail-page', crawlTime: new Date(now - 20 * 86400000).toISOString() },
       { id: DEAD404_ID, title: '404 岗位', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${DEAD404_ID}.html`, detailSource: 'detail-page', crawlTime: new Date(now - 19 * 86400000).toISOString() },
       { id: DEADTEXT_ID, title: '文案关闭岗位', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${DEADTEXT_ID}.html`, detailSource: 'detail-page', crawlTime: new Date(now - 18 * 86400000).toISOString() },
       { id: REDIRECT_ID, title: '跳转岗位', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${REDIRECT_ID}.html`, detailSource: 'detail-page', crawlTime: new Date(now - 17 * 86400000).toISOString() },
       { id: UNKNOWN_ID, title: '风控岗位', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${UNKNOWN_ID}.html`, detailSource: 'detail-page', crawlTime: new Date(now - 16 * 86400000).toISOString() },
-      { id: FRESH_ID, title: '刚确认在招', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${FRESH_ID}.html`, detailSource: 'detail-page', aliveAt: now - 86400000, crawlTime: new Date(now - 15 * 86400000).toISOString() },
+      { id: FRESH_ID, title: '刚确认在招', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${FRESH_ID}.html`, detailSource: 'detail-page', aliveAt: todayStart, crawlTime: new Date(now - 15 * 86400000).toISOString() },
       { id: MARKED_ID, title: '已标下架', description: '旧 JD', url: `https://www.zhipin.com/job_detail/${MARKED_ID}.html`, detailSource: 'detail-page', closedAt: now - 86400000, closedReason: 'http-404', crawlTime: new Date(now - 14 * 86400000).toISOString() }
     ];
     await driver.eval(`chrome.storage.local.set({ jobs: ${JSON.stringify(seed)} }).then(() => true)`);
@@ -252,7 +253,7 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     const started = await driver.eval(`chrome.runtime.sendMessage({ action: 'startValidate' })`);
     if (started && started.success && started.started) ok('startValidate 启动成功');
     else bad('启动失败', JSON.stringify(started));
-    if (started && started.total === 5) ok('本批 5 条（跳过 7 天内确认在招 + 已标下架）');
+    if (started && started.total === 5) ok('本批 5 条（跳过今天已确认在招 + 已标下架）');
     else bad('本批条数不对', String(started && started.total));
     if (started && started.remaining === 5) ok('remaining = 5');
     else bad('remaining 不对', String(started && started.remaining));
@@ -304,7 +305,7 @@ const listPage = () => head('BOSS直聘') + '<div class="job-list">列表</div><
     }
     {
       const j = byId[FRESH_ID];
-      if (j && j.aliveAt === now - 86400000 && !j.closedAt) ok('7 天内确认在招：原 aliveAt 未动');
+      if (j && j.aliveAt === todayStart && !j.closedAt) ok('当天已确认在招：原 aliveAt 未动');
       else bad('跳过项被改了', JSON.stringify(j));
     }
     {
