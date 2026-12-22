@@ -302,6 +302,22 @@ function mergeJobs(base, incoming) {
       next.publishHintAt = new Date().toISOString();
     }
 
+    // 详情页成功重抓但没解析出薪资时，别把旧的残缺值（如 "-K"）留在库里：
+    // isBlank 会跳过空值，不主动清掉的话「补全」永远清不了 invalid，记录会一直算异常
+    if (
+      raw.detailSource === 'detail-page' &&
+      isBlank(raw.salary) &&
+      prev &&
+      prev.salary &&
+      !isValidSalary(prev.salary) &&
+      prev.salary.indexOf('面议') === -1
+    ) {
+      delete next.salary;
+      delete next.salaryMin;
+      delete next.salaryMax;
+      delete next.salaryMonths;
+    }
+
     next.id = id;
     if (!next.url) next.url = `https://www.zhipin.com/job_detail/${id}.html`;
     if (raw.detailSource === 'failed') {
@@ -1155,6 +1171,31 @@ async function handle(message, sender) {
         await chrome.storage.local.set(payload);
       }
       return { success: true, removed, total: keep.length };
+    });
+  }
+
+  // 薪资体检里手动修正/清除残缺薪资：只改 salary，结构化字段重新算
+  if (action === 'fixSalary') {
+    const id = String(message.id || '').trim();
+    if (!id) return { success: false, reason: '缺少岗位 ID' };
+    const salary = String(message.salary == null ? '' : message.salary).trim();
+    if (salary && salary.indexOf('面议') === -1 && !isValidSalary(salary)) {
+      return {
+        success: false,
+        reason: '薪资格式不对：请填如 20-30K、15-25K·14薪 或 面议；留空保存则清除这条异常薪资'
+      };
+    }
+    return withLock(async () => {
+      const jobs = await readJobs();
+      const index = jobs.findIndex((job) => job && String(job.id) === id);
+      if (index < 0) return { success: false, reason: '记录已不存在，刷新后再试' };
+      const next = { ...jobs[index] };
+      if (salary) next.salary = salary;
+      else delete next.salary;
+      const fixed = applySalaryStructure(next);
+      jobs[index] = fixed;
+      await chrome.storage.local.set({ [STORAGE_KEY]: jobs });
+      return { success: true, job: fixed, status: fixed.salaryStatus, total: jobs.length };
     });
   }
 

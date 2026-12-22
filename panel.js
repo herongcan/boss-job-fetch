@@ -1244,6 +1244,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   $('quickBtn').addEventListener('click', quickExtract);
 
+  // 薪资异常提示直接当入口用：点一下打开数据页，在「薪资体检」里修正
+  $('salaryWarn').addEventListener('click', () => {
+    openInThisWindow(chrome.runtime.getURL('export.html'));
+  });
+
   $('exportBtn').addEventListener('click', () => {
     // 侧边栏不关闭，另开一个标签页看数据。必须钉在当前窗口，
     // 否则无痕窗口里点会在普通窗口弹出数据页，登录态就串了。

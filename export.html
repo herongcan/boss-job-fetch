@@ -368,6 +368,21 @@
       justify-content: space-between;
       gap: 12px;
     }
+    .diag-row { margin-top: 10px; padding: 9px 11px; background: var(--diag-bg); border-radius: 6px; }
+    .diag-fix-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+    .diag-input {
+      flex: 1;
+      min-width: 220px;
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .diag-input:focus { border-color: var(--brand); }
 
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
@@ -696,6 +711,7 @@
       <button class="ghost" id="btnBackup" type="button" title="导出完整快照：岗位 + 契合度评分 + 收藏 + 求职画像，清空或换机器后可原样恢复">导出备份</button>
       <button class="ghost" id="btnRestore" type="button" title="从备份文件恢复岗位、评分、收藏与画像">导入备份</button>
       <button class="ghost" id="btnCopy">复制 JSON 到剪贴板</button>
+      <button class="ghost" id="btnSalaryCheck" type="button" title="检查薪资解析异常的记录，可直接修正或清除残缺薪资">薪资体检</button>
       <button class="ghost" id="btnValidate" type="button" title="逐条重新打开岗位详情页，判断是否还在招；只做标记、不自动删除，一次下发全部待查，可续跑；待查数量每天自动重置（当天查过的次日可再查，已下架的不再参与）">校验下架</button>
       <button class="ghost" id="btnPurgeOffline" type="button" title="删除「校验下架」确认下架的记录">清理已下架</button>
       <button class="ghost" id="btnPurge">清理已关闭</button>
@@ -771,8 +787,8 @@
 
     <div class="panel" id="diagPanel" style="display:none; margin-bottom:18px;">
       <div class="panel-head">
-        <span>数据体检 · 薪资字段</span>
-        <span id="diagSummary"></span>
+        <span>薪资体检</span>
+        <span style="display:flex; align-items:center; gap:10px;"><span id="diagSummary"></span><button class="ghost" id="diagClose" type="button" style="height:26px;padding:0 10px;font-size:12px">收起</button></span>
       </div>
       <div id="diagBody" style="padding:14px 18px; font-size:13px; line-height:1.9;"></div>
     </div>

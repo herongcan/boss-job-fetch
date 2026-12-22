@@ -189,6 +189,8 @@
     .stats .bad-line { margin-top: 4px; font-size: 12px; line-height: 1.6; }
     .warn-line { color: var(--warn-fg); }
     .bad-line { color: var(--danger-fg); }
+    .bad-line.bad-link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+    .bad-line.bad-link:hover { opacity: .8; }
 
     button {
       padding: 10px;
@@ -566,7 +568,7 @@
         <div class="cell"><span class="k">已收集</span><b id="total">0</b><span class="k">个</span></div>
         <div class="cell"><span class="k">含 JD</span><b id="withDesc">0</b><span class="k">个</span></div>
       </div>
-      <div id="salaryWarn" class="bad-line" hidden>薪资异常 <b id="badSalary">0</b> 条，可在数据页做体检</div>
+      <div id="salaryWarn" class="bad-line bad-link" hidden title="点击打开数据页，在「薪资体检」里查看并修正">薪资异常 <b id="badSalary">0</b> 条，去数据页「薪资体检」处理 →</div>
       <div id="failWarn" class="warn-line" hidden>抓取失败 <b id="failedNum">0</b> 条<span id="closedNote"></span></div>
     </div>
 

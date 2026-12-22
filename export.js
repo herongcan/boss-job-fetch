@@ -1886,6 +1886,12 @@ function render() {
   $('statOffline').textContent = `已下架 ${offlineCount}`;
   $('statOffline').classList.toggle('has', offlineCount > 0);
   $('statDesc').textContent = withDesc;
+  const invalidSalary = jobs.filter((job) => job.salaryStatus === 'invalid').length;
+  $('btnSalaryCheck').textContent = invalidSalary > 0 ? `薪资体检（${invalidSalary}）` : '薪资体检';
+  $('btnSalaryCheck').disabled = invalidSalary === 0;
+  $('btnSalaryCheck').title = invalidSalary > 0
+    ? `有 ${invalidSalary} 条薪资解析异常，点击查看并修正`
+    : '没有薪资异常的记录';
   $('statCoverage').textContent = total === 0 ? '0%' : Math.round((withDesc / total) * 100) + '%';
 
   let updatedAt = '';
@@ -2065,7 +2071,8 @@ function runDiagnostics() {
         const raw = job.salary || '';
         const hasPua = PUA_RE.test(raw);
         const badge = hasPua ? '<span class="tag warn">私有区字符</span>' : '<span class="tag">纯 ASCII 残缺</span>';
-        return `<div style="margin-top:10px; padding:9px 11px; background:var(--diag-bg); border-radius:6px;">
+        const idAttr = escapeAttr(String(job.id || ''));
+        return `<div class="diag-row" data-fix-id="${idAttr}">
           <div><b>${index + 1}. ${escapeHtml(job.title || '(无标题)')}</b> ${badge}</div>
           <div style="font-family:ui-monospace,monospace; font-size:12px; color:var(--muted);">
             原文 ${escapeHtml(JSON.stringify(raw))} ｜ 字符数 ${Array.from(raw).length}
@@ -2073,19 +2080,46 @@ function runDiagnostics() {
           <div style="font-family:ui-monospace,monospace; font-size:12px; color:var(--sub); word-break:break-all;">
             码位 ${escapeHtml(codepoints(raw))}
           </div>
+          <div class="diag-fix-row">
+            <input class="diag-input" type="text" data-fix-input="${idAttr}" placeholder="填正确薪资，如 20-30K / 15-25K·14薪 / 面议；留空保存 = 清除这条残缺薪资" autocomplete="off">
+            <button class="ghost" type="button" data-fix-save="${idAttr}">保存修正</button>
+          </div>
         </div>`;
       })
       .join('');
     parts.push(
       `<div style="margin-top:12px;"><b>异常明细</b>${
         invalid.length > 10 ? `（前 10 条，共 ${invalid.length} 条）` : ''
-      }${rows}</div>`
+      } · 可在下面直接修正薪资，或留空保存清除残缺值</div>${rows}`
     );
   } else {
     parts.push('<div style="margin-top:8px; color:var(--tag-detail-fg);">薪资字段全部可解析，无需处理。</div>');
   }
 
   body.innerHTML = parts.join('');
+}
+
+// 薪资体检里保存一条修正：输入为空表示清除残缺值（记为未采集薪资）
+async function saveSalaryFix(row) {
+  if (!row) return;
+  const id = row.dataset.fixId || '';
+  const input = row.querySelector('input[data-fix-input]');
+  const btn = row.querySelector('button[data-fix-save]');
+  const salary = input ? input.value.trim() : '';
+  if (btn) btn.disabled = true;
+  try {
+    const reply = await chrome.runtime.sendMessage({ action: 'fixSalary', id: id, salary: salary });
+    if (!reply || !reply.success) {
+      if (btn) btn.disabled = false;
+      return toast((reply && reply.reason) || '保存失败');
+    }
+    await loadJobs();
+    if ($('diagPanel').style.display !== 'none') runDiagnostics();
+    toast(salary ? `薪资已改为 ${salary}` : '已清除残缺薪资，不再算异常');
+  } catch (error) {
+    if (btn) btn.disabled = false;
+    toast('保存失败：' + ((error && error.message) || error));
+  }
 }
 
 // ---- 打招呼：开页面 + 代点 + 记录 ----
@@ -3071,6 +3105,28 @@ document.addEventListener('DOMContentLoaded', () => {
   $('bulkClose').addEventListener('click', () => {
     $('bulkBox').dataset.open = '';
     $('bulkBox').hidden = true;
+  });
+
+  // 薪资体检：查看异常明细并直接修正/清除
+  $('btnSalaryCheck').addEventListener('click', () => {
+    runDiagnostics();
+    const panel = $('diagPanel');
+    if (panel.scrollIntoView) panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  });
+  $('diagClose').addEventListener('click', () => {
+    $('diagPanel').style.display = 'none';
+  });
+  $('diagBody').addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-fix-save]');
+    if (!btn) return;
+    saveSalaryFix(btn.closest('[data-fix-id]'));
+  });
+  $('diagBody').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    const input = event.target.closest('input[data-fix-input]');
+    if (!input) return;
+    event.preventDefault();
+    saveSalaryFix(input.closest('[data-fix-id]'));
   });
 
   // 校验下架：只做标记、不自动删；后台在任意 BOSS 标签页里逐条复查
