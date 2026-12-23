@@ -630,6 +630,33 @@ async function waitUntil(page, expr, timeout) {
     await dash.eval(`document.getElementById('compCancel').click()`);
     await waitUntil(dash, `document.getElementById('compConfirm').hidden`);
 
+    console.log('\n== 7b. 会员专享：不限次，过期体验版不算次数 ==');
+    serverState.vip = { vipStatus: 1, endDate: '2026.12.25', privilegeCount: 8 };
+    serverState.instances = {
+      usingList: [{ encryptUserItemId: 'vip-1', itemName: '竞争力分析器', totalCount: 30, leftCount: 3, expireStr: '2026.12.25', status: 1, saleType: 12, saleTypeLabel: 'VIP专享', geekVipItem: true }],
+      newList: [
+        { encryptUserItemId: 'old-1', itemName: '竞争力分析器', status: 2, totalCount: 0, leftCount: 0, expireStr: '已过期', saleTypeLabel: '体验版' },
+        { encryptUserItemId: 'old-2', itemName: '竞争力分析器', status: 2, totalCount: 0, leftCount: 0, expireStr: '已过期', saleTypeLabel: '体验版' }
+      ],
+      usedList: []
+    };
+    await dash.eval(`document.getElementById('btnCompetitive').click()`);
+    await waitUntil(dash, `!document.getElementById('compConfirm').hidden && document.getElementById('compConfirmMeta').textContent === '本次分析 2 条 · 会员不限次'`, 10000);
+    p = await readUi();
+    if (/会员权益不限次（剩余 3 天）/.test(p.text)) ok('会员专享识别为不限次，显示剩余天数而非 30 次');
+    else bad('会员不限次展示不对', p.text.slice(0, 250));
+    if (p.summary === '会员不限次') ok('摘要显示：会员不限次');
+    else bad('会员摘要不对', p.summary);
+    if (/会员权益：竞争分析器不限次（剩余 3 天）/.test(p.confirm.note) && !/可用次数不够/.test(p.confirm.note)) ok('确认区只列勾选岗位，不因过期待遇截断');
+    else bad('会员确认区文案不对', p.confirm.note);
+    const beforeVipBatch = requests.length;
+    await dash.eval(`document.getElementById('compStart').click()`);
+    await waitUntil(dash, `/竞争力分析完成：成功 2 条/.test(document.getElementById('toast').textContent)`, 20000);
+    const vipUses = requests.slice(beforeVipBatch).filter((r) => r.path === '/wapi/zpitem/web/competitive/use');
+    if (vipUses.length === 2 && vipUses.every((r) => /encryptUserItemId=vip-1/.test(r.body))) ok('会员批量 2 条都带同一个会员实例 id');
+    else bad('会员批量 use 请求不对', JSON.stringify(vipUses.map((r) => r.body)));
+    serverState.instances = { usingList: [], newList: [{ encryptUserItemId: 'ui-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31' }], usedList: [] };
+
     console.log('\n== 8. use 返回 600050（次数用完）：第一条失败即停止，不拉 report、不写库 ==');
     serverState.instances.newList[0].totalCount = 2;
     serverState.useCode = 600050;

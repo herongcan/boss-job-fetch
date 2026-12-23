@@ -149,9 +149,9 @@ const statResp = {
   code: 0,
   zpData: {
     myItemListBeanUnite: {
-      usingList: [{ encryptUserItemId: 'u-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31' }],
+      usingList: [{ encryptUserItemId: 'u-1', itemName: '竞争分析器', totalCount: 2, leftCount: 2, expireStr: '2026.12.31', status: 1 }],
       newList: [
-        { encryptUserItemId: 'u-2', itemName: '竞争分析器', totalCount: 0 },
+        { encryptUserItemId: 'u-2', itemName: '竞争分析器', totalCount: 1, expireStr: '2026.12.31', status: 1 },
         { encryptUserItemId: '', itemName: '无 id 的忽略' }
       ],
       usedList: [{ encryptUserItemId: 'u-3', itemName: '已用过' }]
@@ -159,13 +159,61 @@ const statResp = {
   }
 };
 eq('只取 usingList + newList，忽略 usedList 与空 id', CP.pickInstances(statResp), [
-  { encryptUserItemId: 'u-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31', state: 'using' },
-  { encryptUserItemId: 'u-2', itemName: '竞争分析器', totalCount: 0, expireStr: '', state: 'new' }
+  { encryptUserItemId: 'u-1', itemName: '竞争分析器', totalCount: 2, leftCount: 2, unlimited: false, expireStr: '2026.12.31', state: 'using' },
+  { encryptUserItemId: 'u-2', itemName: '竞争分析器', totalCount: 1, leftCount: 1, unlimited: false, expireStr: '2026.12.31', state: 'new' }
 ]);
-eq('可用次数：2 + 1（无 totalCount 的实例按 1 次）', CP.usableCount(CP.pickInstances(statResp)), 3);
+eq('可用次数按 leftCount 累加：2 + 1', CP.usableCount(CP.pickInstances(statResp)), 3);
 eq('没有统计结构 → 空数组', CP.pickInstances({ code: 0, zpData: {} }), []);
 eq('报错响应 → 空数组', CP.pickInstances({ code: 7 }), []);
 eq('空实例 → 0 次', CP.usableCount([]), 0);
+
+// 真实统计返回（2026-12-23 抓包）：会员专享 leftCount=3 是剩余天数（不是 30 次），
+// newList 两条体验版 status=2/已过期 不能算成 2 次，所以旧算法算出 30+2=32 是错的。
+const realStatResp = {
+  code: 0,
+  zpData: {
+    myItemListBeanUnite: {
+      usingList: [{
+        encryptUserItemId: 'vip-1', itemName: '竞争力分析器', status: 1, totalCount: 30, leftCount: 3,
+        expireStr: '2026.12.25', saleType: 12, saleTypeLabel: 'VIP专享', geekVipItem: true
+      }],
+      newList: [
+        { encryptUserItemId: 'old-1', itemName: '竞争力分析器', status: 2, totalCount: 0, leftCount: 0, expireStr: '已过期', saleTypeLabel: '体验版' },
+        { encryptUserItemId: 'old-2', itemName: '竞争力分析器', status: 2, totalCount: 0, leftCount: 0, expireStr: '已过期', saleTypeLabel: '体验版' }
+      ],
+      usedList: []
+    }
+  }
+};
+const realInst = CP.pickInstances(realStatResp);
+eq('已过期实例被过滤（只剩会员权益 1 个）', realInst.length, 1);
+eq('会员专享标记 unlimited', realInst[0].unlimited, true);
+eq('会员剩余天数 = leftCount（3 天）', realInst[0].leftCount, 3);
+eq('hasUnlimited 为真', CP.hasUnlimited(realInst), true);
+eq('unlimitedDays = 3', CP.unlimitedDays(realInst), 3);
+eq('普通次数不把 30 天当成 30 次', CP.usableCount(realInst), 0);
+eq('会员不限次槽位按 needed 补齐', CP.itemSlots(realInst, 5), ['vip-1', 'vip-1', 'vip-1', 'vip-1', 'vip-1']);
+// 普通道具（非会员）：totalCount=30 用了 27 次，leftCount=3 → 只算 3 次
+const usedItemResp = {
+  code: 0,
+  zpData: {
+    myItemListBeanUnite: {
+      usingList: [{ encryptUserItemId: 'p-1', itemName: '竞争分析器', status: 1, totalCount: 30, leftCount: 3, expireStr: '2026.12.25' }],
+      newList: [],
+      usedList: []
+    }
+  }
+};
+eq('普通道具按剩余 leftCount 计（不是 totalCount）', CP.usableCount(CP.pickInstances(usedItemResp)), 3);
+eq('普通道具 leftover 槽位展开 3 个', CP.itemSlots(CP.pickInstances(usedItemResp), 10), ['p-1', 'p-1', 'p-1']);
+eq('会员 `geekVipItem`/`saleTypeLabel` 单独也能识别', CP.hasUnlimited(CP.pickInstances({
+  code: 0,
+  zpData: { myItemListBeanUnite: { usingList: [{ encryptUserItemId: 'v2', itemName: '竞争分析器', status: 1, leftCount: 2, saleTypeLabel: 'VIP专享' }], newList: [], usedList: [] } }
+})), true);
+eq('已用完普通道具（leftCount=0）不算可用', CP.usableCount(CP.pickInstances({
+  code: 0,
+  zpData: { myItemListBeanUnite: { usingList: [{ encryptUserItemId: 'p2', itemName: '竞争分析器', status: 1, totalCount: 10, leftCount: 0 }], newList: [], usedList: [] } }
+})), 0);
 
 console.log('\n== normalizeJobs：沟通职位列表 ==');
 const jobsResp = {
@@ -201,7 +249,7 @@ eq('次数用完（600050）→ ok=false', CP.normalizeJobs({ code: 600050, mess
 
 console.log('\n== itemSlots：次数槽位 ==');
 const slotInstances = CP.pickInstances(statResp);
-eq('槽位展开：totalCount=2 → 2 个 u-1，totalCount=0 的实例按 1 个 u-2', CP.itemSlots(slotInstances), ['u-1', 'u-1', 'u-2']);
+eq('槽位展开：leftCount=2 → 2 个 u-1，leftCount=1 → 1 个 u-2', CP.itemSlots(slotInstances), ['u-1', 'u-1', 'u-2']);
 eq('槽位数 = usableCount', CP.itemSlots(slotInstances).length, CP.usableCount(slotInstances));
 eq('空实例 → 无槽位', CP.itemSlots([]), []);
 

@@ -2331,9 +2331,11 @@ function parseCompStatus(reply) {
   const vip = Competitive.parseVipInfo(reply && reply.vipResp);
   const item = Competitive.findCompetitiveItem(reply && reply.myItemResp);
   const instances = Competitive.pickInstances(reply && reply.statResp);
+  const unlimited = Competitive.hasUnlimited(instances);
+  const days = Competitive.unlimitedDays(instances);
   const count = Competitive.usableCount(instances);
-  const usable = instances.some((it) => it && it.encryptUserItemId);
-  return { vip: vip, item: item, instances: instances, count: count, usable: usable };
+  const usable = unlimited || count > 0;
+  return { vip: vip, item: item, instances: instances, count: count, unlimited: unlimited, days: days, usable: usable };
 }
 
 function compJobRow(job) {
@@ -2415,15 +2417,19 @@ function renderCompetitive() {
       ? `会员：<span class="ok">VIP 已开通</span>${vip.endDate ? '（有效期至 ' + escapeHtml(vip.endDate) + '）' : ''}`
       : '<span class="no">未开通 VIP</span>')
     : `会员状态读取失败：${escapeHtml(vip.message || ('code ' + vip.code))}`;
-  const itemText = st.item
-    ? `竞争分析器：${st.usable ? '可用 <b>' + st.count + '</b> 次' : '<span class="no">没有可用次数</span>'}`
-    : '竞争分析器：<span class="no">未找到道具类型</span>（可能未购买，或今日次数已用完）';
-  summary.textContent = st.usable ? `可用 ${st.count} 次` : '暂不可用';
+  const itemText = st.unlimited
+    ? `竞争分析器：<span class="ok">会员权益不限次</span>${st.days ? `（剩余 ${st.days} 天）` : ''}`
+    : st.item
+      ? `竞争分析器：${st.usable ? '可用 <b>' + st.count + '</b> 次' : '<span class="no">没有可用次数</span>'}`
+      : '竞争分析器：<span class="no">未找到道具类型</span>（可能未购买，或今日次数已用完）';
+  summary.textContent = st.usable ? (st.unlimited ? '会员不限次' : `可用 ${st.count} 次`) : '暂不可用';
   let html = `<div class="comp-status">
     <div>${vipText}</div>
     <div>${itemText}</div>
     ${st.usable
-      ? '<div class="dim">每次分析消耗 1 次竞争分析器次数；百分比按 BOSS 竞争力报告口径换算（综合保留 2 位小数、维度保留 1 位，近 90 天数据）。</div>'
+      ? (st.unlimited
+        ? '<div class="dim">会员期间竞争力分析不限次；百分比按 BOSS 竞争力报告口径换算（综合保留 2 位小数、维度保留 1 位，近 90 天数据）。</div>'
+        : '<div class="dim">每次分析消耗 1 次竞争分析器次数；百分比按 BOSS 竞争力报告口径换算（综合保留 2 位小数、维度保留 1 位，近 90 天数据）。</div>')
       : '<div class="dim">没有可用的竞争分析器次数时无法发起分析：可去 BOSS 开通会员 / 购买次数，或等次日重置。</div>'}
   </div>`;
   html += compBatchHtml();
@@ -2570,19 +2576,27 @@ function compNameOf(id) {
 function openCompConfirm() {
   const st = compState.status;
   if (!st || !st.usable) return;
-  const slots = Competitive.itemSlots(st.instances);
+  const unlimited = !!(st.unlimited || Competitive.hasUnlimited(st.instances));
   const pickedJobs = compPickedJobs();
-  const plan = Competitive.planBatch(pickedJobs, slots.length);
+  const slots = Competitive.itemSlots(st.instances, pickedJobs.length);
+  const cap = unlimited ? pickedJobs.length : slots.length;
+  const plan = Competitive.planBatch(pickedJobs, cap);
   compState.plan = plan;
 
   const box = $('compConfirm');
   $('compConfirmTitle').textContent = `批量竞争力分析 · 已勾选 ${pickedJobs.length} 个岗位`;
   $('compConfirmMeta').textContent = plan.queue.length
-    ? `本次分析 ${plan.queue.length} 条 · 消耗 ${plan.queue.length} 次`
+    ? (unlimited
+      ? `本次分析 ${plan.queue.length} 条 · 会员不限次`
+      : `本次分析 ${plan.queue.length} 条 · 消耗 ${plan.queue.length} 次`)
     : '';
 
   const lines = [];
-  lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还。`);
+  if (unlimited) {
+    lines.push(`会员权益：竞争分析器<b>不限次</b>${st.days ? `（剩余 ${st.days} 天）` : ''}，可分析全部勾选岗位。`);
+  } else {
+    lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还。`);
+  }
   lines.push(`防风控节流：每条间隔约 1.5–3.5 秒，每分析 ${COMP_LONG_EVERY} 条会暂停 8–15 秒，可随时停止。`);
   if (plan.queue.length) {
     const names = plan.queue.slice(0, 6).map((it) => escapeHtml(it.title || it.encryptJobId)).join('、');
@@ -2610,8 +2624,9 @@ async function startCompBatch() {
   if (compState.running) return toast('已有竞争力分析在进行中');
   const st = compState.status;
   if (!st || !st.usable) return toast('没有可用的竞争分析器次数');
-  const slots = Competitive.itemSlots(st.instances);
-  const queue = plan.queue.slice(0, slots.length);
+  const unlimited = !!(st.unlimited || Competitive.hasUnlimited(st.instances));
+  const slots = Competitive.itemSlots(st.instances, plan.queue.length);
+  const queue = unlimited ? plan.queue.slice(0) : plan.queue.slice(0, slots.length);
   if (!queue.length) return toast('没有可用的竞争分析器次数');
 
   $('compConfirm').hidden = true;
@@ -2726,10 +2741,11 @@ async function runCompetitive(jobId, button) {
   const st = compState.status;
   const job = compPickedJobs().find((item) => item.encryptJobId === jobId);
   if (!job) return toast('该岗位已不在勾选列表里，请重新勾选后刷新');
-  if (!st || !st.usable || !st.instances.length) return toast('没有可用的竞争分析器次数');
+  if (!st || !st.usable) return toast('没有可用的竞争分析器次数');
   if (compState.running) return toast('正在分析另一条，请稍候');
-  const slots = Competitive.itemSlots(st.instances);
-  if (!slots.length) return toast('没有可用的竞争分析器次数');
+  const unlimited = !!(st.unlimited || Competitive.hasUnlimited(st.instances));
+  const slots = Competitive.itemSlots(st.instances, 1);
+  if (!unlimited && !slots.length) return toast('没有可用的竞争分析器次数');
   compState.running = jobId;
   syncCompButton();
   if (button) {

@@ -136,8 +136,24 @@
     return null;
   }
 
+  // 会员权益里的「竞争力分析器」：geekVipItem / saleTypeLabel=VIP专享 / saleType=12，
+  // 期限按天算（leftCount 是剩余天数），有效期内不限次数。
+  function isUnlimitedItem(it) {
+    if (!it) return false;
+    return it.geekVipItem === true || it.geekVipItem === 1 ||
+      num(it.saleType) === 12 || String(it.saleTypeLabel || '') === 'VIP专享';
+  }
+
+  // 过期/停用实例：status=2 或 expireStr=已过期
+  function isExpiredItem(it) {
+    if (!it) return true;
+    if (num(it.status) === 2) return true;
+    return String(it.expireStr || '') === '已过期';
+  }
+
   // /wapi/zpitem/web/userItem/myitem/statistics.json → 可用的竞争分析器实例
-  // 只用「使用中 + 未使用」两个列表，已使用的不参与
+  // 只用「使用中 + 未使用」两个列表，已使用/已过期的不参与。
+  // leftCount 才是剩余次数（totalCount 是购买总量）；会员专享实例 leftCount 是剩余天数，标 unlimited。
   function pickInstances(resp) {
     const zp = resp && num(resp.code) === 0 ? resp.zpData : null;
     const bean = zp && (zp.myItemListBeanUnite || zp.myItemListBean);
@@ -146,12 +162,19 @@
     const push = (list, state) => {
       for (const it of asList(list)) {
         if (!it) continue;
+        if (isExpiredItem(it)) continue;
         const id = it.encryptUserItemId || '';
         if (!id) continue;
+        const unlimited = isUnlimitedItem(it);
+        const total = num(it.totalCount);
+        const hasLeft = it.leftCount !== undefined && it.leftCount !== null;
+        const left = hasLeft ? num(it.leftCount) : total;
         out.push({
           encryptUserItemId: String(id),
           itemName: String(it.itemName || ''),
-          totalCount: num(it.totalCount),
+          totalCount: total,
+          leftCount: unlimited ? left : Math.max(0, left),
+          unlimited: unlimited,
           expireStr: String(it.expireStr || ''),
           state: state
         });
@@ -162,23 +185,49 @@
     return out;
   }
 
+  function hasUnlimited(instances) {
+    return asList(instances).some((it) => !!(it && it.unlimited));
+  }
+
+  // 会员权益剩余天数（多个实例取最大）
+  function unlimitedDays(instances) {
+    let days = 0;
+    for (const it of asList(instances)) {
+      if (it && it.unlimited) days = Math.max(days, num(it.leftCount));
+    }
+    return days;
+  }
+
   // 每个实例展开成「一次可用次数」对应的 encryptUserItemId 槽位：
-  // totalCount > 0 时按 totalCount 次算，否则按 1 次；批量分析第 k 条就用第 k 个槽位。
-  function itemSlots(instances) {
+  // 普通实例按剩余次数 leftCount 展开；会员不限次实例用同一个 id 补齐到 needed 个槽位。
+  function itemSlots(instances, needed) {
     const out = [];
+    const openIds = [];
     for (const it of asList(instances)) {
       if (!it) continue;
       const id = String(it.encryptUserItemId || '');
       if (!id) continue;
-      const times = it.totalCount > 0 ? Math.floor(it.totalCount) : 1;
+      if (it.unlimited) {
+        openIds.push(id);
+        continue;
+      }
+      const times = Math.max(0, Math.floor(num(it.leftCount)));
       for (let i = 0; i < times; i++) out.push(id);
+    }
+    const need = Math.max(0, Math.floor(num(needed)));
+    if (openIds.length && need > out.length) {
+      for (let i = out.length; i < need; i++) out.push(openIds[i % openIds.length]);
     }
     return out;
   }
 
-  // 可用次数：与槽位数一致
+  // 可用次数（不含会员不限次；会员是否不限次看 hasUnlimited）
   function usableCount(instances) {
-    return itemSlots(instances).length;
+    let n = 0;
+    for (const it of asList(instances)) {
+      if (it && !it.unlimited) n += Math.max(0, Math.floor(num(it.leftCount)));
+    }
+    return n;
   }
 
   // 批量分析计划：拿到已勾选的职位列表（按勾选顺序），直接按可用次数切分
@@ -304,6 +353,8 @@
     pickInstances: pickInstances,
     itemSlots: itemSlots,
     usableCount: usableCount,
+    hasUnlimited: hasUnlimited,
+    unlimitedDays: unlimitedDays,
     planBatch: planBatch,
     normalizeJobs: normalizeJobs,
     parseReport: parseReport,
