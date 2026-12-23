@@ -90,6 +90,25 @@
     };
   }
 
+  // --- 页面 token 桥（隔离世界的 content.js 读不到 window._PAGE） ---
+  // BOSS 的 wapi 请求头要带 token = _PAGE.token.split('|')[0]，还要带 cookie 里的 bst 作为 zp_token。
+  // 主世界才看得到 _PAGE，所以由这里按需应答；只在收到明确请求时回，不做别的。
+  window.addEventListener('message', function (event) {
+    const data = event && event.data;
+    if (!data || !data[CHANNEL] || data.type !== 'getToken') return;
+    let token = '';
+    try {
+      token = String((window._PAGE && window._PAGE.token) || '');
+    } catch (error) {
+      token = '';
+    }
+    try {
+      window.postMessage({ [CHANNEL]: true, type: 'token', token: token }, '*');
+    } catch (error) {
+      // 回不出去时 content.js 会按无 token 继续，接口如果拒绝会直接报错
+    }
+  });
+
   // --- XHR 劫持（BOSS 部分列表仍走 XHR） ---
   const XHR = window.XMLHttpRequest;
   if (XHR && XHR.prototype) {

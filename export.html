@@ -383,6 +383,25 @@
       outline: none;
     }
     .diag-input:focus { border-color: var(--brand); }
+    /* 竞争力分析面板：会员状态行 + 职位列表 + 结果摘要 */
+    .comp-status { padding: 9px 11px; background: var(--diag-bg); border-radius: 6px; line-height: 1.9; }
+    .comp-status .ok { color: var(--ok-fg, var(--brand)); font-weight: 600; }
+    .comp-status .no { color: var(--warn-fg); font-weight: 600; }
+    .comp-status .dim { color: var(--muted); font-size: 12px; }
+    .comp-list { margin: 10px 0 0; padding: 0; list-style: none; }
+    .comp-job { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; padding: 9px 11px; margin-top: 8px; background: var(--diag-bg); border-radius: 6px; }
+    .comp-job-main { flex: 1; min-width: 0; }
+    .comp-job-title { font-weight: 600; }
+    .comp-job-meta { color: var(--muted); font-size: 12px; }
+    .comp-job-res { margin-top: 4px; font-size: 12.5px; color: var(--fg); }
+    .comp-job-res .tag { margin-left: 6px; }
+    .comp-job-dims { margin-top: 2px; font-size: 12px; color: var(--sub); }
+    .comp-job button { height: 28px; padding: 0 10px; font-size: 12px; white-space: nowrap; flex: none; }
+    .comp-note { color: var(--muted); font-size: 12.5px; line-height: 1.8; }
+    .comp-raw { margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .comp-raw summary { cursor: pointer; }
+    .comp-raw pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-height: 180px; overflow: auto; background: var(--diag-bg); padding: 8px; border-radius: 6px; }
+    .tag.comp { color: var(--brand); border-color: var(--brand); }
 
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
@@ -712,6 +731,7 @@
       <button class="ghost" id="btnRestore" type="button" title="从备份文件恢复岗位、评分、收藏与画像">导入备份</button>
       <button class="ghost" id="btnCopy">复制 JSON 到剪贴板</button>
       <button class="ghost" id="btnSalaryCheck" type="button" title="检查薪资解析异常的记录，可直接修正或清除残缺薪资">薪资体检</button>
+      <button class="ghost" id="btnCompetitive" type="button" title="检测 BOSS 会员状态，对沟通过的职位抓取竞争力分析排名百分比（每次分析消耗 1 次竞争分析器次数）">竞争力分析</button>
       <button class="ghost" id="btnValidate" type="button" title="逐条重新打开岗位详情页，判断是否还在招；只做标记、不自动删除，一次下发全部待查，可续跑；待查数量每天自动重置（当天查过的次日可再查，已下架的不再参与）">校验下架</button>
       <button class="ghost" id="btnPurgeOffline" type="button" title="删除「校验下架」确认下架的记录">清理已下架</button>
       <button class="ghost" id="btnPurge">清理已关闭</button>
@@ -785,6 +805,18 @@
       <div class="bulk-note" id="bulkNote"></div>
     </div>
 
+    <div class="panel" id="compPanel" style="display:none; margin-bottom:18px;">
+      <div class="panel-head">
+        <span>竞争力分析</span>
+        <span style="display:flex; align-items:center; gap:10px;">
+          <span id="compSummary"></span>
+          <button class="ghost" id="compRefresh" type="button" style="height:26px;padding:0 10px;font-size:12px">重新检测</button>
+          <button class="ghost" id="compClose" type="button" style="height:26px;padding:0 10px;font-size:12px">收起</button>
+        </span>
+      </div>
+      <div id="compBody" style="padding:14px 18px; font-size:13px; line-height:1.9;"></div>
+    </div>
+
     <div class="panel" id="diagPanel" style="display:none; margin-bottom:18px;">
       <div class="panel-head">
         <span>薪资体检</span>
@@ -813,6 +845,7 @@
   <script src="open-tab.js"></script>
   <script src="industry-taxonomy.js"></script>
   <script src="validate-plan.js"></script>
+  <script src="competitive.js"></script>
   <script src="export.js"></script>
 </body>
 </html>

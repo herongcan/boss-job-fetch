@@ -2860,6 +2860,135 @@
     return false;
   }
 
+  // ---- 竞争力分析（wapi 代理）----
+  // 数据页（chrome-extension://）没有 BOSS 的登录态，所有请求都在当前 BOSS 页面上下文里发：
+  // 同源 fetch 自动带 cookie，再按网页版 axios 拦截器的要求补 X-Requested-With / token / zp_token。
+  let tokenWaiters = [];
+  window.addEventListener('message', (event) => {
+    const data = event && event.data;
+    if (!data || !data.__bzpCollector || data.type !== 'token') return;
+    const waiters = tokenWaiters;
+    tokenWaiters = [];
+    waiters.forEach((fn) => {
+      try { fn(String(data.token || '')); } catch (error) { /* ignore */ }
+    });
+  });
+
+  // 隔离世界读不到 window._PAGE，向主世界的 interceptor.js 要 token（800ms 超时按空处理）
+  function readPageToken() {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        resolve(String(value || ''));
+      };
+      tokenWaiters.push(finish);
+      try {
+        window.postMessage({ __bzpCollector: true, type: 'getToken' }, '*');
+      } catch (error) {
+        finish('');
+      }
+      setTimeout(() => finish(''), 800);
+    });
+  }
+
+  function readCookieValue(name) {
+    try {
+      const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (error) {
+      return '';
+    }
+  }
+
+  function wapiHeaders(token) {
+    const headers = { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json, text/plain, */*' };
+    const t = String(token || '').split('|')[0];
+    if (t) headers.token = t;
+    const bst = readCookieValue('bst');
+    if (bst) headers.zp_token = bst;
+    return headers;
+  }
+
+  function buildQuery(params) {
+    return Object.keys(params || {})
+      .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '')
+      .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(String(params[k])))
+      .join('&');
+  }
+
+  async function wapiGet(path, params, token) {
+    const query = Object.assign({}, params || {}, { _: Date.now() });
+    const url = path + (path.indexOf('?') >= 0 ? '&' : '?') + buildQuery(query);
+    const res = await fetch(url, { credentials: 'include', headers: wapiHeaders(token) });
+    return res.json();
+  }
+
+  async function wapiPostForm(path, form, token) {
+    const res = await fetch(path, {
+      method: 'POST',
+      credentials: 'include',
+      headers: Object.assign({}, wapiHeaders(token), { 'Content-Type': 'application/x-www-form-urlencoded' }),
+      body: buildQuery(form)
+    });
+    return res.json();
+  }
+
+  async function competitiveCall(step, payload) {
+    const token = await readPageToken();
+    const data = payload && typeof payload === 'object' ? payload : {};
+    if (step === 'status') {
+      const vipResp = await wapiGet('/wapi/zpitem/geek/vip/info', {}, token);
+      let myItemResp = null;
+      try {
+        myItemResp = await wapiGet('/wapi/zpitem/web/geek/getMyItem', {}, token);
+      } catch (error) {
+        myItemResp = null;
+      }
+      let itemInfo = null;
+      try {
+        itemInfo = typeof Competitive !== 'undefined' && Competitive.findCompetitiveItem
+          ? Competitive.findCompetitiveItem(myItemResp)
+          : null;
+      } catch (error) {
+        itemInfo = null;
+      }
+      let statResp = null;
+      if (itemInfo && itemInfo.encryptItemType) {
+        try {
+          statResp = await wapiGet('/wapi/zpitem/web/userItem/myitem/statistics.json', { encryptItemType: itemInfo.encryptItemType }, token);
+        } catch (error) {
+          statResp = null;
+        }
+      }
+      return { ok: true, vipResp: vipResp, myItemResp: myItemResp, statResp: statResp };
+    }
+    if (step === 'jobs') {
+      const jobResp = await wapiGet('/wapi/zpitem/web/competitive/selectJob.json', { page: data.page || 1 }, token);
+      return { ok: true, jobResp: jobResp };
+    }
+    if (step === 'run') {
+      // 扣次数：每次分析消耗 1 次竞争分析器道具
+      const useResp = await wapiPostForm('/wapi/zpitem/web/competitive/use', {
+        encryptUserItemId: data.encryptUserItemId || '',
+        encryptJobId: data.encryptJobId || ''
+      }, token);
+      let reportResp = null;
+      if (useResp && Number(useResp.code) === 0) {
+        try {
+          const params = { encryptJobId: data.encryptJobId || '' };
+          if (data.encryptExpectId) params.encryptExpectId = data.encryptExpectId;
+          reportResp = await wapiGet('/wapi/zpitem/web/competitive/report.json', params, token);
+        } catch (error) {
+          reportResp = null;
+        }
+      }
+      return { ok: true, useResp: useResp, reportResp: reportResp };
+    }
+    return { ok: false, reason: '不支持的步骤：' + String(step || '') };
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const action = message && message.action;
 
@@ -2946,6 +3075,14 @@
     if (action === 'chatOpen') {
       sendResponse({ ok: openChatByKey(message.key || '', message.name || '') });
       return false;
+    }
+
+    // 竞争力分析：数据页通过当前 BOSS 标签页发 wapi 请求（status / jobs / run）
+    if (action === 'competitiveCall') {
+      competitiveCall(message.step, message.payload)
+        .then((reply) => sendResponse(reply))
+        .catch((error) => sendResponse({ ok: false, error: String((error && error.message) || error) }));
+      return true;
     }
 
     // 诊断用：options 页 / 测试脚本问当前页是不是聊天页、扫到几行

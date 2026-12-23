@@ -1678,6 +1678,10 @@ function rowHtml(job) {  const desc = job.description ? `${job.description.lengt
   const offline = !!job.closedAt;
   const offlineTip = '校验下架时确认岗位已下架' + (job.aliveAt ? '；上次确认在招：' + new Date(job.aliveAt).toLocaleString('zh-CN') : '');
   const offlineBadge = offline ? ` <span class="tag warn" title="${escapeAttr(offlineTip)}">已下架</span>` : '';
+  const comp = job.competitive && job.competitive.total ? job.competitive : null;
+  const compBadge = comp
+    ? ` <span class="tag comp" title="${escapeAttr('竞争力分析：' + Competitive.summaryText(comp))}">竞争力 ${escapeHtml(String(comp.exceed))}%</span>`
+    : '';
   const timeCell = timeCellHtml(job);
 
   const isPicked = picked.has(String(job.id));
@@ -1689,7 +1693,7 @@ function rowHtml(job) {  const desc = job.description ? `${job.description.lengt
   ].filter(Boolean).join(' ');
   return `<tr data-row="${id}"${rowClass ? ` class="${rowClass}"` : ''} title="点击在侧边栏查看岗位详情">
     <td class="pick"><input type="checkbox" data-pick="${id}"${isPicked ? ' checked' : ''} aria-label="选择这条岗位"></td>
-    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}${offlineBadge}</td>
+    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}${offlineBadge}${compBadge}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
     ${scoreCellHtml(job)}
     <td>${escapeHtml(job.company || '—')}</td>
@@ -1892,6 +1896,10 @@ function render() {
   $('btnSalaryCheck').title = invalidSalary > 0
     ? `有 ${invalidSalary} 条薪资解析异常，点击查看并修正`
     : '没有薪资异常的记录';
+  const withComp = jobs.filter((job) => job.competitive && job.competitive.total).length;
+  $('btnCompetitive').textContent = withComp > 0 ? `竞争力分析（${withComp}）` : '竞争力分析';
+  $('btnCompetitive').title = `检测 BOSS 会员状态，对沟通过的职位抓取竞争力分析排名百分比（每次分析消耗 1 次竞争分析器次数）`
+    + (withComp > 0 ? `；已抓取 ${withComp} 条` : '');
   $('statCoverage').textContent = total === 0 ? '0%' : Math.round((withDesc / total) * 100) + '%';
 
   let updatedAt = '';
@@ -2119,6 +2127,221 @@ async function saveSalaryFix(row) {
   } catch (error) {
     if (btn) btn.disabled = false;
     toast('保存失败：' + ((error && error.message) || error));
+  }
+}
+
+// ---- 竞争力分析：检测会员状态 + 抓取沟通职位的排名百分比 ----
+// 请求全部在已登录的 BOSS 标签页上下文里发（见 content.js competitiveCall）：
+//   status: vip/info + getMyItem + myitem/statistics.json → 会员状态与可用次数
+//   jobs:   competitive/selectJob.json → 沟通过的职位
+//   run:    competitive/use（扣 1 次）→ competitive/report.json → 解析并写回岗位记录
+// 没找到 BOSS 标签页 / 页面没注入新脚本时只给提示，不自动开新标签页——避免把没登录的会话当登录态。
+const compState = { loaded: false, loading: false, status: null, jobs: [], error: '', running: '', raw: null };
+
+function findBossTab(tabs) {
+  const list = (tabs || []).filter((tab) => tab && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0);
+  const isGate = (tab) => /\/web\/passport\/zp\/(?:security|verify)\.html|[?&]_security_check=/.test(tab.url);
+  return list.find((tab) => tab.active && !isGate(tab)) || list.find((tab) => !isGate(tab)) || list[0] || null;
+}
+
+async function compCall(step, payload) {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch (error) {
+    tabs = [];
+  }
+  const tab = findBossTab(tabs);
+  if (!tab) throw new Error('没有找到 BOSS 直聘标签页：请先打开并登录 https://www.zhipin.com 任意页面');
+  let reply = null;
+  try {
+    reply = await chrome.tabs.sendMessage(tab.id, { action: 'competitiveCall', step: step, payload: payload || {} });
+  } catch (error) {
+    reply = null;
+  }
+  if (!reply) throw new Error('BOSS 页面没有响应：请刷新 BOSS 页面后重试（扩展更新后旧页面未注入新脚本）');
+  if (!reply.ok) throw new Error(reply.error || reply.reason || '请求失败');
+  return reply;
+}
+
+// 只留诊断需要的字段，避免界面被整包响应撑爆
+function trimRaw(value) {
+  try {
+    const text = JSON.stringify(value);
+    if (!text) return null;
+    return text.length > 1600 ? text.slice(0, 1600) + '…' : JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+}
+
+function parseCompStatus(reply) {
+  const vip = Competitive.parseVipInfo(reply && reply.vipResp);
+  const item = Competitive.findCompetitiveItem(reply && reply.myItemResp);
+  const instances = Competitive.pickInstances(reply && reply.statResp);
+  const count = Competitive.usableCount(instances);
+  const usable = instances.some((it) => it && it.encryptUserItemId);
+  return { vip: vip, item: item, instances: instances, count: count, usable: usable };
+}
+
+function compJobRow(job) {
+  const local = jobs.find((item) => String(item.id) === job.encryptJobId);
+  const report = local && local.competitive && local.competitive.total ? local.competitive : null;
+  const running = compState.running === job.encryptJobId;
+  const meta = [job.company, job.salary, job.city, [job.experience, job.education].filter(Boolean).join(' / ')]
+    .filter(Boolean)
+    .join(' · ');
+  let resHtml = '';
+  if (report) {
+    const dims = (report.dims || []).map((d) => `${escapeHtml(d.name)} ${escapeHtml(d.text)}`).join(' · ');
+    resHtml =
+      `<div class="comp-job-res">第 ${escapeHtml(String(report.rank))} / ${escapeHtml(String(report.total))} 人 · 超过 ${escapeHtml(String(report.exceed))}% 竞争者</div>` +
+      (dims ? `<div class="comp-job-dims">${dims}</div>` : '');
+  } else if (job.stopped) {
+    resHtml = '<div class="comp-job-res comp-note">该职位已停止招聘，可能无法分析</div>';
+  }
+  const label = running ? '分析中…' : report ? '重新分析（耗 1 次）' : '分析（耗 1 次）';
+  return `<li class="comp-job">
+    <div class="comp-job-main">
+      <div><span class="comp-job-title">${escapeHtml(job.title || '(无标题)')}</span> <span class="comp-job-meta">${escapeHtml(meta)}</span></div>
+      ${resHtml}
+    </div>
+    <button class="ghost" type="button" data-comp-run="${escapeAttr(job.encryptJobId)}"${running ? ' disabled' : ''}>${escapeHtml(label)}</button>
+  </li>`;
+}
+
+function renderCompetitive() {
+  const body = $('compBody');
+  const summary = $('compSummary');
+  if (!body) return;
+  if (compState.loading) {
+    summary.textContent = '';
+    body.innerHTML = '<div class="comp-note">正在检测会员状态…（需要已登录的 BOSS 标签页）</div>';
+    return;
+  }
+  if (compState.error) {
+    summary.textContent = '';
+    body.innerHTML = `<div class="comp-note">检测失败：${escapeHtml(compState.error)}</div>`;
+    return;
+  }
+  const st = compState.status;
+  if (!st) return;
+  const vip = st.vip;
+  const vipText = vip.ok
+    ? (vip.vip
+      ? `会员：<span class="ok">VIP 已开通</span>${vip.endDate ? '（有效期至 ' + escapeHtml(vip.endDate) + '）' : ''}`
+      : '<span class="no">未开通 VIP</span>')
+    : `会员状态读取失败：${escapeHtml(vip.message || ('code ' + vip.code))}`;
+  const itemText = st.item
+    ? `竞争分析器：${st.usable ? '可用 <b>' + st.count + '</b> 次' : '<span class="no">没有可用次数</span>'}`
+    : '竞争分析器：<span class="no">未找到道具类型</span>（可能未购买，或今日次数已用完）';
+  summary.textContent = st.usable ? `可用 ${st.count} 次` : '暂不可用';
+  let html = `<div class="comp-status">
+    <div>${vipText}</div>
+    <div>${itemText}</div>
+    ${st.usable
+      ? '<div class="dim">每次分析消耗 1 次竞争分析器次数；排名百分比按 BOSS 网页版口径换算（近 90 天数据）。</div>'
+      : '<div class="dim">没有可用的竞争分析器次数时无法发起分析：可去 BOSS 开通会员 / 购买次数，或等次日重置。</div>'}
+  </div>`;
+  if (st.usable) {
+    if (!compState.jobs.length) {
+      html += '<div class="comp-note" style="margin-top:10px;">没有找到沟通过的职位：需要先在 BOSS 上沟通过职位才能做竞争力分析。</div>';
+    } else {
+      html += `<div class="comp-note" style="margin-top:10px;">共 ${compState.jobs.length} 个沟通过的职位，点「分析」逐个抓取；结果会写回岗位记录。</div>`;
+      html += '<ul class="comp-list">' + compState.jobs.map(compJobRow).join('') + '</ul>';
+    }
+  }
+  if (compState.raw) {
+    html += `<details class="comp-raw"><summary>查看接口原始返回（诊断用）</summary><pre>${escapeHtml(JSON.stringify(compState.raw, null, 1))}</pre></details>`;
+  }
+  body.innerHTML = html;
+}
+
+async function openCompetitive(force) {
+  const panel = $('compPanel');
+  panel.style.display = '';
+  if (panel.scrollIntoView) panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  if (!force && compState.loaded) {
+    renderCompetitive();
+    return;
+  }
+  if (compState.loading) return;
+  compState.loading = true;
+  compState.error = '';
+  compState.jobs = [];
+  compState.status = null;
+  compState.raw = null;
+  renderCompetitive();
+  try {
+    const reply = await compCall('status');
+    compState.status = parseCompStatus(reply);
+    compState.raw = { vip: trimRaw(reply.vipResp), myItem: trimRaw(reply.myItemResp), stat: trimRaw(reply.statResp) };
+    if (compState.status.usable) {
+      const jobsReply = await compCall('jobs');
+      const view = Competitive.normalizeJobs(jobsReply.jobResp);
+      if (!view.ok) throw new Error(view.message || '读取沟通职位失败');
+      compState.jobs = view.jobs;
+    }
+    compState.loaded = true;
+  } catch (error) {
+    compState.error = String((error && error.message) || error);
+  }
+  compState.loading = false;
+  renderCompetitive();
+}
+
+async function runCompetitive(jobId, button) {
+  const st = compState.status;
+  const job = compState.jobs.find((item) => item.encryptJobId === jobId);
+  if (!job) return toast('找不到这条职位，请重新检测');
+  if (!st || !st.usable || !st.instances.length) return toast('没有可用的竞争分析器次数');
+  if (compState.running) return toast('正在分析另一条，请稍候');
+  compState.running = jobId;
+  if (button) {
+    button.disabled = true;
+    button.textContent = '分析中…';
+  }
+  try {
+    const reply = await compCall('run', { encryptJobId: jobId, encryptUserItemId: st.instances[0].encryptUserItemId });
+    const useResp = reply.useResp || {};
+    if (Number(useResp.code) !== 0) {
+      compState.running = '';
+      toast(Competitive.errorText(useResp.code, useResp.message));
+      await openCompetitive(true);
+      return;
+    }
+    const reportResp = reply.reportResp || {};
+    if (Number(reportResp.code) !== 0) {
+      compState.running = '';
+      toast('已扣次数但读取报告失败：' + Competitive.errorText(reportResp.code, reportResp.message));
+      await openCompetitive(true);
+      return;
+    }
+    const parsed = Competitive.parseReport(reportResp.zpData);
+    if (!parsed) {
+      compState.running = '';
+      toast('报告里没有排名数据，可能这个职位数据不足');
+      await openCompetitive(true);
+      return;
+    }
+    let saved = null;
+    try {
+      saved = await chrome.runtime.sendMessage({ action: 'setCompetitive', id: jobId, competitive: parsed });
+    } catch (error) {
+      saved = null;
+    }
+    compState.running = '';
+    if (saved && saved.success) {
+      toast(`已抓取：第 ${parsed.rank} / ${parsed.total} 人 · 超过 ${parsed.exceed}% 竞争者`);
+    } else {
+      toast('结果已抓到，但没写回岗位记录：' + ((saved && (saved.reason || saved.error)) || '后台无响应'));
+    }
+    await loadJobs();
+    await openCompetitive(true);
+  } catch (error) {
+    compState.running = '';
+    toast('分析失败：' + ((error && error.message) || error));
+    renderCompetitive();
   }
 }
 
@@ -3105,6 +3328,23 @@ document.addEventListener('DOMContentLoaded', () => {
   $('bulkClose').addEventListener('click', () => {
     $('bulkBox').dataset.open = '';
     $('bulkBox').hidden = true;
+  });
+
+  // 竞争力分析：检测会员状态 + 逐个抓取排名百分比
+  $('btnCompetitive').addEventListener('click', () => {
+    openCompetitive(true);
+  });
+  $('compRefresh').addEventListener('click', () => {
+    if (compState.loading) return;
+    openCompetitive(true);
+  });
+  $('compClose').addEventListener('click', () => {
+    $('compPanel').style.display = 'none';
+  });
+  $('compBody').addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-comp-run]');
+    if (!btn) return;
+    runCompetitive(btn.dataset.compRun, btn);
   });
 
   // 薪资体检：查看异常明细并直接修正/清除

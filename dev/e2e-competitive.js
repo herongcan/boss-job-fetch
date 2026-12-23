@@ -1,0 +1,516 @@
+#!/usr/bin/env node
+/**
+ * dev/e2e-competitive.js — 数据页「竞争力分析」端到端验证（离线，不连真站）
+ *
+ * 本地 HTTPS 冒充 www.zhipin.com：伪造 BOSS 列表页（带 window._PAGE.token + cookie bst）
+ * 与 wapi 接口（会员信息 / 道具列表 / 道具统计 / 沟通职位 / 扣次数 / 竞争力报告），
+ * 验证整条链路：
+ *   1) 检测会员状态：VIP 已开通 + 有效期 + 竞争分析器可用次数；
+ *   2) 列出沟通过的职位；
+ *   3) 点「分析」：POST use 扣 1 次 → 拉 report → 解析出「第 11 / 259 人 · 超过 95.75%」
+ *      与 5 个维度百分比 → 写回岗位记录 → 面板 & 表格徽标刷新 → 次数减 1；
+ *   4) 次数用完（use 返回 600050）给出中文提示，不落库；
+ *   5) 未开通 VIP 且没有可用次数 → 提示且不列职位；
+ *   6) 没有 BOSS 标签页 → 明确提示。
+ *
+ * 跑法：node dev/e2e-competitive.js [扩展目录]
+ */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const https = require('https');
+const { spawn, execFileSync } = require('child_process');
+
+const ROOT = path.resolve(process.argv[2] || path.join(__dirname, '..'));
+const CDP_PORT = 9450;
+const HTTPS_PORT = 9451;
+
+let fails = 0;
+const ok = (m) => console.log('  PASS ' + m);
+const bad = (m, extra) => { fails++; console.log('  FAIL ' + m + (extra ? ' → ' + extra : '')); };
+const info = (m) => console.log('  ·    ' + m);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findChrome() {
+  const env = process.env.CFT_BIN;
+  if (env && fs.existsSync(env)) return env;
+  const cache = path.join(os.homedir(), 'Library/Caches/ms-playwright');
+  if (!fs.existsSync(cache)) return null;
+  for (const dir of fs.readdirSync(cache)) {
+    if (!dir.startsWith('chromium-')) continue;
+    for (const arch of ['chrome-mac-arm64', 'chrome-mac', 'chrome-mac-x64']) {
+      const bin = path.join(cache, dir, arch, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
+      if (fs.existsSync(bin)) return bin;
+    }
+  }
+  return null;
+}
+
+function extensionId(dir) {
+  const real = fs.realpathSync(dir);
+  const hex = require('crypto').createHash('sha256').update(real).digest('hex').slice(0, 32);
+  return hex.split('').map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+}
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.id = 0;
+    this.pending = new Map();
+  }
+  static async connect(url) {
+    const ws = new WebSocket(url);
+    const cdp = new Cdp(ws);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id && cdp.pending.has(m.id)) {
+        const { res, rej } = cdp.pending.get(m.id);
+        cdp.pending.delete(m.id);
+        m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result);
+      }
+    };
+    return cdp;
+  }
+  static async openPage(url) {
+    const t = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' })).json();
+    const cdp = await Cdp.connect(t.webSocketDebuggerUrl);
+    cdp.targetId = t.id;
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+    return cdp;
+  }
+  send(method, params = {}) {
+    const id = ++this.id;
+    this.ws.send(JSON.stringify({ id, method, params }));
+    const call = new Promise((res, rej) => this.pending.set(id, { res, rej }));
+    const guard = new Promise((res, rej) => {
+      setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(method + ' 10s 无响应'));
+      }, 10000);
+    });
+    return Promise.race([call, guard]);
+  }
+  async eval(expr) {
+    const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || 'eval error');
+    return r.result.value;
+  }
+  close() { try { this.ws.close(); } catch (e) { /* ignore */ } }
+}
+
+async function waitCdp() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
+      if (r.ok) return r.json();
+    } catch (e) { /* 还没起来 */ }
+    await sleep(300);
+  }
+  throw new Error('CDP 未就绪');
+}
+
+function makeCert(dir) {
+  const key = path.join(dir, 'key.pem');
+  const cert = path.join(dir, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=www.zhipin.com', '-keyout', key, '-out', cert
+  ], { stdio: 'ignore' });
+  return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => resolve(body));
+  });
+}
+
+function pageHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>伪造 BOSS 列表页</title></head>
+<body>
+  <h1>BOSS 直聘（测试页）</h1>
+  <script>window._PAGE = { token: 'tok-abc|def', userId: '42' };</script>
+</body></html>`;
+}
+
+const REPORT = {
+  rank: 11,
+  commNum: 259,
+  securityId: 'sec-1',
+  lid: 'lid-1',
+  salaryDesc: '25-40K',
+  job: {
+    jobName: 'Java开发工程师（风控）',
+    locationName: '深圳·南山区',
+    experienceName: '3-5年',
+    degreeName: '本科',
+    brand: { name: '甲公司' }
+  },
+  bossInfo: { name: '张先生', encryptId: 'boss-1', tiny: '' },
+  reportDataJson: {
+    CVMatch: [
+      { factor: 'CV_30', rate: 1, isCur: false },
+      { factor: 'CV_50', rate: 2, isCur: false },
+      { factor: 'CV_80', rate: 12, isCur: false },
+      { factor: 'CV_80_Plus', rate: 86, isCur: true }
+    ],
+    Degree: [
+      { factor: 'Degree_Junior', rate: 10, isCur: false },
+      { factor: 'Degree_Bachelor', rate: 59, isCur: true },
+      { factor: 'Degree_Master', rate: 30, isCur: false }
+    ],
+    Experience: [
+      { factor: 'Exp_Fresh', rate: 1, isCur: false },
+      { factor: 'Exp_1_3', rate: 10, isCur: false },
+      { factor: 'Exp_3_5', rate: 40, isCur: true },
+      { factor: 'Exp_5_10', rate: 49, isCur: false }
+    ],
+    Salary_Dynamic: [
+      { factor: 'Salary_NO', rate: 5, isCur: false },
+      { factor: 'Salary_Min', name: '11-23k', rate: 47.9, isCur: true }
+    ],
+    Communicate: [
+      { factor: 'Comm_Boss_Ignore', rate: 29, isCur: false },
+      { factor: 'Comm_Comm', rate: 10, isCur: true },
+      { factor: 'Comm_Interview', rate: 61, isCur: false }
+    ]
+  }
+};
+
+const serverState = {
+  vip: { vipStatus: 1, endDate: '2026.12.31', privilegeCount: 10 },
+  myItems: [
+    { itemType: 48, itemName: '简历刷新', encryptItemType: 'encRefresh', encryptItemId: 'r1' },
+    { itemType: 51, itemName: '竞争分析器', encryptItemType: 'encComp', encryptItemId: 'c1' }
+  ],
+  instances: {
+    usingList: [],
+    newList: [{ encryptUserItemId: 'ui-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31' }],
+    usedList: []
+  },
+  useCode: 0,
+  report: REPORT,
+  jobList: [
+    { id: 1, encryptId: 'job-1', positionName: 'Java开发工程师', company: '甲公司', salary: '25-40K', city: '深圳', experienceName: '3-5年', degreeName: '本科' },
+    { id: 2, encryptId: 'job-2', positionName: '后端架构师', company: '乙公司', salary: '30-50K', city: '深圳', experienceName: '5-10年', degreeName: '本科' }
+  ]
+};
+
+const requests = [];
+
+async function waitUntil(page, expr, timeout) {
+  const end = Date.now() + (timeout || 8000);
+  let last = null;
+  while (Date.now() < end) {
+    try {
+      last = await page.eval(expr);
+      if (last) return last;
+    } catch (e) { last = String(e); }
+    await sleep(150);
+  }
+  return last;
+}
+
+(async () => {
+  const bin = findChrome();
+  if (!bin) { console.log('SKIP 找不到 Chrome for Testing'); process.exit(0); }
+
+  const EXT = extensionId(ROOT);
+  const tmpDir = path.join(os.tmpdir(), 'wb-e2e-comp-' + Date.now());
+  const profileDir = path.join(tmpDir, 'profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+  info('扩展 ID: ' + EXT);
+
+  const server = https.createServer(makeCert(tmpDir), async (req, res) => {
+    const url = new URL(req.url, 'https://www.zhipin.com');
+    const p = url.pathname;
+    const sendJson = (obj) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (p.startsWith('/wapi/')) {
+      const body = req.method === 'POST' ? await readBody(req) : '';
+      requests.push({
+        path: p,
+        method: req.method,
+        query: url.search,
+        body: body,
+        headers: {
+          token: req.headers.token || '',
+          zpToken: req.headers.zp_token || '',
+          xrw: req.headers['x-requested-with'] || ''
+        }
+      });
+    }
+
+    if (p === '/web/geek/job') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': 'bst=bst-123; Path=/; Secure'
+      });
+      res.end(pageHtml());
+      return;
+    }
+    if (p === '/wapi/zpitem/geek/vip/info') {
+      sendJson({ code: 0, zpData: { geekVipInfo: serverState.vip } });
+      return;
+    }
+    if (p === '/wapi/zpitem/web/geek/getMyItem') {
+      sendJson({ code: 0, zpData: { myItemList: serverState.myItems, itemList: serverState.myItems } });
+      return;
+    }
+    if (p === '/wapi/zpitem/web/userItem/myitem/statistics.json') {
+      sendJson({ code: 0, zpData: { myItemListBeanUnite: serverState.instances } });
+      return;
+    }
+    if (p === '/wapi/zpitem/web/competitive/selectJob.json') {
+      sendJson({ code: 0, zpData: { jobList: serverState.jobList, hasMore: false } });
+      return;
+    }
+    if (p === '/wapi/zpitem/web/competitive/use') {
+      if (serverState.useCode !== 0) {
+        sendJson({ code: serverState.useCode, message: '道具次数已用完' });
+        return;
+      }
+      const first = serverState.instances.newList[0];
+      if (first && first.totalCount > 0) first.totalCount -= 1;
+      sendJson({ code: 0, zpData: {} });
+      return;
+    }
+    if (p === '/wapi/zpitem/web/competitive/report.json') {
+      sendJson({ code: 0, zpData: serverState.report });
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(HTTPS_PORT, '127.0.0.1', resolve));
+  info(`本地 HTTPS :${HTTPS_PORT} 冒充 www.zhipin.com`);
+
+  const child = spawn(bin, [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
+    '--ignore-certificate-errors', '--no-proxy-server',
+    `--host-resolver-rules=MAP www.zhipin.com 127.0.0.1:${HTTPS_PORT}`,
+    '--user-data-dir=' + profileDir,
+    '--disable-extensions-except=' + ROOT,
+    '--load-extension=' + ROOT,
+    '--remote-debugging-port=' + CDP_PORT,
+    'about:blank'
+  ], { stdio: 'ignore' });
+
+  const cleanup = () => {
+    try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    try { server.close(); } catch (e) { /* ignore */ }
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+  };
+  process.on('exit', cleanup);
+
+  try {
+    await waitCdp();
+    await sleep(700);
+
+    const seed = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1300);
+    await seed.eval(`(async () => {
+      await chrome.storage.local.clear();
+      await chrome.storage.local.set({ jobs: [
+        { id: 'job-1', title: 'Java开发工程师', company: '甲公司', salary: '25-40K', salaryStatus: 'ok', location: '深圳', skills: [], description: '负责后端开发', url: 'https://www.zhipin.com/job_detail/job-1.html' },
+        { id: 'job-2', title: '后端架构师', company: '乙公司', salary: '30-50K', salaryStatus: 'ok', location: '深圳', skills: [], description: '负责架构', url: 'https://www.zhipin.com/job_detail/job-2.html' }
+      ] });
+      return true;
+    })()`);
+    seed.close();
+    await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${seed.targetId}`).catch(() => {});
+    await sleep(400);
+
+    // 打开一个伪造的 BOSS 页面，让 content script 注入（token 与 cookie 都在这个页面上）
+    const boss = await Cdp.openPage('https://www.zhipin.com/web/geek/job');
+    await sleep(1800);
+
+    const dash = await Cdp.openPage(`chrome-extension://${EXT}/export.html`);
+    await sleep(1500);
+    await dash.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+
+    const readPanel = () => dash.eval(`(() => {
+      const body = document.getElementById('compBody');
+      return {
+        shown: document.getElementById('compPanel').style.display !== 'none',
+        summary: document.getElementById('compSummary').textContent,
+        text: body ? body.innerText : '',
+        rows: Array.from(document.querySelectorAll('#compBody .comp-job')).map((li) => {
+          const btn = li.querySelector('button[data-comp-run]');
+          return {
+            id: btn ? btn.dataset.compRun : '',
+            text: li.innerText,
+            btnText: btn ? btn.textContent : '',
+            btnDisabled: btn ? btn.disabled : null
+          };
+        }),
+        toast: document.getElementById('toast').textContent
+      };
+    })()`);
+    const readJobs = () => dash.eval(`(async () => (await chrome.storage.local.get('jobs')).jobs || [])()`);
+
+    console.log('\n== 1. 入口：默认不展开，按钮文案「竞争力分析」 ==');
+    let p = await readPanel();
+    const btn0 = await dash.eval(`({ text: document.getElementById('btnCompetitive').textContent, disabled: document.getElementById('btnCompetitive').disabled })`);
+    if (!p.shown) ok('默认不展开竞争力分析面板');
+    else bad('面板默认不该展开');
+    if (btn0.text === '竞争力分析' && !btn0.disabled) ok('工具栏按钮文案：' + btn0.text);
+    else bad('按钮初始状态不对', JSON.stringify(btn0));
+
+    console.log('\n== 2. 检测会员状态 + 列出沟通职位 ==');
+    await dash.eval(`document.getElementById('btnCompetitive').click()`);
+    await waitUntil(dash, `(() => { const b = document.getElementById('compBody'); return b && /VIP/.test(b.innerText) && /竞争分析器/.test(b.innerText) && document.querySelectorAll('#compBody .comp-job').length > 0; })()`, 10000);
+    p = await readPanel();
+    if (p.shown) ok('面板已展开');
+    else bad('面板没展开');
+    if (/VIP 已开通/.test(p.text) && /有效期至 2026\.12\.31/.test(p.text)) ok('会员状态：VIP 已开通（有效期至 2026.12.31）');
+    else bad('会员状态显示不对', p.text.slice(0, 200));
+    if (/竞争分析器：可用\s*2\s*次/.test(p.text)) ok('竞争分析器可用次数：2 次');
+    else bad('可用次数显示不对', p.text.slice(0, 200));
+    if (p.summary === '可用 2 次') ok('面板右上角摘要：' + p.summary);
+    else bad('摘要不对', p.summary);
+    if (p.rows.length === 2 && p.rows[0].id === 'job-1' && p.rows[1].id === 'job-2') ok('列出 2 个沟通过的职位（job-1 / job-2）');
+    else bad('职位列表不对', JSON.stringify(p.rows.map((r) => r.id)));
+    if (/Java开发工程师/.test(p.rows[0].text) && /甲公司/.test(p.rows[0].text) && /25-40K/.test(p.rows[0].text)) ok('职位行带职位名 / 公司 / 薪资');
+    else bad('职位行信息不全', p.rows[0].text);
+    if (p.rows[0].btnText === '分析（耗 1 次）' && !p.rows[0].btnDisabled) ok('按钮提示消耗次数：' + p.rows[0].btnText);
+    else bad('分析按钮文案不对', JSON.stringify(p.rows[0]));
+
+    const vipReq = requests.find((r) => r.path === '/wapi/zpitem/geek/vip/info');
+    if (vipReq && vipReq.headers.token === 'tok-abc' && vipReq.headers.zpToken === 'bst-123' && vipReq.headers.xrw === 'XMLHttpRequest') {
+      ok('wapi 请求头齐全：token=tok-abc / zp_token=bst-123 / X-Requested-With');
+    } else bad('请求头不对', JSON.stringify(vipReq && vipReq.headers));
+    const statReq = requests.find((r) => r.path === '/wapi/zpitem/web/userItem/myitem/statistics.json');
+    if (statReq && /encryptItemType=encComp/.test(statReq.query)) ok('按竞争分析器类型查可用次数：' + statReq.query.replace(/&_=\d+/, ''));
+    else bad('统计请求没带道具类型', statReq && statReq.query);
+    const jobReq = requests.find((r) => r.path === '/wapi/zpitem/web/competitive/selectJob.json');
+    if (jobReq && /page=1/.test(jobReq.query)) ok('拉沟通职位列表：page=1');
+    else bad('selectJob 请求不对', jobReq && jobReq.query);
+
+    console.log('\n== 3. 点「分析」：扣 1 次 → 抓报告 → 解析百分比 → 落库 ==');
+    const beforeUse = requests.length;
+    await dash.eval(`document.querySelector('#compBody [data-comp-run="job-1"]').click()`);
+    await waitUntil(dash, `(async () => { const jobs = (await chrome.storage.local.get('jobs')).jobs || []; const j = jobs.find((x) => x.id === 'job-1'); return !!(j && j.competitive && j.competitive.total); })()`, 12000);
+    await waitUntil(dash, `document.getElementById('compSummary').textContent === '可用 1 次'`, 10000);
+    const after = await readJobs();
+    const j1 = after.find((x) => x.id === 'job-1') || {};
+    if (j1.competitive && j1.competitive.rank === 11 && j1.competitive.total === 259 && j1.competitive.exceed === 95.75) {
+      ok('落库：第 11 / 259 人 · 超过 95.75% 竞争者');
+    } else bad('落库数据不对', JSON.stringify(j1.competitive));
+    const dims = (j1.competitive && j1.competitive.dims) || [];
+    const dimMap = {};
+    dims.forEach((d) => { dimMap[d.name] = d.text; });
+    if (dims.length === 5 && dimMap['简历匹配度'] === '超过 15%' && dimMap['学历'] === '超过 10%' && dimMap['工作经验'] === '超过 11%' && dimMap['期望薪酬'] === '超过 5%' && dimMap['沟通进度'] === '超过 29%') {
+      ok('五个维度百分比：简历匹配度 15% / 学历 10% / 工作经验 11% / 期望薪酬 5% / 沟通进度 29%');
+    } else bad('维度百分比不对', JSON.stringify(dimMap));
+    if (j1.competitive && j1.competitive.title === 'Java开发工程师（风控）' && j1.competitive.company === '甲公司') ok('报告里带回职位 / 公司名');
+    else bad('报告职位信息不对', JSON.stringify({ t: j1.competitive && j1.competitive.title, c: j1.competitive && j1.competitive.company }));
+
+    const useReq = requests.slice(beforeUse).find((r) => r.path === '/wapi/zpitem/web/competitive/use');
+    if (useReq && useReq.method === 'POST' && /encryptUserItemId=ui-1/.test(useReq.body) && /encryptJobId=job-1/.test(useReq.body)) {
+      ok('POST use 带上 encUserItemId=ui-1 & encryptJobId=job-1');
+    } else bad('use 请求不对', JSON.stringify(useReq && { m: useReq.method, b: useReq.body }));
+    const repReq = requests.slice(beforeUse).find((r) => r.path === '/wapi/zpitem/web/competitive/report.json');
+    if (repReq && /encryptJobId=job-1/.test(repReq.query)) ok('report 请求带 encryptJobId=job-1');
+    else bad('report 请求不对', repReq && repReq.query);
+
+    p = await readPanel();
+    if (p.summary === '可用 1 次') ok('抓完后自动重新检测：次数变为 1');
+    else bad('次数没刷新', p.summary);
+    if (/第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(p.rows[0].text)) ok('面板行显示排名百分比');
+    else bad('面板行没显示结果', p.rows[0].text);
+    if (/简历匹配度 超过 15%/.test(p.rows[0].text) && /沟通进度 超过 29%/.test(p.rows[0].text)) ok('面板行显示各维度百分比');
+    else bad('面板行维度不全', p.rows[0].text);
+    if (p.rows[0].btnText === '重新分析（耗 1 次）') ok('已抓过的职位按钮变为：' + p.rows[0].btnText);
+    else bad('按钮文案没更新', p.rows[0].btnText);
+
+    const tableInfo = await dash.eval(`(() => {
+      const tr = document.querySelector('#tableWrap tbody tr[data-row="job-1"]');
+      const badge = tr ? tr.querySelector('.tag.comp') : null;
+      return {
+        badge: badge ? badge.textContent : '',
+        title: badge ? badge.getAttribute('title') : '',
+        btn: document.getElementById('btnCompetitive').textContent
+      };
+    })()`);
+    if (tableInfo.badge === '竞争力 95.75%') ok('表格标题旁显示徽标：' + tableInfo.badge);
+    else bad('表格徽标不对', JSON.stringify(tableInfo));
+    if (/第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(tableInfo.title)) ok('徽标悬停说明：' + tableInfo.title);
+    else bad('徽标 title 不对', tableInfo.title);
+    if (tableInfo.btn === '竞争力分析（1）') ok('工具栏按钮计数：' + tableInfo.btn);
+    else bad('按钮计数不对', tableInfo.btn);
+
+    const shotDir = path.join(__dirname, 'shots');
+    fs.mkdirSync(shotDir, { recursive: true });
+    await dash.eval(`document.getElementById('compPanel').scrollIntoView({ block: 'start' })`);
+    await sleep(400);
+    const shot = await dash.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(shotDir, 'competitive.png'), Buffer.from(shot.data, 'base64'));
+    info('截图 → dev/shots/competitive.png');
+
+    console.log('\n== 4. 次数用完（use 返回 600050）：中文提示，不落库 ==');
+    serverState.useCode = 600050;
+    const beforeFail = requests.length;
+    await dash.eval(`document.querySelector('#compBody [data-comp-run="job-2"]').click()`);
+    await waitUntil(dash, `/次数已用完/.test(document.getElementById('toast').textContent)`, 10000);
+    p = await readPanel();
+    if (/竞争分析器次数已用完/.test(p.toast)) ok('toast 提示：' + p.toast);
+    else bad('toast 没提示次数用完', p.toast);
+    const jobsAfterFail = await readJobs();
+    const j2 = jobsAfterFail.find((x) => x.id === 'job-2') || {};
+    if (!j2.competitive) ok('失败的那条没有写入结果');
+    else bad('失败还写入了结果', JSON.stringify(j2.competitive));
+    const failReqs = requests.slice(beforeFail);
+    if (!failReqs.some((r) => r.path === '/wapi/zpitem/web/competitive/report.json')) ok('use 失败后不再请求 report');
+    else bad('use 失败还去拉了报告');
+    serverState.useCode = 0;
+
+    console.log('\n== 5. 未开通 VIP 且没有可用次数：只提示，不列职位 ==');
+    serverState.vip = { vipStatus: 0, privilegeCount: 8 };
+    serverState.instances = { usingList: [], newList: [], usedList: [] };
+    await dash.eval(`document.getElementById('compRefresh').click()`);
+    await waitUntil(dash, `/未开通 VIP/.test(document.getElementById('compBody').innerText)`, 10000);
+    p = await readPanel();
+    if (/未开通 VIP/.test(p.text)) ok('显示未开通 VIP');
+    else bad('会员状态没更新', p.text.slice(0, 200));
+    if (/竞争分析器：没有可用次数/.test(p.text)) ok('显示没有可用次数');
+    else bad('次数提示不对', p.text.slice(0, 200));
+    if (p.summary === '暂不可用' && p.rows.length === 0) ok('摘要「暂不可用」且不列职位');
+    else bad('不可用状态不对', JSON.stringify({ summary: p.summary, rows: p.rows.length }));
+    if (/没有可用的竞争分析器次数时无法发起分析/.test(p.text)) ok('给出处理说明');
+    else bad('缺少处理说明', p.text.slice(0, 200));
+
+    console.log('\n== 6. 没有 BOSS 标签页：明确提示 ==');
+    boss.close();
+    await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${boss.targetId}`).catch(() => {});
+    await sleep(600);
+    await dash.eval(`document.getElementById('compRefresh').click()`);
+    await waitUntil(dash, `/没有找到 BOSS 直聘标签页/.test(document.getElementById('compBody').innerText)`, 10000);
+    p = await readPanel();
+    if (/检测失败：没有找到 BOSS 直聘标签页/.test(p.text)) ok('提示：' + p.text.split('\n')[0].slice(0, 60));
+    else bad('没给出缺标签页提示', p.text.slice(0, 200));
+
+    const errs = await dash.eval(`window.__errs || 0`);
+    if (!errs) ok('数据页无运行时异常');
+    else bad('数据页有运行时异常', String(errs));
+
+    console.log('\n' + (fails === 0 ? '全部通过' : fails + ' 项失败'));
+  } catch (error) {
+    bad('脚本异常', error && error.stack || error);
+    console.log('\n' + fails + ' 项失败');
+  } finally {
+    try { await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/all`); } catch (e) { /* ignore */ }
+    cleanup();
+    process.exit(fails === 0 ? 0 : 1);
+  }
+})();

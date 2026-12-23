@@ -1199,6 +1199,22 @@ async function handle(message, sender) {
     });
   }
 
+  // 竞争力分析抓到的结果写回岗位记录（职位、排名、各维度百分比）
+  if (action === 'setCompetitive') {
+    const id = String(message.id || '').trim();
+    const data = message.competitive && typeof message.competitive === 'object' ? message.competitive : null;
+    if (!id || !data) return { success: false, reason: '缺少岗位 ID 或分析结果' };
+    return withLock(async () => {
+      const jobs = await readJobs();
+      const index = jobs.findIndex((job) => job && String(job.id) === id);
+      if (index < 0) return { success: false, reason: '记录不存在（可能已清理），结果未保存' };
+      const next = { ...jobs[index], competitive: data };
+      jobs[index] = next;
+      await chrome.storage.local.set({ [STORAGE_KEY]: jobs });
+      return { success: true, job: next, total: jobs.length };
+    });
+  }
+
   if (action === 'clearJobs') {
     return withLock(async () => {
       await chrome.storage.local.remove(STORAGE_KEY);

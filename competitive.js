@@ -1,0 +1,255 @@
+// 竞争力分析 —— 纯逻辑（UMD：Node 单测与扩展共用）
+//
+// 职责边界：这里只做「接口返回归一化 / 排名与各维度百分比换算 / 错误文案」，
+// 不碰 DOM 也不碰 chrome.* API：
+//   - content.js 在已登录的 BOSS 页面上下文里发 wapi 请求（带页面 token / zp_token）；
+//   - export.js 负责把结果渲染到面板并落库；
+//   - background.js 负责把抓到的结果写回岗位记录。
+// 百分比口径严格复刻 BOSS 网页版 competitive-detail 页面：
+//   - 综合：rank / commNum → 超过 (1 - rank/commNum) * 100%（保留 2 位，如 11/259 = 95.75%）；
+//   - 单维度：当前档之前各档 rate 累加 / 50 以前记「超过 acc%」，50 以后记「排名前 (100-acc)%」；
+//     排第一档或累计为 0 按页面的「超过 1%」处理。
+// 这样页面结构或接口字段变化时，只需要改这一侧并有单测兜住。
+
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.Competitive = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  // reportDataJson 里各维度的键 → 页面上的中文名（顺序即展示顺序）
+  const DIMS = [
+    { key: 'CVMatch', name: '简历匹配度' },
+    { key: 'Degree', name: '学历' },
+    { key: 'Experience', name: '工作经验' },
+    { key: 'Salary_Dynamic', name: '期望薪酬' },
+    { key: 'Communicate', name: '沟通进度' }
+  ];
+
+  // BOSS 竞争分析器的错误码（取自网页版道具页的提示文案）
+  const ERRORS = {
+    600050: '竞争分析器次数已用完，可去 BOSS 购买，或等次日重置',
+    60051: '简历未完善，完善简历后才能使用竞争力分析',
+    600052: '该职位已停止招聘，暂时无法分析',
+    60082: '需要先在隐私设置里取消隐藏',
+    7: '登录状态已失效，请刷新 BOSS 页面重新登录',
+    1011: '登录状态已失效，请刷新 BOSS 页面重新登录'
+  };
+
+  function asList(value) {
+    return Array.isArray(value) ? value : [];
+  }
+
+  function num(value) {
+    const n = Number(value);
+    return isFinite(n) ? n : 0;
+  }
+
+  function errorText(code, message) {
+    const n = Number(code);
+    if (ERRORS[n]) return ERRORS[n];
+    return String(message || '') || ('请求失败（code ' + code + '）');
+  }
+
+  // 综合排名：第 rank / 共 total 人 → 超过百分比
+  function rankInfo(rank, total) {
+    const r = num(rank);
+    const t = num(total);
+    if (r <= 0 || t <= 0) return null;
+    const pos = Math.min(r, t);
+    return { rank: r, total: t, exceed: Math.round((1 - pos / t) * 10000) / 100 };
+  }
+
+  // 单维度：当前档之前各档 rate 累加，复刻网页版的「超过 X% / 排名前 Y%」
+  function dimInfo(list) {
+    const arr = asList(list);
+    if (!arr.length) return null;
+    let idx = -1;
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      if (item && (item.isCur === true || item.isCur === 1 || item.isCur === '1' || item.isCur === 'true')) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) return null;
+    const cur = arr[idx] || {};
+    let acc = 0;
+    for (let i = 0; i < idx; i++) acc += num(arr[i] && arr[i].rate);
+    let mode = 'exceed';
+    let percent = 1;
+    if (idx > 0 && acc > 0) {
+      if (acc >= 50) {
+        const top = 100 - acc;
+        if (top > 0) {
+          mode = 'top';
+          percent = Math.trunc(top);
+        } else {
+          percent = 1;
+        }
+      } else {
+        percent = Math.trunc(acc);
+      }
+    }
+    return {
+      mode: mode,
+      percent: percent,
+      text: mode === 'top' ? '排名前 ' + percent + '%' : '超过 ' + percent + '%',
+      current: String(cur.name || cur.factor || ''),
+      rate: num(cur.rate)
+    };
+  }
+
+  // /wapi/zpitem/geek/vip/info → 会员状态（vipStatus >= 1 视为已开通；2 是临期提示态，仍算会员）
+  function parseVipInfo(resp) {
+    const code = num(resp && resp.code);
+    const info = resp && resp.zpData && resp.zpData.geekVipInfo;
+    const base = { code: code, message: (resp && resp.message) || '', vip: false, status: 0, endDate: '', privilegeCount: 0 };
+    if (!resp || !info) return Object.assign(base, { ok: false });
+    const status = num(info.vipStatus);
+    return Object.assign(base, {
+      ok: code === 0,
+      vip: code === 0 && status >= 1,
+      status: status,
+      endDate: String(info.endDate || ''),
+      privilegeCount: num(info.privilegeCount)
+    });
+  }
+
+  // /wapi/zpitem/web/geek/getMyItem → 找到「竞争分析器」这个道具类型
+  function findCompetitiveItem(resp) {
+    const zp = resp && num(resp.code) === 0 ? resp.zpData : null;
+    if (!zp) return null;
+    const pools = asList(zp.myItemList).concat(asList(zp.itemList));
+    for (const it of pools) {
+      if (!it) continue;
+      const name = String(it.itemName || it.name || '');
+      if (name.indexOf('竞争') < 0) continue;
+      const type = String(it.encryptItemType || it.encryptItemId || '');
+      if (!type) continue;
+      return { encryptItemType: type, itemName: name, itemType: it.itemType };
+    }
+    return null;
+  }
+
+  // /wapi/zpitem/web/userItem/myitem/statistics.json → 可用的竞争分析器实例
+  // 只用「使用中 + 未使用」两个列表，已使用的不参与
+  function pickInstances(resp) {
+    const zp = resp && num(resp.code) === 0 ? resp.zpData : null;
+    const bean = zp && (zp.myItemListBeanUnite || zp.myItemListBean);
+    if (!bean) return [];
+    const out = [];
+    const push = (list, state) => {
+      for (const it of asList(list)) {
+        if (!it) continue;
+        const id = it.encryptUserItemId || '';
+        if (!id) continue;
+        out.push({
+          encryptUserItemId: String(id),
+          itemName: String(it.itemName || ''),
+          totalCount: num(it.totalCount),
+          expireStr: String(it.expireStr || ''),
+          state: state
+        });
+      }
+    };
+    push(bean.usingList, 'using');
+    push(bean.newList, 'new');
+    return out;
+  }
+
+  // 可用次数：totalCount > 0 时按 totalCount 累计，否则按实例数（每个实例 = 1 次）
+  function usableCount(instances) {
+    let count = 0;
+    for (const it of asList(instances)) {
+      count += it && it.totalCount > 0 ? it.totalCount : 1;
+    }
+    return count;
+  }
+
+  // /wapi/zpitem/web/competitive/selectJob.json → 沟通过的职位列表
+  function normalizeJobs(resp) {
+    const code = num(resp && resp.code);
+    const zp = resp && code === 0 ? resp.zpData : null;
+    if (!zp) {
+      return { ok: false, code: code, message: errorText(code, resp && resp.message), jobs: [], hasMore: false };
+    }
+    const jobs = [];
+    for (const j of asList(zp.jobList)) {
+      if (!j) continue;
+      const id = String(j.encryptId || j.encryptJobId || j.jobId || '');
+      if (!id) continue;
+      jobs.push({
+        encryptJobId: id,
+        title: String(j.positionName || j.jobName || ''),
+        company: String(j.company || j.proxyBrandName || j.brandName || ''),
+        salary: String(j.salary || j.salaryDesc || ''),
+        city: String(j.city || ''),
+        experience: String(j.experienceName || ''),
+        education: String(j.degreeName || ''),
+        stopped: !!j.deleted,
+        analyzed: !!j.useCompetitive
+      });
+    }
+    return { ok: true, code: 0, message: '', jobs: jobs, hasMore: !!zp.hasMore };
+  }
+
+  // /wapi/zpitem/web/competitive/report.json 的 zpData → 页面要展示/落库的精简结果
+  function parseReport(zpData) {
+    if (!zpData || typeof zpData !== 'object') return null;
+    const base = rankInfo(zpData.rank, zpData.commNum);
+    if (!base) return null;
+    const json = zpData.reportDataJson && typeof zpData.reportDataJson === 'object'
+      ? zpData.reportDataJson
+      : (zpData.data && typeof zpData.data === 'object' ? zpData.data : {});
+    const dims = [];
+    for (const d of DIMS) {
+      const info = dimInfo(json[d.key]);
+      if (!info) continue;
+      dims.push({
+        key: d.key,
+        name: d.name,
+        mode: info.mode,
+        percent: info.percent,
+        text: info.text,
+        current: info.current,
+        rate: info.rate
+      });
+    }
+    const job = zpData.job || {};
+    const brand = job.brand || {};
+    return {
+      rank: base.rank,
+      total: base.total,
+      exceed: base.exceed,
+      dims: dims,
+      title: String(job.jobName || ''),
+      company: String(brand.name || ''),
+      salary: String(zpData.salaryDesc || ''),
+      at: Date.now()
+    };
+  }
+
+  // 列表/面板里的一行摘要：第 11 / 259 人 · 超过 95.75%
+  function summaryText(report) {
+    if (!report || !report.total) return '';
+    const parts = ['第 ' + report.rank + ' / ' + report.total + ' 人'];
+    if (report.exceed != null) parts.push('超过 ' + report.exceed + '% 竞争者');
+    return parts.join(' · ');
+  }
+
+  return {
+    DIMS: DIMS,
+    ERRORS: ERRORS,
+    errorText: errorText,
+    rankInfo: rankInfo,
+    dimInfo: dimInfo,
+    parseVipInfo: parseVipInfo,
+    findCompetitiveItem: findCompetitiveItem,
+    pickInstances: pickInstances,
+    usableCount: usableCount,
+    normalizeJobs: normalizeJobs,
+    parseReport: parseReport,
+    summaryText: summaryText
+  };
+});
