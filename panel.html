@@ -219,10 +219,6 @@
     .btn-retry:hover:not(:disabled) { background: var(--warn-bg); }
     .btn-purge { background: var(--btn-ghost-bg); color: var(--sub); border: 1px dashed var(--btn-border); }
     .btn-purge.confirming { background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-strong); }
-    /* 危险操作：红字红边，不做实心红 */
-    .btn-danger { background: var(--btn-ghost-bg); color: var(--danger-fg); border: 1px solid var(--danger-border); }
-    .btn-danger:hover:not(:disabled) { background: var(--danger-bg); }
-    .btn-danger.confirming { background: var(--danger-bg); border-color: var(--danger-strong); font-weight: 600; }
 
     .switch-row {
       display: flex;
@@ -583,38 +579,13 @@
       <span>边刷边存（浏览 BOSS 职位时自动存入数据页）</span>
     </label>
 
-    <label class="switch-row" for="autoDetail">
-      <input type="checkbox" id="autoDetail">
-      <span>打开 BOSS 页面时自动补全（最多 20 条）</span>
-    </label>
-
-    <label class="switch-row" for="autoPurge">
-      <input type="checkbox" id="autoPurge">
-      <span>补全结束后自动删除已关闭岗位</span>
-    </label>
-
     <div class="row">
       <button class="btn-extract" id="quickBtn" title="接口失效时从当前页面 DOM 兜底抓取">快速提取</button>
       <button class="btn-primary" id="exportBtn" title="导出 JSON / CSV，也可复制到剪贴板">打开数据页</button>
     </div>
-
-    <button class="btn-danger" id="clearBtn">清空全部数据</button>
   </div>
 
   <section class="console">
-    <div class="progress" id="progressWrap" hidden>
-      <div class="track"><div class="fill" id="progressFill"></div></div>
-      <div class="meta">
-        <span id="progressText">补全进度 0 / 0</span>
-        <span class="pct" id="progressPct">0%</span>
-      </div>
-      <div class="sub" id="progressExtra"></div>
-      <div class="stale-note" id="staleNote" hidden>
-        任务已中断（页面被刷新或关闭），进度已停止更新
-      </div>
-      <button id="resetProgressBtn" hidden>复位进度</button>
-    </div>
-
     <!-- AI 打分与批量沟通：只读订阅数据页写好的 scoreTask / applyTask，不新增数据 -->
     <div class="progress compact" id="scoreWrap" hidden>
       <div class="track"><div class="fill" id="scoreFill"></div></div>

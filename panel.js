@@ -131,13 +131,6 @@ function hhmmss(ts) {
   const d = new Date(ts || Date.now());
   return two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
 }
-function duration(ms) {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return m + ':' + two(s);
-}
-
 // ---------------- 渲染：统计 ----------------
 
 async function refreshStats() {
@@ -195,50 +188,6 @@ function isRunning() {
 }
 
 function renderProgress() {
-  const wrap = $('progressWrap');
-  const p = progress;
-  if (!p || !p.total || p.status === 'idle') {
-    wrap.hidden = true;
-    updateConsoleDot();
-    return;
-  }
-  wrap.hidden = false;
-
-  const done = p.done || 0;
-  const failed = p.failed || 0;
-  const finished = done + failed;
-  const total = p.total || 0;
-  const percent = total > 0 ? Math.min(100, Math.round((finished / total) * 100)) : 0;
-  const running = isRunning();
-  const stale = p.status === 'running' && !running;
-
-  $('progressFill').style.width = percent + '%';
-  wrap.classList.toggle('stale', stale);
-
-  $('progressText').textContent = `补全进度 ${finished} / ${total}`;
-  $('progressPct').textContent = percent + '%';
-
-  const statusText = running
-    ? '进行中'
-    : p.status === 'aborted'
-    ? '已中断'
-    : p.status === 'done'
-    ? '已完成'
-    : stale
-    ? '已中断'
-    : '已停止';
-
-  // 进行中用「到现在」，结束时用「开始到上报完成」
-  const startAt = p.startedAt || p.updatedAt;
-  const endAt = running ? Date.now() : p.updatedAt;
-  const elapsed = startAt ? '已用 ' + duration(endAt - startAt) : '';
-  $('progressExtra').textContent = [statusText, elapsed, failed ? `失败 ${failed}` : '', p.viaIframe ? `iframe ${p.viaIframe}` : '']
-    .filter(Boolean)
-    .join(' · ');
-
-  $('staleNote').hidden = !stale;
-  // 只有"看起来还在跑但其实早断了"才需要人来复位
-  $('resetProgressBtn').hidden = !stale;
   updateConsoleDot();
 }
 
@@ -1218,21 +1167,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       : '已关闭边刷边存：浏览 BOSS 不再自动入库（手动提取和补全仍会入库）');
   });
 
-  const config = await chrome.storage.local.get('autoDetail');
-  $('autoDetail').checked = !!(config && config.autoDetail);
-  $('autoDetail').addEventListener('change', async (event) => {
-    await chrome.storage.local.set({ autoDetail: event.target.checked });
-    log(event.target.checked ? '已开启自动补全（每次打开 BOSS 页面补最多 20 条）' : '已关闭自动补全');
-  });
-
-  // 补全跑完顺手清掉已关闭岗位，省得列表里堆一堆补不到 JD 的记录
-  const purgeConfig = await chrome.storage.local.get('autoPurgeClosed');
-  $('autoPurge').checked = !!(purgeConfig && purgeConfig.autoPurgeClosed);
-  $('autoPurge').addEventListener('change', async (event) => {
-    await chrome.storage.local.set({ autoPurgeClosed: event.target.checked });
-    log(event.target.checked ? '已开启：每次补全结束后自动删除已关闭岗位' : '已关闭自动清理');
-  });
-
   $('fullBtn').addEventListener('click', () => startBackfill(false));
 
   $('retryBtn').addEventListener('click', async () => {
@@ -1283,31 +1217,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     openInThisWindow(chrome.runtime.getURL('export.html'));
   });
 
-  $('clearBtn').addEventListener('click', () => {
-    const btn = $('clearBtn');
-    armTwoClick(
-      btn,
-      '清空全部数据',
-      '确认清空？不可撤销，再点一次',
-      async () => {
-        btn.disabled = true;
-        const result = await send({ action: 'clearJobs' });
-        if (result.success) log('数据已清空');
-        else log('清空失败：' + (result.error || '未知错误'));
-        btn.disabled = false;
-        resetTwoClick(btn, '清空全部数据');
-        await refreshStats();
-      },
-      5000
-    );
-  });
-
   $('clearLogBtn').addEventListener('click', async () => {
     await send({ action: 'clearLogs' });
-  });
-
-  $('resetProgressBtn').addEventListener('click', async () => {
-    await send({ action: 'resetProgress' });
   });
 
   $('scoreToggle').addEventListener('click', toggleScore);
@@ -1350,7 +1261,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // 统计低频刷新即可，进度/日志走 storage 变更
   statsTimer = setInterval(refreshStats, 5000);
-  // 每秒只做两件事：刷新「已用时间」，以及判断进度是否已经断了
+  // 每秒只更新控制台状态点（补全是否还在跑 / 是否已中断）
   tickTimer = setInterval(renderProgress, 1000);
 
   // 侧边栏长驻，用户切标签页后"已开启/未注入"要跟着变

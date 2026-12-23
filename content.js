@@ -1169,18 +1169,6 @@
     return { started: true, total: state.total, done: state.done, failed: state.failed, aborted: '' };
   }
 
-  async function autoBackfill() {
-    try {
-      const config = await chrome.storage.local.get('autoDetail');
-      if (!config || !config.autoDetail) return;
-      const pending = await send({ action: 'getPendingDetails', limit: 20 });
-      if (!pending || !pending.success || !pending.tasks || pending.tasks.length === 0) return;
-      runBackfill(pending.tasks);
-    } catch (error) {
-      // ignore
-    }
-  }
-
   // ---------------- 打招呼：只把话术填进去，发送交给用户 ----------------
 
   // 选择器会随 BOSS 改版失效，所以每处都给多候选 + 文本兜底。
@@ -3095,9 +3083,7 @@
     return false;
   });
 
-  // 页面空闲后检查是否需要自动补全
-  setTimeout(autoBackfill, 2500);
-  // 打招呼任务要更早执行：人已经在等聊天框出现，等 2.5 秒太慢
+  // 打招呼任务要早执行：人已经在等聊天框出现
   setTimeout(maybeGreet, 600);
 
   // 聊天页在 document_idle 时可能还没渲染出会话列表，监听器一开始就挂上（观察器会等节点出现）。

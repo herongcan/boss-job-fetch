@@ -431,24 +431,6 @@ async function writeLog(text) {
   });
 }
 
-/**
- * 补全跑完的那一刻，是「岗位已关闭」最集中的时候。
- * 设置里开了 autoPurgeClosed 就顺手清掉，并写一行日志到侧边栏控制台。
- * 注意：必须在 withLock 外面调用，否则 purgeClosedJobs 会自己等自己。
- */
-async function autoPurgeIfEnabled() {
-  const config = await chrome.storage.local.get('autoPurgeClosed');
-  if (!config || !config.autoPurgeClosed) return;
-  try {
-    const result = await purgeClosedJobs();
-    if (result.removed > 0) {
-      await writeLog(`自动清理完成：删除 ${result.removed} 条已关闭岗位，剩余 ${result.total} 条`);
-    }
-  } catch (error) {
-    await writeLog('自动清理失败：' + String((error && error.message) || error));
-  }
-}
-
 // 把任务交给任意一个活着的 BOSS 标签页：跳过安全验证页、逐个尝试，
 // 旧标签页内容脚本失联就补注入再试（细节与排序见 collector-tab.js）。
 async function sendToCollector(message) {
@@ -1059,11 +1041,7 @@ async function handle(message, sender) {
   // 内容脚本上报进度（每条一次），带 note 时同时写日志
   if (action === 'progress') {
     const tabId = sender && sender.tab ? sender.tab.id : undefined;
-    const { next, previous } = await withLock(() => saveProgress(message.patch, message.note, tabId));
-    // 只有「running → done」这一次跳变才触发，避免收尾消息重复清理
-    if (next.status === 'done' && previous.status !== 'done') {
-      await autoPurgeIfEnabled();
-    }
+    await withLock(() => saveProgress(message.patch, message.note, tabId));
     return { success: true };
   }
 
@@ -1078,18 +1056,6 @@ async function handle(message, sender) {
   if (action === 'clearLogs') {
     return withLock(async () => {
       await chrome.storage.local.set({ [LOG_KEY]: [] });
-      return { success: true };
-    });
-  }
-
-  // 页面被刷新/关闭后进度会停在 running，这里允许手动收掉
-  if (action === 'resetProgress') {
-    return withLock(async () => {
-      const stored = await chrome.storage.local.get(PROGRESS_KEY);
-      const previous = stored[PROGRESS_KEY] || {};
-      await chrome.storage.local.set({
-        [PROGRESS_KEY]: { tabId: previous.tabId, total: 0, done: 0, failed: 0, status: 'idle', updatedAt: Date.now() }
-      });
       return { success: true };
     });
   }
@@ -1212,13 +1178,6 @@ async function handle(message, sender) {
       jobs[index] = next;
       await chrome.storage.local.set({ [STORAGE_KEY]: jobs });
       return { success: true, job: next, total: jobs.length };
-    });
-  }
-
-  if (action === 'clearJobs') {
-    return withLock(async () => {
-      await chrome.storage.local.remove(STORAGE_KEY);
-      return { success: true, total: 0 };
     });
   }
 
