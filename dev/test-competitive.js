@@ -205,24 +205,34 @@ eq('槽位展开：totalCount=2 → 2 个 u-1，totalCount=0 的实例按 1 个 
 eq('槽位数 = usableCount', CP.itemSlots(slotInstances).length, CP.usableCount(slotInstances));
 eq('空实例 → 无槽位', CP.itemSlots([]), []);
 
-console.log('\n== planBatch：勾选岗位 × 沟通职位名单 ==');
-const batchJobs = CP.normalizeJobs(jobsResp).jobs;
-eq('只分析名单内勾选的，按勾选顺序排', CP.planBatch(['enc-2', 'enc-1'], batchJobs, 5).queue, [
+console.log('\n== planBatch：勾选岗位按次数切分（不再要求沟通过） ==');
+const pickedForBatch = [
   { encryptJobId: 'enc-2', title: '后端架构师', stopped: true },
-  { encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false }
-]);
-eq('名单外勾选岗位进 skipped', CP.planBatch(['enc-1', 'enc-404'], batchJobs, 5).skipped, ['enc-404']);
-eq('次数不足时截断进 over', CP.planBatch(['enc-1', 'enc-2'], batchJobs, 1), {
-  queue: [{ encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false }],
-  over: ['enc-2'],
-  skipped: [],
-  title: 'Java开发工程师'
+  { encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false },
+  { encryptJobId: 'enc-404', title: '前端工程师', stopped: false }
+];
+eq('全部勾选都进队列，保持传入顺序', CP.planBatch(pickedForBatch, 5), {
+  queue: [
+    { encryptJobId: 'enc-2', title: '后端架构师', stopped: true },
+    { encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false },
+    { encryptJobId: 'enc-404', title: '前端工程师', stopped: false }
+  ],
+  over: []
 });
-eq('次数为 0 → 全进 over', CP.planBatch(['enc-1'], batchJobs, 0).queue, []);
-eq('重复勾选 id 去重', CP.planBatch(['enc-1', 'enc-1'], batchJobs, 5).queue.length, 1);
-eq('不在名单又没次数 → skipped 与 over 分开', CP.planBatch(['enc-404'], batchJobs, 2), {
-  queue: [], over: [], skipped: ['enc-404'], title: ''
+eq('次数不足时截断进 over', CP.planBatch(pickedForBatch, 1), {
+  queue: [{ encryptJobId: 'enc-2', title: '后端架构师', stopped: true }],
+  over: ['enc-1', 'enc-404']
 });
+eq('次数为 0 → 全进 over', CP.planBatch(pickedForBatch, 0), {
+  queue: [],
+  over: ['enc-2', 'enc-1', 'enc-404']
+});
+eq('重复 id 去重', CP.planBatch([pickedForBatch[0], pickedForBatch[0]], 5).queue.length, 1);
+eq('缺 id 的条目丢弃', CP.planBatch([{ title: '无 ID' }, { encryptJobId: 'enc-1' }], 5), {
+  queue: [{ encryptJobId: 'enc-1', title: '', stopped: false }],
+  over: []
+});
+eq('空列表 → 空计划', CP.planBatch([], 3), { queue: [], over: [] });
 
 console.log('\n== parseReport：报告解析 ==');
 const reportZp = {

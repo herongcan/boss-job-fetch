@@ -2128,20 +2128,49 @@ async function saveSalaryFix(row) {
   }
 }
 
-// ---- 竞争力分析：检测会员状态 + 抓取沟通职位的排名百分比 ----
+// ---- 竞争力分析：检测会员状态 + 抓取表格勾选岗位的排名百分比 ----
 // 请求全部在已登录的 BOSS 标签页上下文里发（见 content.js competitiveCall）：
 //   status: vip/info + getMyItem + myitem/statistics.json → 会员状态与可用次数
-//   jobs:   competitive/selectJob.json → 沟通过的职位
 //   run:    competitive/use（扣 1 次）→ competitive/report.json → 解析并写回岗位记录
 // 没找到 BOSS 标签页 / 页面没注入新脚本时只给提示，不自动开新标签页——避免把没登录的会话当登录态。
-// 未勾选岗位时按钮禁用；点了只对表格里勾选的岗位批量分析（每条耗 1 次次数，先出确认区）。
-const compState = { loaded: false, loading: false, status: null, jobs: [], error: '', running: '', raw: null, batch: null, plan: null };
+// 列表只展示表格勾选的岗位，不再要求先在 BOSS 上沟通过；未勾选时按钮禁用。
+const compState = { loaded: false, loading: false, status: null, error: '', running: '', raw: null, batch: null, plan: null };
+
+// 面板列表的数据源：表格当前勾选的本地岗位（按表格顺序）
+function compPickedJobs() {
+  const out = [];
+  for (const job of jobs) {
+    if (!job || job.id == null) continue;
+    const id = String(job.id);
+    if (!picked.has(id)) continue;
+    out.push({
+      encryptJobId: id,
+      title: job.title || '',
+      company: job.company || '',
+      salary: job.salary || '',
+      city: job.location || '',
+      experience: job.experience || '',
+      education: job.education || '',
+      stopped: !!job.closedAt
+    });
+  }
+  return out;
+}
+
+// 勾选变化时，已打开的竞争力面板列表要跟着换成当前勾选的岗位
+function refreshCompList() {
+  if (compState.loading || !compState.loaded) return;
+  const panel = $('compPanel');
+  if (!panel || panel.style.display === 'none') return;
+  renderCompetitive();
+}
 
 // 勾选/取消勾选会改变批量分析的范围，已打开的确认区必须收起，否则用户看到的还是旧名单
 function cancelCompConfirm() {
   const box = $('compConfirm');
   if (box && !box.hidden) box.hidden = true;
   compState.plan = null;
+  refreshCompList();
 }
 
 // BOSS 标签页常常不止一个（批量沟通、详情页都会留下标签页），扩展重载后旧标签页里的
@@ -2336,11 +2365,12 @@ function renderCompetitive() {
   </div>`;
   html += compBatchHtml();
   if (st.usable) {
-    if (!compState.jobs.length) {
-      html += '<div class="comp-note" style="margin-top:10px;">没有找到沟通过的职位：需要先在 BOSS 上沟通过职位才能做竞争力分析。</div>';
+    const list = compPickedJobs();
+    if (!list.length) {
+      html += '<div class="comp-note" style="margin-top:10px;">还没有勾选岗位：先在表格勾选要分析的岗位，再点工具栏「竞争力分析」批量分析。</div>';
     } else {
-      html += `<div class="comp-note" style="margin-top:10px;">共 ${compState.jobs.length} 个沟通过的职位；在表格勾选岗位后点工具栏「竞争力分析」可批量分析。也可点下方「分析」单条抓取，结果会写回岗位记录。</div>`;
-      html += '<ul class="comp-list">' + compState.jobs.map(compJobRow).join('') + '</ul>';
+      html += `<div class="comp-note" style="margin-top:10px;">只展示已勾选的 ${list.length} 个岗位；点工具栏「竞争力分析」可出确认区批量分析，也可点下方「分析」单条抓取，结果会写回岗位记录。</div>`;
+      html += '<ul class="comp-list">' + list.map(compJobRow).join('') + '</ul>';
     }
   }
   if (compState.raw) {
@@ -2364,7 +2394,6 @@ async function openCompetitive(force) {
   if (compState.loading) return false;
   compState.loading = true;
   compState.error = '';
-  compState.jobs = [];
   compState.status = null;
   compState.raw = null;
   cancelCompConfirm();
@@ -2374,12 +2403,6 @@ async function openCompetitive(force) {
     const reply = await compCall('status');
     compState.status = parseCompStatus(reply);
     compState.raw = { vip: trimRaw(reply.vipResp), myItem: trimRaw(reply.myItemResp), stat: trimRaw(reply.statResp) };
-    if (compState.status.usable) {
-      const jobsReply = await compCall('jobs');
-      const view = Competitive.normalizeJobs(jobsReply.jobResp);
-      if (!view.ok) throw new Error(view.message || '读取沟通职位失败');
-      compState.jobs = view.jobs;
-    }
     compState.loaded = true;
   } catch (error) {
     compState.error = String((error && error.message) || error);
@@ -2443,7 +2466,7 @@ async function analyzeOne(jobId, encryptUserItemId) {
   return { ok: true, parsed: parsed };
 }
 
-// 工具栏「竞争力分析」：检测会员状态/次数 → 把勾选岗位与 BOSS 沟通名单匹配 → 出确认区
+// 工具栏「竞争力分析」：检测会员状态/次数 → 把当前勾选岗位列进确认区 → 确认后批量分析
 async function clickCompetitive() {
   if (compState.running) return toast('已有竞争力分析在进行中');
   if (picked.size === 0) return toast('先勾选要分析的岗位');
@@ -2464,12 +2487,12 @@ function openCompConfirm() {
   const st = compState.status;
   if (!st || !st.usable) return;
   const slots = Competitive.itemSlots(st.instances);
-  const pickedIds = jobs.filter((job) => picked.has(String(job.id))).map((job) => String(job.id));
-  const plan = Competitive.planBatch(pickedIds, compState.jobs, slots.length);
+  const pickedJobs = compPickedJobs();
+  const plan = Competitive.planBatch(pickedJobs, slots.length);
   compState.plan = plan;
 
   const box = $('compConfirm');
-  $('compConfirmTitle').textContent = `批量竞争力分析 · 已勾选 ${pickedIds.length} 个岗位`;
+  $('compConfirmTitle').textContent = `批量竞争力分析 · 已勾选 ${pickedJobs.length} 个岗位`;
   $('compConfirmMeta').textContent = plan.queue.length
     ? `本次分析 ${plan.queue.length} 条 · 消耗 ${plan.queue.length} 次`
     : '';
@@ -2478,18 +2501,14 @@ function openCompConfirm() {
   lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还。`);
   if (plan.queue.length) {
     const names = plan.queue.slice(0, 6).map((it) => escapeHtml(it.title || it.encryptJobId)).join('、');
-    lines.push(`将在 BOSS「沟通过的职位」名单内分析 <b>${plan.queue.length}</b> 条：${names}${plan.queue.length > 6 ? ' 等' : ''}`);
-  }
-  if (plan.skipped.length) {
-    const names = plan.skipped.slice(0, 6).map((id) => escapeHtml(compNameOf(id))).join('、');
-    lines.push(`<span class="warn">有 ${plan.skipped.length} 个勾选岗位不在 BOSS「沟通过的职位」名单里，本次跳过：</span>${names}${plan.skipped.length > 6 ? ' 等' : ''}（需先在 BOSS 上沟通过该职位）`);
+    lines.push(`将分析已勾选的 <b>${plan.queue.length}</b> 个岗位：${names}${plan.queue.length > 6 ? ' 等' : ''}`);
   }
   if (plan.over.length) {
     const names = plan.over.slice(0, 6).map((id) => escapeHtml(compNameOf(id))).join('、');
     lines.push(`<span class="warn">可用次数不够，另有 ${plan.over.length} 个勾选岗位本次排不上：</span>${names}${plan.over.length > 6 ? ' 等' : ''}`);
   }
   if (!plan.queue.length) {
-    lines.push('<span class="warn">没有可分析的岗位：勾选的岗位都不在 BOSS 已沟通职位名单内，或当前没有可用次数。</span>');
+    lines.push('<span class="warn">没有可分析的岗位：请先在表格勾选岗位，或当前没有可用次数。</span>');
   }
   $('compConfirmNote').innerHTML = lines.map((line) => `<div>${line}</div>`).join('');
 
@@ -2561,8 +2580,8 @@ async function startCompBatch() {
 
 async function runCompetitive(jobId, button) {
   const st = compState.status;
-  const job = compState.jobs.find((item) => item.encryptJobId === jobId);
-  if (!job) return toast('找不到这条职位，请重新检测');
+  const job = compPickedJobs().find((item) => item.encryptJobId === jobId);
+  if (!job) return toast('该岗位已不在勾选列表里，请重新勾选后刷新');
   if (!st || !st.usable || !st.instances.length) return toast('没有可用的竞争分析器次数');
   if (compState.running) return toast('正在分析另一条，请稍候');
   const slots = Competitive.itemSlots(st.instances);

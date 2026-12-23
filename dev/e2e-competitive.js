@@ -6,14 +6,15 @@
  * 与 wapi 接口（会员信息 / 道具列表 / 道具统计 / 沟通职位 / 扣次数 / 竞争力报告），
  * 验证整条链路：
  *   1) 未勾选岗位时工具栏「竞争力分析」禁用；勾选 N 条后文案变「竞争力分析（N）」可点；
- *   2) 点击后检测会员状态与次数，拉取 BOSS「沟通过的职位」名单，出批量确认区；
- *   3) 确认区算出本次分析条数 / 消耗次数：名单外勾选跳过、次数不够的排不上；
- *   4) 确认开始：逐条 POST use 扣 1 次 → 拉 report → 解析百分比 → 落库 → 刷新次数与表格徽标；
- *   5) 单条「分析」按钮仍可用；
- *   6) use 返回 600050（次数用完）：第一条失败即停止后续、不拉 report、不写库；
- *   7) 未开通 VIP 且没有可用次数 → 只提示、不出确认区；
- *   8) 没有 BOSS 标签页 → 明确提示；
- *   9) 多个 BOSS 标签页：旧标签页无响应时自动换页，全部无应答给出尝试数量。
+ *   2) 点击后检测会员状态与次数，面板列表只展示表格勾选的岗位（不再要求先在 BOSS 沟通过），出批量确认区；
+ *   3) 确认区算出本次分析条数 / 消耗次数：不在 BOSS 沟通名单里的勾选岗位也照常分析、次数不够的排不上；
+ *   4) 取消勾选 / 重勾后面板列表实时更新；
+ *   5) 确认开始：逐条 POST use 扣 1 次 → 拉 report → 解析百分比 → 落库 → 刷新次数与表格徽标；
+ *   6) 单条「分析」按钮仍可用；
+ *   7) use 返回 600050（次数用完）：第一条失败即停止后续、不拉 report、不写库；
+ *   8) 未开通 VIP 且没有可用次数 → 只提示、不出确认区；
+ *   9) 没有 BOSS 标签页 → 明确提示；
+ *  10) 多个 BOSS 标签页：旧标签页无响应时自动换页，全部无应答给出尝试数量。
  *
  * 跑法：node dev/e2e-competitive.js [扩展目录]
  */
@@ -400,7 +401,7 @@ async function waitUntil(page, expr, timeout) {
     if (p.btn.text === '竞争力分析（1）' && /对勾选的 1 个岗位/.test(p.btn.title)) ok('取消勾选 job-3 → 按钮回到「竞争力分析（1）」');
     else bad('取消勾选后按钮不对', JSON.stringify(p.btn));
 
-    console.log('\n== 3. 点按钮：检测会员 + 拉沟通名单 → 出批量确认区 ==');
+    console.log('\n== 3. 点按钮：检测会员 → 列表只展示勾选岗位 + 出批量确认区 ==');
     await dash.eval(`document.getElementById('btnCompetitive').click()`);
     await waitUntil(dash, `(() => { const b = document.getElementById('compConfirm'); const body = document.getElementById('compBody'); return b && !b.hidden && body && /VIP/.test(body.innerText) && document.querySelectorAll('#compBody .comp-job').length > 0; })()`, 10000);
     p = await readUi();
@@ -414,7 +415,7 @@ async function waitUntil(page, expr, timeout) {
     else bad('确认区汇总不对', p.confirm.meta);
     if (/当前可用 4 次/.test(p.confirm.note)) ok('确认区说明当前可用次数：4 次');
     else bad('确认区可用次数说明不对', p.confirm.note);
-    if (/将在 BOSS「沟通过的职位」名单内分析 1 条/.test(p.confirm.note)) ok('确认区列出本次分析的岗位');
+    if (/将分析已勾选的 1 个岗位/.test(p.confirm.note)) ok('确认区列出本次分析的岗位');
     else bad('确认区缺少分析名单', p.confirm.note);
     if (p.confirm.startText === '开始分析（1 条）' && !p.confirm.startDisabled) ok('开始按钮：' + p.confirm.startText);
     else bad('开始按钮状态不对', JSON.stringify({ t: p.confirm.startText, d: p.confirm.startDisabled }));
@@ -424,8 +425,8 @@ async function waitUntil(page, expr, timeout) {
     else bad('可用次数显示不对', p.text.slice(0, 200));
     if (p.summary === '可用 4 次') ok('面板右上角摘要：' + p.summary);
     else bad('摘要不对', p.summary);
-    if (p.rows.length === 2 && p.rows[0].id === 'job-1' && p.rows[1].id === 'job-2') ok('列出 2 个沟通过的职位（job-1 / job-2）');
-    else bad('职位列表不对', JSON.stringify(p.rows.map((r) => r.id)));
+    if (p.rows.length === 1 && p.rows[0].id === 'job-1') ok('面板只展示勾选的 1 个岗位（job-1），未勾选的 job-2 不出现');
+    else bad('职位列表没按勾选展示', JSON.stringify(p.rows.map((r) => r.id)));
     if (/Java开发工程师/.test(p.rows[0].text) && /甲公司/.test(p.rows[0].text) && /25-40K/.test(p.rows[0].text)) ok('职位行带职位名 / 公司 / 薪资');
     else bad('职位行信息不全', p.rows[0].text.slice(0, 120));
     if (p.rows[0].btnText === '分析（耗 1 次）' && !p.rows[0].btnDisabled) ok('单条按钮提示消耗次数：' + p.rows[0].btnText);
@@ -439,8 +440,8 @@ async function waitUntil(page, expr, timeout) {
     if (statReq && /encryptItemType=encComp/.test(statReq.query)) ok('按竞争分析器类型查可用次数：' + statReq.query.replace(/&_=\d+/, ''));
     else bad('统计请求没带道具类型', statReq && statReq.query);
     const jobReq = requests.find((r) => r.path === '/wapi/zpitem/web/competitive/selectJob.json');
-    if (jobReq && /page=1/.test(jobReq.query)) ok('拉沟通职位列表：page=1');
-    else bad('selectJob 请求不对', jobReq && jobReq.query);
+    if (!jobReq) ok('不再拉取 BOSS 沟通职位名单（selectJob.json 未请求）');
+    else bad('不应再请求 selectJob.json', jobReq.query);
 
     await dash.eval(`document.getElementById('compCancel').click()`);
     await waitUntil(dash, `document.getElementById('compConfirm').hidden`);
@@ -448,7 +449,7 @@ async function waitUntil(page, expr, timeout) {
     if (!p.confirm.open) ok('点「取消」收起确认区');
     else bad('取消没生效');
 
-    console.log('\n== 4. 勾选里含名单外岗位：确认区提示跳过 ==');
+    console.log('\n== 4. 不在 BOSS 沟通名单里的勾选岗位同样计入分析；列表随勾选实时更新 ==');
     await clickPick('job-3');
     await waitUntil(dash, `document.getElementById('btnCompetitive').textContent === '竞争力分析（2）'`);
     await dash.eval(`document.getElementById('btnCompetitive').click()`);
@@ -456,17 +457,22 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (p.confirm.title === '批量竞争力分析 · 已勾选 2 个岗位') ok('确认区标题：' + p.confirm.title);
     else bad('确认区标题不对', p.confirm.title);
-    if (p.confirm.meta === '本次分析 1 条 · 消耗 1 次') ok('名单外岗位不计入：' + p.confirm.meta);
-    else bad('名单外岗位没跳过', p.confirm.meta);
-    if (/有 1 个勾选岗位不在 BOSS「沟通过的职位」名单里/.test(p.confirm.note) && /前端工程师/.test(p.confirm.note)) ok('提示名单外岗位（前端工程师）本次跳过');
-    else bad('缺少名单外提示', p.confirm.note);
-    if (p.confirm.startText === '开始分析（1 条）' && !p.confirm.startDisabled) ok('开始按钮只算名单内的：' + p.confirm.startText);
+    if (p.confirm.meta === '本次分析 2 条 · 消耗 2 次') ok('勾选的 job-1 + job-3（不在 BOSS 沟通名单）都计入：' + p.confirm.meta);
+    else bad('不在沟通名单的勾选岗位没计入', p.confirm.meta);
+    if (/将分析已勾选的 2 个岗位/.test(p.confirm.note) && /前端工程师/.test(p.confirm.note) && !/跳过|不在/.test(p.confirm.note)) ok('确认区列出 2 个勾选岗位（含前端工程师），没有跳过提示');
+    else bad('确认区文案不对', p.confirm.note);
+    if (p.confirm.startText === '开始分析（2 条）' && !p.confirm.startDisabled) ok('开始按钮：' + p.confirm.startText);
     else bad('开始按钮不对', JSON.stringify({ t: p.confirm.startText, d: p.confirm.startDisabled }));
+    if (p.rows.length === 2 && p.rows[0].id === 'job-1' && p.rows[1].id === 'job-3' && !p.rows.some((r) => r.id === 'job-2')) ok('面板只展示勾选的 job-1 / job-3，不展示未勾选的 job-2');
+    else bad('面板列表与勾选不一致', JSON.stringify(p.rows.map((r) => r.id)));
     await dash.eval(`document.getElementById('compCancel').click()`);
     await waitUntil(dash, `document.getElementById('compConfirm').hidden`);
     await clickPick('job-3');
     await clickPick('job-2');
     await waitUntil(dash, `document.getElementById('btnCompetitive').textContent === '竞争力分析（2）'`);
+    p = await readUi();
+    if (p.panelShown && p.rows.length === 2 && p.rows[0].id === 'job-1' && p.rows[1].id === 'job-2') ok('取消勾选 job-3 / 勾选 job-2 后面板列表实时变为 job-1 / job-2');
+    else bad('面板列表没随勾选更新', JSON.stringify(p.rows.map((r) => r.id)));
 
     console.log('\n== 5. 批量分析 2 条：逐条扣 1 次 → 抓报告 → 解析 → 落库 ==');
     await dash.eval(`document.getElementById('btnCompetitive').click()`);
@@ -680,8 +686,8 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (/VIP 已开通/.test(p.text) && /竞争分析器：可用\s*2\s*次/.test(p.text)) ok('自动跳过无响应的旧标签页，第二个 BOSS 标签页正常返回会员状态与次数');
     else bad('没有自动换到可用的 BOSS 标签页', p.text.slice(0, 200));
-    if (p.rows.length === 2) ok('职位列表照常拉取（走的是活着的标签页）');
-    else bad('职位列表没拉取', JSON.stringify(p.rows.map((r) => r.id)));
+    if (p.rows.length === 1 && p.rows[0].id === 'job-1') ok('勾选列表照常展示（走的是活着的标签页）');
+    else bad('勾选列表没展示', JSON.stringify(p.rows.map((r) => r.id)));
     if (p.confirm.open === false) ok('「重新检测」不会自动弹批量确认区');
     else bad('重新检测误弹了确认区');
     const tried = await dash.eval(`window.__compTest`);

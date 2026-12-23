@@ -177,33 +177,24 @@
     return itemSlots(instances).length;
   }
 
-  // 批量分析计划：勾选的岗位 id 与「沟通过的职位」名单取交集
-  //   queue  → 在名单内且还有次数可分析的（按勾选顺序，最多 slotsCount 条）
-  //   skipped → 不在 BOSS 沟通过职位名单里的 id（问了也分析不了，需在 BOSS 上沟通过）
-  //   over    → 在名单内但次数不够、本次排不上的 id
-  function planBatch(pickedIds, jobList, slotsCount) {
-    const ids = [];
-    for (const raw of asList(pickedIds)) {
-      const key = String(raw == null ? '' : raw);
-      if (key && ids.indexOf(key) < 0) ids.push(key);
-    }
-    const byId = {};
-    for (const job of asList(jobList)) {
-      if (job && job.encryptJobId) byId[String(job.encryptJobId)] = job;
-    }
-    const eligible = [];
-    const skipped = [];
-    for (const id of ids) {
-      const hit = byId[id];
-      if (hit) eligible.push({ encryptJobId: id, title: hit.title || '', stopped: !!hit.stopped });
-      else skipped.push(id);
+  // 批量分析计划：拿到已勾选的职位列表（按勾选顺序），直接按可用次数切分
+  //   queue → 本次能分析的（最多 slotsCount 条，每条耗 1 次）
+  //   over  → 因次数不够本次排不上的 encryptJobId
+  // 不再与 BOSS「沟通过的职位」名单取交集：勾选什么就分析什么
+  function planBatch(jobList, slotsCount) {
+    const all = [];
+    const seen = {};
+    for (const raw of asList(jobList)) {
+      if (!raw) continue;
+      const id = String(raw.encryptJobId || raw.id || '');
+      if (!id || seen[id]) continue;
+      seen[id] = true;
+      all.push({ encryptJobId: id, title: String(raw.title || ''), stopped: !!raw.stopped });
     }
     const max = num(slotsCount) > 0 ? Math.floor(num(slotsCount)) : 0;
     return {
-      queue: eligible.slice(0, max),
-      over: eligible.slice(max).map((it) => it.encryptJobId),
-      skipped: skipped,
-      title: eligible.length ? eligible[0].title : ''
+      queue: all.slice(0, max),
+      over: all.slice(max).map((it) => it.encryptJobId)
     };
   }
 
