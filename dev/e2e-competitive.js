@@ -539,14 +539,28 @@ async function waitUntil(page, expr, timeout) {
     else bad('次数没刷新', p.summary);
     if (/批量分析完成：成功 2 条（共 2 条）/.test(p.text)) ok('面板显示批量汇总：批量分析完成：成功 2 条（共 2 条）');
     else bad('面板缺少批量汇总', p.text.slice(0, 200));
-    if (p.rows.length === 2 && p.rows.every((r) => /第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(r.text))) ok('两条职位行都显示排名百分比');
+    if (p.btn.disabled && p.btn.text === '竞争力分析') ok('批量完成后勾选重置：按钮回到「竞争力分析」并禁用');
+    else bad('批量完成后勾选没重置', JSON.stringify(p.btn));
+    if (/还没有勾选岗位/.test(p.text)) ok('批量完成后面板回到未勾选提示');
+    else bad('批量完成后面板文案不对', p.text.slice(0, 200));
+    const resetCheck = await dash.eval(`(() => ({
+      rows: Array.from(document.querySelectorAll('#tableWrap tbody input[data-pick]')).map((el) => el.checked),
+      all: (document.getElementById('pickAll') || {}).checked
+    }))()`);
+    if (resetCheck.rows.length > 0 && resetCheck.rows.every((v) => !v) && !resetCheck.all) ok('批量完成后表格勾选框全部取消（含全选框）');
+    else bad('表格勾选没清空', JSON.stringify(resetCheck));
+    await clickPick('job-1');
+    await clickPick('job-2');
+    await waitUntil(dash, `document.getElementById('btnCompetitive').textContent === '竞争力分析（2）'`);
+    p = await readUi();
+    if (p.rows.length === 2 && p.rows.every((r) => /第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(r.text))) ok('重新勾选后两条职位行都显示排名百分比');
     else bad('职位行结果不对', JSON.stringify(p.rows.map((r) => r.text.slice(0, 60))));
     if (/简历匹配度 超过 15\.9%/.test(p.rows[0].text) && /沟通进度 超过 29\.3%/.test(p.rows[0].text)) ok('职位行显示各维度百分比（1 位小数，不翻转成排名前）');
     else bad('职位行维度不全', p.rows[0].text.slice(0, 120));
     if (p.rows.every((r) => r.btnText === '重新分析（耗 1 次）' && !r.btnDisabled)) ok('两条按钮变为「重新分析（耗 1 次）」');
     else bad('按钮文案没更新', JSON.stringify(p.rows.map((r) => r.btnText)));
-    if (!p.btn.disabled && p.btn.text === '竞争力分析（2）') ok('批量结束后按钮恢复可点：' + p.btn.text);
-    else bad('批量结束后按钮状态不对', JSON.stringify(p.btn));
+    if (!p.btn.disabled && p.btn.text === '竞争力分析（2）') ok('重新勾选后按钮可点：' + p.btn.text);
+    else bad('重新勾选后按钮状态不对', JSON.stringify(p.btn));
 
     const tableInfo = await dash.eval(`(() => {
       const readComp = (id) => {
@@ -655,6 +669,9 @@ async function waitUntil(page, expr, timeout) {
     const vipUses = requests.slice(beforeVipBatch).filter((r) => r.path === '/wapi/zpitem/web/competitive/use');
     if (vipUses.length === 2 && vipUses.every((r) => /encryptUserItemId=vip-1/.test(r.body))) ok('会员批量 2 条都带同一个会员实例 id');
     else bad('会员批量 use 请求不对', JSON.stringify(vipUses.map((r) => r.body)));
+    await clickPick('job-1');
+    await clickPick('job-2');
+    await waitUntil(dash, `document.getElementById('btnCompetitive').textContent === '竞争力分析（2）'`);
     serverState.instances = { usingList: [], newList: [{ encryptUserItemId: 'ui-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31' }], usedList: [] };
 
     console.log('\n== 8. use 返回 600050（次数用完）：第一条失败即停止，不拉 report、不写库 ==');
@@ -686,8 +703,11 @@ async function waitUntil(page, expr, timeout) {
     const afterFail = JSON.stringify((await readJobs()).map((j) => j.competitive || null));
     if (beforeBatchFail === afterFail) ok('失败批次没有改坏已落库的结果');
     else bad('失败批次改动了岗位记录', afterFail.slice(0, 200));
-    if (!p.btn.disabled && p.btn.text === '竞争力分析（2）') ok('停止后按钮恢复可点：' + p.btn.text);
+    if (p.btn.disabled && p.btn.text === '竞争力分析') ok('停止后勾选也重置：' + p.btn.text);
     else bad('停止后按钮状态不对', JSON.stringify(p.btn));
+    await clickPick('job-1');
+    await clickPick('job-2');
+    await waitUntil(dash, `document.getElementById('btnCompetitive').textContent === '竞争力分析（2）'`);
     serverState.useCode = 0;
 
     console.log('\n== 8b. 触发风控响应（HTTP 403 验证页）：第一条即停止后续、不再请求 report ==');
@@ -774,7 +794,7 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (/VIP 已开通/.test(p.text) && /竞争分析器：可用\s*2\s*次/.test(p.text)) ok('自动跳过无响应的旧标签页，第二个 BOSS 标签页正常返回会员状态与次数');
     else bad('没有自动换到可用的 BOSS 标签页', p.text.slice(0, 200));
-    if (p.rows.length === 1 && p.rows[0].id === 'job-1') ok('勾选列表照常展示（走的是活着的标签页）');
+    if (p.rows.length === 1 && p.rows[0].id === 'job-2') ok('勾选列表照常展示（走的是活着的标签页）');
     else bad('勾选列表没展示', JSON.stringify(p.rows.map((r) => r.id)));
     if (p.confirm.open === false) ok('「重新检测」不会自动弹批量确认区');
     else bad('重新检测误弹了确认区');

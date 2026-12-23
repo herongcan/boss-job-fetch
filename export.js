@@ -2698,8 +2698,11 @@ async function startCompBatch() {
   b.current = '';
   compState.running = '';
   await refreshCompStatusOnly();
-  syncCompButton();
   try { await loadJobs(); } catch (error) { /* ignore */ }
+  // 批量结束（含手动/自动停止）后清空勾选，避免工具栏按钮残留上一次的选择数量
+  picked.clear();
+  render();
+  syncCompButton();
   renderCompetitive();
   const msg = `竞争力分析完成：成功 ${b.ok} 条${b.fail ? `，失败 ${b.fail} 条` : ''}${b.stopped ? '（已停止）' : ''}`;
   toast(msg);
