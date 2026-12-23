@@ -2906,21 +2906,45 @@
       .join('&');
   }
 
+  // BOSS 风控常见表现：403/429、或返回登录/安全验证 HTML 而不是 JSON。
+  // 识别到时给错误打 risk 标记，批量分析据此立刻停止后续，不再继续消耗请求。
+  async function wapiJson(url, options) {
+    const res = await fetch(url, options);
+    const status = res.status;
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch (error) {
+      data = null;
+    }
+    if (status === 401 || status === 403 || status === 429) {
+      const err = new Error(`BOSS 拒绝请求（HTTP ${status}），可能触发风控或登录已失效`);
+      err.risk = true;
+      throw err;
+    }
+    if (!data) {
+      const risky = res.redirected || /验证|安全验证|passport|captcha|security-check/i.test(text.slice(0, 1500));
+      const err = new Error(risky ? 'BOSS 返回登录/验证页面，可能触发风控或登录已失效' : `BOSS 返回了非 JSON 响应（HTTP ${status}）`);
+      err.risk = risky;
+      throw err;
+    }
+    return data;
+  }
+
   async function wapiGet(path, params, token) {
     const query = Object.assign({}, params || {}, { _: Date.now() });
     const url = path + (path.indexOf('?') >= 0 ? '&' : '?') + buildQuery(query);
-    const res = await fetch(url, { credentials: 'include', headers: wapiHeaders(token) });
-    return res.json();
+    return wapiJson(url, { credentials: 'include', headers: wapiHeaders(token) });
   }
 
   async function wapiPostForm(path, form, token) {
-    const res = await fetch(path, {
+    return wapiJson(path, {
       method: 'POST',
       credentials: 'include',
       headers: Object.assign({}, wapiHeaders(token), { 'Content-Type': 'application/x-www-form-urlencoded' }),
       body: buildQuery(form)
     });
-    return res.json();
   }
 
   async function competitiveCall(step, payload) {
@@ -3069,7 +3093,11 @@
     if (action === 'competitiveCall') {
       competitiveCall(message.step, message.payload)
         .then((reply) => sendResponse(reply))
-        .catch((error) => sendResponse({ ok: false, error: String((error && error.message) || error) }));
+        .catch((error) => sendResponse({
+          ok: false,
+          risk: !!(error && error.risk),
+          error: String((error && error.message) || error)
+        }));
       return true;
     }
 

@@ -77,8 +77,28 @@ const CSV_COLUMNS = [
   ['publishHintAt', '发布标签采集时间'],
   ['aliveAt', '上次确认在招时间'],
   ['closedAt', '下架发现时间'],
-  ['closedReason', '下架依据']
+  ['closedReason', '下架依据'],
+  ['competitiveRank', '竞争力排名'],
+  ['competitiveTotal', '竞争力总人数'],
+  ['competitiveExceed', '竞争力超过百分比'],
+  ['competitiveDims', '竞争力各维度'],
+  ['competitiveAt', '竞争力分析时间']
 ];
+
+// 竞争力结果存在 job.competitive 里，CSV 需要展开成列
+const CSV_GETTERS = {
+  competitiveRank: (job) => (job.competitive && job.competitive.total ? job.competitive.rank : ''),
+  competitiveTotal: (job) => (job.competitive && job.competitive.total ? job.competitive.total : ''),
+  competitiveExceed: (job) => (job.competitive && job.competitive.total ? job.competitive.exceed + '%' : ''),
+  competitiveDims: (job) => {
+    const dims = job.competitive && Array.isArray(job.competitive.dims) ? job.competitive.dims : [];
+    return dims.map((d) => `${d.name} ${d.text}`).join(' / ');
+  },
+  competitiveAt: (job) => {
+    const at = job.competitive && job.competitive.at;
+    return at ? new Date(at).toLocaleString('zh-CN') : '';
+  }
+};
 
 // BOSS 详情页里的发布粗标签：精确的 lastModifyTime 已被移除，只剩「最新/招聘中」
 const PUBLISH_HINT_LABEL = { new: '一周内发布（BOSS标注：最新）', recruiting: '超过一周（BOSS标注：招聘中）' };
@@ -405,6 +425,15 @@ function searchBlob(job) {
 
 // 未评分的岗位永远放行：过滤掉它们会让用户以为数据丢了，
 // 而「没打分」和「分数低」是两件事，不该被同一个筛选条件吞掉。
+function passesCompFilter(job) {
+  if (!compFilter) return true;
+  const comp = job && job.competitive && job.competitive.total ? job.competitive : null;
+  if (compFilter === 'done') return !!comp;
+  if (compFilter === 'todo') return !comp;
+  if (compFilter === 'high') return !!comp && Number(comp.exceed) >= 90;
+  return true;
+}
+
 function passesScoreFilter(job) {
   if (!scoreFilter) return true;
   const rec = scoreOf(job);
@@ -446,6 +475,7 @@ function applyFilters() {
     // 校验确认下架的记录默认不展示（筛选里切「只看已下架 / 全部」才显示）
     if (offlineFilter === '' && job.closedAt) continue;
     if (offlineFilter === 'only' && !job.closedAt) continue;
+    if (!passesCompFilter(job)) continue;
     if (!passesScoreFilter(job)) continue;
     filtered.push(job);
   }
@@ -525,6 +555,9 @@ function filterLabel() {
   if (timeRangeText()) bits.push(timeFilterLabel());
   if (searchTerm) bits.push(`搜索「${searchTerm}」`);
   if (scoreFilter) bits.push(scoreFilterLabel());
+  if (compFilter === 'done') bits.push('已做竞争力分析');
+  if (compFilter === 'todo') bits.push('未做竞争力分析');
+  if (compFilter === 'high') bits.push('竞争力 >90%');
   if (favFilter) bits.push('只看已收藏');
   if (contactFilter === 'yes') bits.push('已沟通');
   if (contactFilter === 'no') bits.push('未沟通');
@@ -533,7 +566,7 @@ function filterLabel() {
 }
 
 function filterActive() {
-  return !!(areaFilter.size || industryPicked.size || salaryActive() || timeIsActive() || searchTerm || scoreFilter || favFilter || contactFilter || offlineFilter === 'only');
+  return !!(areaFilter.size || industryPicked.size || salaryActive() || timeIsActive() || searchTerm || scoreFilter || compFilter || favFilter || contactFilter || offlineFilter === 'only');
 }
 
 function areaButtonText() {
@@ -797,6 +830,8 @@ let scores = {};
 let scoreStats = null;
 // '' = 不过滤；'80' / '60' = 分数下限；'low' = 只看 60 以下
 let scoreFilter = '';
+// 竞争力筛选：'' 全部 / 'done' 已分析 / 'todo' 未分析 / 'high' 超过 90%
+let compFilter = '';
 
 // 服务商配置的公开视图（无 key 明文）。预加载的意义是：点 AI 按钮时能同步拿到
 // baseUrl 立刻申请权限——中间插一个 await，Chrome 可能就不再认这是用户手势了。
@@ -963,6 +998,7 @@ const SOURCE_RANK = { 'detail-page': 3, 'click-panel': 2, api: 1, failed: 0 };
 const COLUMNS = [
   ['title', '职位'],
   ['salary', '薪资'],
+  ['comp', '竞争力'],
   ['score', '契合度'],
   ['company', '公司'],
   ['location', '地点'],
@@ -975,12 +1011,13 @@ const COLUMNS = [
 ];
 
 // 数字列首次点击按降序（薪资、完整度这类默认想看高的）
-const DESC_FIRST = new Set(['salary', 'description', 'source', 'score', 'time']);
+const DESC_FIRST = new Set(['salary', 'comp', 'description', 'source', 'score', 'time']);
 
 // 取值函数：返回 null 表示该字段为空，排序时永远沉底，不随升降序翻转
 const SORT_VALUE = {
   title: (job) => job.title || null,
   salary: (job) => (typeof job.salaryMin === 'number' ? job.salaryMin : null),
+  comp: (job) => (job.competitive && job.competitive.total ? Number(job.competitive.exceed) : null),
   score: (job) => {
     const rec = scoreOf(job);
     return rec ? rec.score : null;
@@ -1306,6 +1343,17 @@ const ICON_GREET =
 
 // 契合度单元格。
 // 未评分显示「—」而不是 0：0 分是「算过且很差」，— 是「还没算」，两者不能混。
+// 竞争力列：百分比 + 迷你条 + 分级配色；未分析显示占位符
+function compCellHtml(job) {
+  const comp = job && job.competitive && job.competitive.total ? job.competitive : null;
+  if (!comp) return '<td class="comp dim" title="尚未分析竞争力：勾选岗位后点工具栏「竞争力分析」">—</td>';
+  const level = Competitive.compLevel(comp.exceed);
+  const width = Math.max(0, Math.min(100, Number(comp.exceed) || 0));
+  const dims = (comp.dims || []).map((d) => `${d.name} ${d.text}`).join(' · ');
+  const tip = '竞争力：' + Competitive.summaryText(comp) + (dims ? '\n' + dims : '') + '\n点击行可在侧边栏查看详情';
+  return `<td class="comp" title="${escapeAttr(tip)}"><span class="comp-cell comp-${level.key}"><span class="comp-pct">${escapeHtml(String(comp.exceed))}%</span><span class="comp-bar"><i style="width:${escapeAttr(String(width))}%"></i></span></span></td>`;
+}
+
 function scoreCellHtml(job) {
   const rec = scoreOf(job);
   if (!rec) {
@@ -1678,10 +1726,6 @@ function rowHtml(job) {  const desc = job.description ? `${job.description.lengt
   const offline = !!job.closedAt;
   const offlineTip = '校验下架时确认岗位已下架' + (job.aliveAt ? '；上次确认在招：' + new Date(job.aliveAt).toLocaleString('zh-CN') : '');
   const offlineBadge = offline ? ` <span class="tag warn" title="${escapeAttr(offlineTip)}">已下架</span>` : '';
-  const comp = job.competitive && job.competitive.total ? job.competitive : null;
-  const compBadge = comp
-    ? ` <span class="tag comp" title="${escapeAttr('竞争力分析：' + Competitive.summaryText(comp))}">竞争力 ${escapeHtml(String(comp.exceed))}%</span>`
-    : '';
   const timeCell = timeCellHtml(job);
 
   const isPicked = picked.has(String(job.id));
@@ -1693,8 +1737,9 @@ function rowHtml(job) {  const desc = job.description ? `${job.description.lengt
   ].filter(Boolean).join(' ');
   return `<tr data-row="${id}"${rowClass ? ` class="${rowClass}"` : ''} title="点击在侧边栏查看岗位详情">
     <td class="pick"><input type="checkbox" data-pick="${id}"${isPicked ? ' checked' : ''} aria-label="选择这条岗位"></td>
-    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}${offlineBadge}${compBadge}</td>
+    <td class="title">${isFaved(job.id) ? '<span class="star" title="已收藏，可在筛选里只看已收藏">★</span>' : ''}${escapeHtml(job.title || '(无标题)')}${offlineBadge}</td>
     <td class="salary">${escapeHtml(job.salary || '—')}${salaryBadge}</td>
+    ${compCellHtml(job)}
     ${scoreCellHtml(job)}
     <td>${escapeHtml(job.company || '—')}</td>
     <td class="dim">${escapeHtml(job.location || '—')}</td>
@@ -1899,6 +1944,14 @@ function render() {
     ? `有 ${invalidSalary} 条薪资解析异常，点击查看并修正`
     : '没有薪资异常的记录';
   $('statCoverage').textContent = total === 0 ? '0%' : Math.round((withDesc / total) * 100) + '%';
+  const compDone = jobs.filter((job) => job.competitive && job.competitive.total);
+  $('statComp').textContent = String(compDone.length);
+  if (compDone.length) {
+    const avg = Math.round((compDone.reduce((sum, job) => sum + (Number(job.competitive.exceed) || 0), 0) / compDone.length) * 100) / 100;
+    $('statCompSub').textContent = `平均超过 ${avg}%`;
+  } else {
+    $('statCompSub').textContent = '尚未分析';
+  }
 
   let updatedAt = '';
   for (const job of jobs) {
@@ -2010,7 +2063,7 @@ function toCsv(rows) {
   const lines = [header.map(csvCell).join(',')];
   for (const job of rows) {
     const line = CSV_COLUMNS.map(([key]) => {
-      const raw = job[key];
+      const raw = CSV_GETTERS[key] ? CSV_GETTERS[key](job) : job[key];
       const value = key === 'publishHint' ? (PUBLISH_HINT_LABEL[raw] || raw) : raw;
       if (Array.isArray(value)) return csvCell(value.join(' / '));
       return csvCell(value === undefined || value === null ? '' : value);
@@ -2243,6 +2296,12 @@ async function compCall(step, payload) {
     }
     if (result.reply && result.reply.ok) return result.reply;
     if (result.reply && !result.reply.ok) {
+      // 风控/登录失效类响应：换标签页也没用，立刻抛出并带 risk 标记让上层停止后续
+      if (result.reply.risk) {
+        const err = new Error(result.reply.error || 'BOSS 返回验证/风控响应，请稍后再试');
+        err.risk = true;
+        throw err;
+      }
       lastError = result.reply.error || result.reply.reason || '请求失败';
       // 当前页可能是验证页或未登录，换下一个标签页；run 可能已扣次数，不再跨页重试
       if (step === 'run') break;
@@ -2428,13 +2487,33 @@ async function refreshCompStatusOnly() {
 // 点了就消耗次数的错误码：这类错误后续条目必然也会失败，直接停止剩余队列
 const COMP_STOP_CODES = { 600050: 1, 60051: 1, 60082: 1, 7: 1, 1011: 1 };
 
+// 反风控节流：本地降低请求密度，避免连续批量触发 BOSS 验证码/限流
+const COMP_BATCH_MAX = 20;      // 单批最多分析条数（次数再多也分多批）
+const COMP_GAP_MIN = 1500;      // 每条之间随机间隔下限（毫秒）
+const COMP_GAP_SPAN = 2000;     // 随机间隔浮动范围（1.5s–3.5s）
+const COMP_LONG_EVERY = 8;      // 每分析 N 条后长停一次
+const COMP_LONG_MIN = 5000;     // 长停下限（毫秒）
+const COMP_LONG_SPAN = 3000;    // 长停浮动范围（5s–8s）
+const COMP_STATUS_EVERY = 5;    // 每 N 条才刷新一次次数，其余请求能省则省
+const COMP_NET_FAIL_STOP = 2;   // 连续网络/无响应失败达到 N 次自动停止后续
+
 // 分析单条：扣 1 次 → 拉报告 → 解析 → 写回岗位记录
 async function analyzeOne(jobId, encryptUserItemId) {
   let reply;
   try {
     reply = await compCall('run', { encryptJobId: jobId, encryptUserItemId: encryptUserItemId });
   } catch (error) {
-    return { ok: false, message: '分析失败：' + String((error && error.message) || error) };
+    const msg = String((error && error.message) || error);
+    const risk = !!(error && error.risk);
+    // risk：已确认触发风控/登录失效，直接停止后续
+    // network：无响应等临时失败，交给批量循环按连续次数熔断
+    return {
+      ok: false,
+      network: !risk,
+      risk: risk,
+      stop: risk,
+      message: risk ? msg : '分析失败：' + msg
+    };
   }
   const useResp = reply.useResp || {};
   if (Number(useResp.code) !== 0) {
@@ -2488,7 +2567,8 @@ function openCompConfirm() {
   if (!st || !st.usable) return;
   const slots = Competitive.itemSlots(st.instances);
   const pickedJobs = compPickedJobs();
-  const plan = Competitive.planBatch(pickedJobs, slots.length);
+  const batchCap = Math.min(slots.length, COMP_BATCH_MAX);
+  const plan = Competitive.planBatch(pickedJobs, batchCap);
   compState.plan = plan;
 
   const box = $('compConfirm');
@@ -2498,14 +2578,16 @@ function openCompConfirm() {
     : '';
 
   const lines = [];
-  lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还。`);
+  const capNote = slots.length > COMP_BATCH_MAX ? `；单批最多分析 ${COMP_BATCH_MAX} 条，超出可下一批再选` : '';
+  lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还${capNote}。`);
+  lines.push(`防风控节流：每条间隔约 1.5–3.5 秒，每分析 ${COMP_LONG_EVERY} 条会暂停 5–8 秒，可随时停止。`);
   if (plan.queue.length) {
     const names = plan.queue.slice(0, 6).map((it) => escapeHtml(it.title || it.encryptJobId)).join('、');
     lines.push(`将分析已勾选的 <b>${plan.queue.length}</b> 个岗位：${names}${plan.queue.length > 6 ? ' 等' : ''}`);
   }
   if (plan.over.length) {
     const names = plan.over.slice(0, 6).map((id) => escapeHtml(compNameOf(id))).join('、');
-    lines.push(`<span class="warn">可用次数不够，另有 ${plan.over.length} 个勾选岗位本次排不上：</span>${names}${plan.over.length > 6 ? ' 等' : ''}`);
+    lines.push(`<span class="warn">可用次数不够或超出单批上限（${COMP_BATCH_MAX} 条），另有 ${plan.over.length} 个勾选岗位本次排不上：</span>${names}${plan.over.length > 6 ? ' 等' : ''}`);
   }
   if (!plan.queue.length) {
     lines.push('<span class="warn">没有可分析的岗位：请先在表格勾选岗位，或当前没有可用次数。</span>');
@@ -2526,7 +2608,7 @@ async function startCompBatch() {
   const st = compState.status;
   if (!st || !st.usable) return toast('没有可用的竞争分析器次数');
   const slots = Competitive.itemSlots(st.instances);
-  const queue = plan.queue.slice(0, slots.length);
+  const queue = plan.queue.slice(0, Math.min(slots.length, COMP_BATCH_MAX));
   if (!queue.length) return toast('没有可用的竞争分析器次数');
 
   $('compConfirm').hidden = true;
@@ -2540,6 +2622,7 @@ async function startCompBatch() {
   const b = compState.batch;
   syncCompButton();
   renderCompetitive();
+  let netFailStreak = 0;
   for (let i = 0; i < queue.length; i++) {
     if (b.stop) { b.stopped = true; break; }
     const item = queue[i];
@@ -2550,27 +2633,53 @@ async function startCompBatch() {
     try {
       res = await analyzeOne(item.encryptJobId, slots[i]);
     } catch (error) {
-      res = { ok: false, message: '分析失败：' + String((error && error.message) || error) };
+      res = { ok: false, network: true, message: '分析失败：' + String((error && error.message) || error) };
     }
     b.done = i + 1;
-    if (res.ok) b.ok += 1;
-    else b.fail += 1;
+    if (res.ok) {
+      b.ok += 1;
+      netFailStreak = 0;
+    } else {
+      b.fail += 1;
+      if (res.risk) {
+        b.stop = true;
+        b.stopReason = res.message || 'BOSS 返回验证/风控响应，已自动停止后续';
+      } else if (res.network) {
+        netFailStreak += 1;
+        if (netFailStreak >= COMP_NET_FAIL_STOP) {
+          b.stop = true;
+          b.stopReason = `连续 ${COMP_NET_FAIL_STOP} 条请求失败（可能触发风控或网络异常），已自动停止后续`;
+        }
+      } else {
+        netFailStreak = 0;
+      }
+    }
     b.logs.push({ id: item.encryptJobId, title: item.title || item.encryptJobId, ok: !!res.ok, message: res.message || '' });
-    if (res.stop) {
+    if (res.stop && !b.stopReason) {
       b.stop = true;
       b.stopReason = res.message || '';
+    } else if (res.stop) {
+      b.stop = true;
     }
     try { await loadJobs(); } catch (error) { /* 结果已写入，下次刷新可见 */ }
-    await refreshCompStatusOnly();
+    // 次数刷新降频：每 COMP_STATUS_EVERY 条才重新查一次，其余请求能省则省
+    if ((i + 1) % COMP_STATUS_EVERY === 0 && i + 1 < queue.length && !b.stop) {
+      await refreshCompStatusOnly();
+    }
     renderCompetitive();
     if (i + 1 < queue.length && !b.stop) {
-      await new Promise((resolve) => setTimeout(resolve, 400 + Math.floor(Math.random() * 500)));
+      const longPause = (i + 1) % COMP_LONG_EVERY === 0;
+      const wait = longPause
+        ? COMP_LONG_MIN + Math.random() * COMP_LONG_SPAN
+        : COMP_GAP_MIN + Math.random() * COMP_GAP_SPAN;
+      await new Promise((resolve) => setTimeout(resolve, Math.round(wait)));
     }
   }
   if (b.stop) b.stopped = true;
   b.running = false;
   b.current = '';
   compState.running = '';
+  await refreshCompStatusOnly();
   syncCompButton();
   try { await loadJobs(); } catch (error) { /* ignore */ }
   renderCompetitive();
@@ -3311,6 +3420,11 @@ document.addEventListener('DOMContentLoaded', () => {
     loaded = LOAD_STEP;
     render();
   });
+  $('filterComp').addEventListener('change', (event) => {
+    compFilter = event.target.value;
+    loaded = LOAD_STEP;
+    render();
+  });
   $('filterFav').addEventListener('change', (event) => {
     favFilter = event.target.value;
     loaded = LOAD_STEP;
@@ -3333,6 +3447,7 @@ document.addEventListener('DOMContentLoaded', () => {
     areaFilter.clear();
     industryPicked.clear();
     scoreFilter = '';
+    compFilter = '';
     favFilter = '';
     contactFilter = '';
     offlineFilter = '';
@@ -3349,6 +3464,7 @@ document.addEventListener('DOMContentLoaded', () => {
     closeSalaryPanel();
     $('filterSearch').value = '';
     $('filterScore').value = '';
+    $('filterComp').value = '';
     $('filterFav').value = '';
     $('filterContact').value = '';
     $('filterOffline').value = '';

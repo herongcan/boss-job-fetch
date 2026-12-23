@@ -427,6 +427,15 @@
     /* 已收藏：标题前一颗星。星标是给扫列表用的，别的地方不用重复提示 */
     td.title .star { color: var(--brand); margin-right: 4px; }
     td.salary { color: var(--salary); white-space: nowrap; }
+    /* 竞争力列：百分比 + 迷你条 + 分级配色（≥90 强 / ≥75 中 / 其余弱） */
+    td.comp { white-space: nowrap; width: 78px; }
+    .comp-cell { display: inline-flex; flex-direction: column; gap: 3px; min-width: 58px; }
+    .comp-pct { font-size: 12px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+    .comp-bar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+    .comp-bar i { display: block; height: 100%; background: currentColor; border-radius: 2px; }
+    .comp-cell.comp-high { color: var(--brand); }
+    .comp-cell.comp-mid { color: var(--link); }
+    .comp-cell.comp-low { color: var(--warn-fg); }
     td.dim { color: var(--sub); }
     td.len { white-space: nowrap; }
     td.act { white-space: nowrap; }
@@ -603,6 +612,7 @@
       <div class="card"><div class="label label-row"><span>岗位总数</span><span class="label-sub" id="statOffline" title="「校验下架」确认已下架、默认隐藏的记录数">已下架 0</span></div><div class="value" id="statTotal">0</div></div>
       <div class="card"><div class="label">含岗位详情</div><div class="value" id="statDesc">0</div></div>
       <div class="card"><div class="label">字段完整度</div><div class="value" id="statCoverage">0%</div></div>
+      <div class="card"><div class="label label-row"><span>竞争力已分析</span><span class="label-sub" id="statCompSub" title="已分析岗位的平均超越百分比">尚未分析</span></div><div class="value" id="statComp">0</div></div>
       <div class="card"><div class="label">最近更新</div><div class="value muted" id="statUpdated">—</div></div>
     </div>
 
@@ -706,6 +716,12 @@
         <option value="80">≥80 强匹配</option>
         <option value="60">≥60 及格</option>
         <option value="low">&lt;60 不契合</option>
+      </select>
+      <select id="filterComp" aria-label="按竞争力分析筛选" title="按是否已做竞争力分析与超越百分比筛选">
+        <option value="">全部竞争力</option>
+        <option value="done">已分析竞争力</option>
+        <option value="high">竞争力 &gt;90%</option>
+        <option value="todo">未分析竞争力</option>
       </select>
       <select id="filterFav" aria-label="按收藏筛选">
         <option value="">全部岗位</option>

@@ -503,6 +503,20 @@
     .sec-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
     .sec-hd h3 { font-size: 12px; font-weight: 500; color: var(--sub); margin: 0; letter-spacing: .2px; }
     .sec-hd .len { font-size: 11.5px; color: var(--faint); }
+    /* 竞争力分析详情块：综合百分比 + 各维度条形 */
+    .comp-sec { margin-top: 16px; padding: 10px 11px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--jd-bg); }
+    .comp-head { font-size: 14px; font-weight: 600; line-height: 1.4; }
+    .comp-head b { font-size: 18px; font-variant-numeric: tabular-nums; }
+    .comp-head.comp-high { color: var(--brand); }
+    .comp-head.comp-mid { color: var(--link); }
+    .comp-head.comp-low { color: var(--warn-fg); }
+    .comp-dims { margin-top: 9px; display: flex; flex-direction: column; gap: 7px; }
+    .comp-dim { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 12px; }
+    .comp-dim-name { color: var(--muted); }
+    .comp-dim-bar { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+    .comp-dim-bar i { display: block; height: 100%; border-radius: 2px; background: var(--brand); }
+    .comp-dim-val { color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .comp-time { margin-top: 8px; font-size: 11.5px; color: var(--faint); }
     .jd {
       padding: 10px 11px 11px;
       border: 1px solid var(--line);
@@ -646,6 +660,7 @@
   </section>
 
   <script src="open-tab.js"></script>
+  <script src="competitive.js"></script>
   <script src="panel.js"></script>
 </body>
 </html>

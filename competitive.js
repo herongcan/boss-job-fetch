@@ -261,6 +261,24 @@
     };
   }
 
+  // 综合排名百分比分级：表格列配色与详情摘要共用同一套阈值
+  function compLevel(exceed) {
+    const v = Number(exceed);
+    if (!isFinite(v) || v <= 0) return { key: 'low', label: '偏弱' };
+    if (v >= 90) return { key: 'high', label: '强' };
+    if (v >= 75) return { key: 'mid', label: '中' };
+    return { key: 'low', label: '偏弱' };
+  }
+
+  // 单维度条形宽度（0-100）：exceed 直接用 percent，top 取 100-percent
+  function dimScore(dim) {
+    if (!dim) return 0;
+    const p = Number(dim.percent);
+    if (!isFinite(p)) return 0;
+    const v = dim.mode === 'top' ? 100 - p : p;
+    return Math.max(0, Math.min(100, v));
+  }
+
   // 列表/面板里的一行摘要：第 11 / 259 人 · 超过 95.75%
   function summaryText(report) {
     if (!report || !report.total) return '';
@@ -275,6 +293,8 @@
     errorText: errorText,
     rankInfo: rankInfo,
     dimInfo: dimInfo,
+    compLevel: compLevel,
+    dimScore: dimScore,
     parseVipInfo: parseVipInfo,
     findCompetitiveItem: findCompetitiveItem,
     pickInstances: pickInstances,

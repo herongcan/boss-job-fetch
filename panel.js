@@ -561,6 +561,23 @@ function renderDetail(job) {
     ? `<div class="chips">${job.skills.map((item) => `<span class="chip">${escapeHtml(item)}</span>`).join('')}</div>`
     : '';
 
+  // 竞争力分析结果（勾选岗位后批量抓取，写回 job.competitive）
+  const comp = job.competitive && job.competitive.total ? job.competitive : null;
+  let compBlock = '';
+  if (comp) {
+    const level = Competitive.compLevel(comp.exceed);
+    const dims = (comp.dims || []).map((d) => {
+      const width = Competitive.dimScore(d);
+      return `<div class="comp-dim"><span class="comp-dim-name">${escapeHtml(d.name)}</span><span class="comp-dim-bar"><i style="width:${width}%"></i></span><span class="comp-dim-val">${escapeHtml(d.text)}</span></div>`;
+    }).join('');
+    compBlock = `<div class="comp-sec">
+      <div class="sec-hd"><h3>竞争力分析</h3><span class="len">第 ${escapeHtml(String(comp.rank))} / ${escapeHtml(String(comp.total))} 人</span></div>
+      <div class="comp-head comp-${level.key}">超过 <b>${escapeHtml(String(comp.exceed))}%</b> 竞争者</div>
+      ${dims ? `<div class="comp-dims">${dims}</div>` : ''}
+      <div class="comp-time">分析时间：${escapeHtml(timeText(comp.at) || '未知')}</div>
+    </div>`;
+  }
+
   const openLink = job.url
     ? `<dt>原页</dt><dd><a href="${escapeHtml(job.url)}" target="_blank" rel="noreferrer">在 BOSS 打开该岗位</a></dd>`
     : '';
@@ -580,6 +597,7 @@ function renderDetail(job) {
     <div class="company">${escapeHtml(job.company || '公司未采集')}</div>
     ${skills}
     <dl class="kv">${kv}${openLink}</dl>
+    ${compBlock}
     <div class="sec">
       <div class="sec-hd">
         <h3>岗位描述</h3>

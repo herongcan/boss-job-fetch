@@ -310,5 +310,18 @@ eq('7 → 登录失效', CP.errorText(7, ''), '登录状态已失效，请刷新
 eq('未知码带后端文案', CP.errorText(999, '系统繁忙'), '系统繁忙');
 eq('未知码无文案', CP.errorText(999, ''), '请求失败（code 999）');
 
+console.log('\n== 展示分级 / 维度条形 ==');
+eq('95.75 → 强', CP.compLevel(95.75), { key: 'high', label: '强' });
+eq('90 边界 → 强', CP.compLevel(90), { key: 'high', label: '强' });
+eq('89.9 → 中', CP.compLevel(89.9), { key: 'mid', label: '中' });
+eq('75 边界 → 中', CP.compLevel(75), { key: 'mid', label: '中' });
+eq('74.9 → 偏弱', CP.compLevel(74.9), { key: 'low', label: '偏弱' });
+eq('0 / 非法 → 偏弱', [CP.compLevel(0), CP.compLevel(''), CP.compLevel(null)], [
+  { key: 'low', label: '偏弱' }, { key: 'low', label: '偏弱' }, { key: 'low', label: '偏弱' }
+]);
+eq('exceed 维度 → 条形宽度用 percent', CP.dimScore({ mode: 'exceed', percent: 15 }), 15);
+eq('top 维度 → 100 - percent', CP.dimScore({ mode: 'top', percent: 10 }), 90);
+eq('空 / 越界夹取', [CP.dimScore(null), CP.dimScore({ mode: 'top', percent: 0 }), CP.dimScore({ mode: 'exceed', percent: 150 })], [0, 100, 100]);
+
 console.log('\n' + (fails === 0 ? '全部通过（' + count + ' 项）' : fails + ' 项失败（共 ' + count + ' 项）'));
 process.exit(fails === 0 ? 0 : 1);

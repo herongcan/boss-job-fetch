@@ -245,6 +245,7 @@ async function waitUntil(page, expr, timeout) {
         method: req.method,
         query: url.search,
         body: body,
+        at: Date.now(),
         headers: {
           token: req.headers.token || '',
           zpToken: req.headers.zp_token || '',
@@ -278,6 +279,11 @@ async function waitUntil(page, expr, timeout) {
       return;
     }
     if (p === '/wapi/zpitem/web/competitive/use') {
+      if (serverState.riskMode === '403') {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body>请完成安全验证</body></html>');
+        return;
+      }
       if (serverState.useCode !== 0) {
         sendJson({ code: serverState.useCode, message: '道具次数已用完' });
         return;
@@ -525,6 +531,9 @@ async function waitUntil(page, expr, timeout) {
     if (repReqs.length === 2 && /encryptJobId=job-1/.test(repReqs[0].query) && /encryptJobId=job-2/.test(repReqs[1].query)) {
       ok('两条都拉了 report（带 encryptJobId）');
     } else bad('批量 report 请求不对', JSON.stringify(repReqs.map((r) => r.query)));
+    const useGap = useReqs.length === 2 ? useReqs[1].at - useReqs[0].at : 0;
+    if (useGap >= 1400) ok(`反风控节流生效：两条 use 间隔 ${useGap}ms（≥1.5s 随机间隔附近）`);
+    else bad('批量间隔过短，没走反风控节流', String(useGap) + 'ms');
 
     if (p.summary === '可用 2 次') ok('批量完成后剩余次数刷新：' + p.summary);
     else bad('次数没刷新', p.summary);
@@ -540,19 +549,29 @@ async function waitUntil(page, expr, timeout) {
     else bad('批量结束后按钮状态不对', JSON.stringify(p.btn));
 
     const tableInfo = await dash.eval(`(() => {
-      const readBadge = (id) => {
+      const readComp = (id) => {
         const tr = document.querySelector('#tableWrap tbody tr[data-row="' + id + '"]');
-        const badge = tr ? tr.querySelector('.tag.comp') : null;
-        return { badge: badge ? badge.textContent : '', title: badge ? badge.getAttribute('title') : '' };
+        const td = tr ? tr.querySelector('td.comp') : null;
+        const cell = td ? td.querySelector('.comp-cell') : null;
+        const bar = cell ? cell.querySelector('.comp-bar i') : null;
+        return {
+          text: td ? td.textContent.trim() : '',
+          cls: cell ? cell.className : '',
+          pct: cell ? cell.querySelector('.comp-pct').textContent : '',
+          barWidth: bar ? bar.style.width : '',
+          title: td ? td.getAttribute('title') : ''
+        };
       };
-      return { j1: readBadge('job-1'), j2: readBadge('job-2'), j3: readBadge('job-3') };
+      return { j1: readComp('job-1'), j2: readComp('job-2'), j3: readComp('job-3') };
     })()`);
-    if (tableInfo.j1.badge === '竞争力 95.75%' && tableInfo.j2.badge === '竞争力 95.75%') ok('表格两行标题旁都显示徽标：竞争力 95.75%');
-    else bad('表格徽标不对', JSON.stringify(tableInfo));
-    if (/第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(tableInfo.j1.title)) ok('徽标悬停说明：' + tableInfo.j1.title);
-    else bad('徽标 title 不对', tableInfo.j1.title);
-    if (tableInfo.j3.badge === '') ok('未分析的 job-3 没有徽标');
-    else bad('job-3 不该有徽标', JSON.stringify(tableInfo.j3));
+    if (tableInfo.j1.pct === '95.75%' && tableInfo.j2.pct === '95.75%') ok('表格竞争力列两行都显示 95.75%');
+    else bad('竞争力列百分比不对', JSON.stringify(tableInfo));
+    if (/comp-cell comp-high/.test(tableInfo.j1.cls) && tableInfo.j1.barWidth === '95.75%') ok('竞争力列带分级配色（comp-high）与迷你条（宽 95.75%）');
+    else bad('竞争力列样式不对', JSON.stringify(tableInfo.j1));
+    if (/第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(tableInfo.j1.title)) ok('竞争力列悬停说明：' + tableInfo.j1.title.split('\n')[0]);
+    else bad('竞争力列 title 不对', tableInfo.j1.title);
+    if (tableInfo.j3.text === '—' && !/comp-cell/.test(tableInfo.j3.cls)) ok('未分析的 job-3 竞争力列显示 —');
+    else bad('job-3 不该有竞争力结果', JSON.stringify(tableInfo.j3));
 
     const shotDir = path.join(__dirname, 'shots');
     fs.mkdirSync(shotDir, { recursive: true });
@@ -583,8 +602,10 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (p.confirm.meta === '本次分析 1 条 · 消耗 1 次') ok('可用 1 次 → 只排 1 条：' + p.confirm.meta);
     else bad('次数截断不对', p.confirm.meta);
-    if (/当前可用 1 次/.test(p.confirm.note) && /可用次数不够，另有 1 个勾选岗位本次排不上/.test(p.confirm.note)) ok('确认区提示次数不够、另有 1 条排不上');
+    if (/当前可用 1 次/.test(p.confirm.note) && /可用次数不够或超出单批上限（20 条），另有 1 个勾选岗位本次排不上/.test(p.confirm.note)) ok('确认区提示次数不够、另有 1 条排不上（含单批上限 20 说明）');
     else bad('缺少次数不够提示', p.confirm.note);
+    if (/防风控节流：每条间隔约 1\.5–3\.5 秒/.test(p.confirm.note)) ok('确认区写明反风控节流间隔');
+    else bad('确认区缺少防风控说明', p.confirm.note);
     if (p.confirm.startText === '开始分析（1 条）' && !p.confirm.startDisabled) ok('开始按钮按可用次数截断：' + p.confirm.startText);
     else bad('开始按钮不对', JSON.stringify({ t: p.confirm.startText, d: p.confirm.startDisabled }));
     await dash.eval(`document.getElementById('compCancel').click()`);
@@ -622,6 +643,27 @@ async function waitUntil(page, expr, timeout) {
     if (!p.btn.disabled && p.btn.text === '竞争力分析（2）') ok('停止后按钮恢复可点：' + p.btn.text);
     else bad('停止后按钮状态不对', JSON.stringify(p.btn));
     serverState.useCode = 0;
+
+    console.log('\n== 8b. 触发风控响应（HTTP 403 验证页）：第一条即停止后续、不再请求 report ==');
+    serverState.instances.newList[0].totalCount = 2;
+    serverState.riskMode = '403';
+    await dash.eval(`document.getElementById('btnCompetitive').click()`);
+    await waitUntil(dash, `!document.getElementById('compConfirm').hidden && document.getElementById('compConfirmMeta').textContent === '本次分析 2 条 · 消耗 2 次'`, 10000);
+    const beforeRisk = requests.length;
+    await dash.eval(`document.getElementById('compStart').click()`);
+    await waitUntil(dash, `/竞争力分析完成：成功 0 条，失败 1 条（已停止）/.test(document.getElementById('toast').textContent)`, 15000);
+    await sleep(300);
+    p = await readUi();
+    if (/竞争力分析完成：成功 0 条，失败 1 条（已停止）/.test(p.toast)) ok('风控中止 toast：' + p.toast);
+    else bad('风控停止 toast 不对', p.toast);
+    if (/停止原因：BOSS 拒绝请求（HTTP 403）/.test(p.text)) ok('停止原因标明 BOSS 拒绝请求（HTTP 403）');
+    else bad('缺少风控停止原因', p.text.slice(0, 300));
+    const riskReqs = requests.slice(beforeRisk);
+    const riskUses = riskReqs.filter((r) => r.path === '/wapi/zpitem/web/competitive/use');
+    const riskReports = riskReqs.filter((r) => r.path === '/wapi/zpitem/web/competitive/report.json');
+    if (riskUses.length === 1 && riskReports.length === 0) ok('风控后立刻停止：只发 1 次 use、没再拉 report');
+    else bad('风控后没有立刻停止', JSON.stringify({ uses: riskUses.length, reports: riskReports.length }));
+    serverState.riskMode = '';
 
     console.log('\n== 9. 未开通 VIP 且没有可用次数：只提示，不出确认区、不列职位 ==');
     serverState.vip = { vipStatus: 0, privilegeCount: 8 };
@@ -708,6 +750,90 @@ async function waitUntil(page, expr, timeout) {
     await dash.eval(`(() => { sendCompCall = window.__origSendCompCall; injectBossCompScripts = window.__origInjectBoss; })()`);
     bossA.close();
     bossB.close();
+
+    console.log('\n== 12. 结果直观展示：统计卡 / 竞争力列 / 排序 / 筛选 / CSV / 侧栏详情 ==');
+    const stat = await dash.eval(`(() => ({
+      comp: document.getElementById('statComp').textContent,
+      sub: document.getElementById('statCompSub').textContent,
+      hasCol: !!document.querySelector('#tableWrap thead th[data-key="comp"]'),
+      colLabel: (document.querySelector('#tableWrap thead th[data-key="comp"]') || {}).textContent || ''
+    }))()`);
+    if (stat.comp === '2' && stat.sub === '平均超过 95.75%') ok('顶部统计卡：已分析竞争力 2 条，平均超过 95.75%');
+    else bad('顶部统计卡不对', JSON.stringify(stat));
+    if (stat.hasCol && /竞争力/.test(stat.colLabel)) ok('表格新增可排序的「竞争力」列：' + stat.colLabel.trim());
+    else bad('缺少竞争力列', JSON.stringify(stat));
+    {
+      const shotDir = path.join(__dirname, 'shots');
+      fs.mkdirSync(shotDir, { recursive: true });
+      await dash.eval(`window.scrollTo(0, 0)`);
+      await sleep(300);
+      const shotTop = await dash.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(shotDir, 'competitive-top.png'), Buffer.from(shotTop.data, 'base64'));
+    }
+
+    const sorted = await dash.eval(`(async () => {
+      document.querySelector('#tableWrap thead th[data-key="comp"]').click();
+      await new Promise((r) => setTimeout(r, 350));
+      return Array.from(document.querySelectorAll('#tableWrap tbody tr[data-row]')).map((tr) => tr.dataset.row);
+    })()`);
+    if (sorted.length === 3 && sorted[2] === 'job-3' && sorted.indexOf('job-1') >= 0 && sorted.indexOf('job-2') >= 0) {
+      ok('点「竞争力」表头排序：已分析排前，未分析沉底 → ' + sorted.join(' / '));
+    } else bad('竞争力排序不对', JSON.stringify(sorted));
+
+    const filteredRes = await dash.eval(`(async () => {
+      const sel = document.getElementById('filterComp');
+      const read = () => Array.from(document.querySelectorAll('#tableWrap tbody tr[data-row]')).map((tr) => tr.dataset.row);
+      const wait = () => new Promise((r) => setTimeout(r, 250));
+      sel.value = 'high'; sel.dispatchEvent(new Event('change')); await wait();
+      const high = read();
+      sel.value = 'todo'; sel.dispatchEvent(new Event('change')); await wait();
+      const todo = read();
+      sel.value = ''; sel.dispatchEvent(new Event('change')); await wait();
+      return { high, todo, all: read() };
+    })()`);
+    if (filteredRes.high.length === 2 && filteredRes.high.indexOf('job-3') < 0) ok('筛选「竞争力 >90%」→ 2 条已分析岗位');
+    else bad('竞争力 >90% 筛选不对', JSON.stringify(filteredRes.high));
+    if (filteredRes.todo.length === 1 && filteredRes.todo[0] === 'job-3') ok('筛选「未分析竞争力」→ 仅 job-3');
+    else bad('未分析筛选不对', JSON.stringify(filteredRes.todo));
+    if (filteredRes.all.length === 3) ok('清空筛选恢复全部 3 条');
+    else bad('清空筛选后条数不对', JSON.stringify(filteredRes.all));
+
+    const csv = await dash.eval(`toCsv(sortedJobs())`);
+    if (/竞争力超过百分比/.test(csv) && /"95\.75%"/.test(csv) && /简历匹配度 超过 15%/.test(csv) && /竞争力各维度/.test(csv)) {
+      ok('CSV 导出包含竞争力列（排名/总人数/超过百分比/各维度/时间）');
+    } else bad('CSV 缺少竞争力字段', String(csv).slice(0, 300));
+
+    const detail = await Cdp.openPage(`chrome-extension://${EXT}/panel.html`);
+    await sleep(1300);
+    const panelHasFn = await detail.eval(`typeof renderDetail === 'function' && typeof Competitive === 'object'`);
+    if (panelHasFn) {
+      await detail.eval(`(() => { renderDetail(${JSON.stringify(j1)}); return true; })()`);
+      await sleep(250);
+      const detailInfo = await detail.eval(`(() => {
+        const sec = document.querySelector('#detailBody .comp-sec');
+        if (!sec) return { found: false };
+        return {
+          found: true,
+          head: sec.querySelector('.comp-head').innerText.replace(/\\s+/g, ' ').trim(),
+          dims: Array.from(sec.querySelectorAll('.comp-dim')).map((d) => d.innerText.replace(/\\s+/g, ' ').trim()),
+          note: sec.querySelector('.comp-time').innerText
+        };
+      })()`);
+      if (detailInfo.found && /超过 95\.75% 竞争者/.test(detailInfo.head)) ok('侧栏详情显示竞争力综合结果：' + detailInfo.head);
+      else bad('侧栏详情缺少竞争力块', JSON.stringify(detailInfo));
+      if (detailInfo.dims && detailInfo.dims.length === 5 && /简历匹配度/.test(detailInfo.dims[0]) && /超过 15%/.test(detailInfo.dims[0])) {
+        ok('侧栏详情显示 5 个维度条形：' + detailInfo.dims.join(' | '));
+      } else bad('侧栏详情维度不对', JSON.stringify(detailInfo.dims));
+      {
+        await detail.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 900, deviceScaleFactor: 1, mobile: false });
+        await sleep(300);
+        const shotDetail = await detail.send('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(path.join(__dirname, 'shots', 'competitive-detail.png'), Buffer.from(shotDetail.data, 'base64'));
+      }
+    } else {
+      bad('侧栏页面未加载 competitive.js 或 renderDetail 不可用', String(panelHasFn));
+    }
+    detail.close();
 
     const errs = await dash.eval(`window.__errs || 0`);
     if (!errs) ok('数据页无运行时异常');
