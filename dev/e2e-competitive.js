@@ -158,30 +158,30 @@ const REPORT = {
   bossInfo: { name: '张先生', encryptId: 'boss-1', tiny: '' },
   reportDataJson: {
     CVMatch: [
-      { factor: 'CV_30', rate: 1, isCur: false },
-      { factor: 'CV_50', rate: 2, isCur: false },
-      { factor: 'CV_80', rate: 12, isCur: false },
-      { factor: 'CV_80_Plus', rate: 86, isCur: true }
+      { factor: 'CV_30', rate: 1.2, isCur: false },
+      { factor: 'CV_50', rate: 2.3, isCur: false },
+      { factor: 'CV_80', rate: 12.4, isCur: false },
+      { factor: 'CV_80_Plus', rate: 84.1, isCur: true }
     ],
     Degree: [
-      { factor: 'Degree_Junior', rate: 10, isCur: false },
-      { factor: 'Degree_Bachelor', rate: 59, isCur: true },
-      { factor: 'Degree_Master', rate: 30, isCur: false }
+      { factor: 'Degree_Junior', rate: 10.4, isCur: false },
+      { factor: 'Degree_Bachelor', rate: 58.2, isCur: true },
+      { factor: 'Degree_Master', rate: 31.4, isCur: false }
     ],
     Experience: [
-      { factor: 'Exp_Fresh', rate: 1, isCur: false },
-      { factor: 'Exp_1_3', rate: 10, isCur: false },
-      { factor: 'Exp_3_5', rate: 40, isCur: true },
-      { factor: 'Exp_5_10', rate: 49, isCur: false }
+      { factor: 'Exp_Fresh', rate: 1.1, isCur: false },
+      { factor: 'Exp_1_3', rate: 10.2, isCur: false },
+      { factor: 'Exp_3_5', rate: 39.4, isCur: true },
+      { factor: 'Exp_5_10', rate: 49.3, isCur: false }
     ],
     Salary_Dynamic: [
-      { factor: 'Salary_NO', rate: 5, isCur: false },
+      { factor: 'Salary_NO', rate: 5.2, isCur: false },
       { factor: 'Salary_Min', name: '11-23k', rate: 47.9, isCur: true }
     ],
     Communicate: [
-      { factor: 'Comm_Boss_Ignore', rate: 29, isCur: false },
+      { factor: 'Comm_Boss_Ignore', rate: 29.3, isCur: false },
       { factor: 'Comm_Comm', rate: 10, isCur: true },
-      { factor: 'Comm_Interview', rate: 61, isCur: false }
+      { factor: 'Comm_Interview', rate: 60.7, isCur: false }
     ]
   }
 };
@@ -513,8 +513,8 @@ async function waitUntil(page, expr, timeout) {
     const dims = (j2.competitive && j2.competitive.dims) || [];
     const dimMap = {};
     dims.forEach((d) => { dimMap[d.name] = d.text; });
-    if (dims.length === 5 && dimMap['简历匹配度'] === '超过 15%' && dimMap['学历'] === '超过 10%' && dimMap['工作经验'] === '超过 11%' && dimMap['期望薪酬'] === '超过 5%' && dimMap['沟通进度'] === '超过 29%') {
-      ok('五个维度百分比：简历匹配度 15% / 学历 10% / 工作经验 11% / 期望薪酬 5% / 沟通进度 29%');
+    if (dims.length === 5 && dimMap['简历匹配度'] === '超过 15.9%' && dimMap['学历'] === '超过 10.4%' && dimMap['工作经验'] === '超过 11.3%' && dimMap['期望薪酬'] === '超过 5.2%' && dimMap['沟通进度'] === '超过 29.3%') {
+      ok('五个维度百分比（保留 1 位小数）：简历匹配度 15.9% / 学历 10.4% / 工作经验 11.3% / 期望薪酬 5.2% / 沟通进度 29.3%');
     } else bad('维度百分比不对', JSON.stringify(dimMap));
     if (j2.competitive && j2.competitive.title === 'Java开发工程师（风控）' && j2.competitive.company === '甲公司') ok('报告里带回职位 / 公司名');
     else bad('报告职位信息不对', JSON.stringify({ t: j2.competitive && j2.competitive.title, c: j2.competitive && j2.competitive.company }));
@@ -541,7 +541,7 @@ async function waitUntil(page, expr, timeout) {
     else bad('面板缺少批量汇总', p.text.slice(0, 200));
     if (p.rows.length === 2 && p.rows.every((r) => /第 11 \/ 259 人 · 超过 95\.75% 竞争者/.test(r.text))) ok('两条职位行都显示排名百分比');
     else bad('职位行结果不对', JSON.stringify(p.rows.map((r) => r.text.slice(0, 60))));
-    if (/简历匹配度 超过 15%/.test(p.rows[0].text) && /沟通进度 超过 29%/.test(p.rows[0].text)) ok('职位行显示各维度百分比');
+    if (/简历匹配度 超过 15\.9%/.test(p.rows[0].text) && /沟通进度 超过 29\.3%/.test(p.rows[0].text)) ok('职位行显示各维度百分比（1 位小数，不翻转成排名前）');
     else bad('职位行维度不全', p.rows[0].text.slice(0, 120));
     if (p.rows.every((r) => r.btnText === '重新分析（耗 1 次）' && !r.btnDisabled)) ok('两条按钮变为「重新分析（耗 1 次）」');
     else bad('按钮文案没更新', JSON.stringify(p.rows.map((r) => r.btnText)));
@@ -594,6 +594,25 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (p.summary === '可用 1 次') ok('单条完成后剩余次数：' + p.summary);
     else bad('单条后次数没刷新', p.summary);
+
+    if (p.rows.some((r) => /简历匹配度 超过 15\.9%/.test(r.text))) ok('面板行展示保留 1 位小数的维度百分比');
+    else bad('面板行缺少 15.9% 维度', JSON.stringify(p.rows));
+
+    console.log('\n== 6b. 「刷新（不扣次数）」：只读 report.json，不调 use、不扣次数 ==');
+    const hasRefreshBtn = await dash.eval(`!!document.querySelector('#compBody [data-comp-refresh="job-1"]')`);
+    if (hasRefreshBtn) ok('已分析岗位显示「刷新（不扣次数）」按钮');
+    else bad('缺少刷新按钮');
+    const beforeRefresh = requests.length;
+    await dash.eval(`document.querySelector('#compBody [data-comp-refresh="job-1"]').click()`);
+    await waitUntil(dash, `/已刷新（未消耗次数）：第 11 \/ 259 人/.test(document.getElementById('toast').textContent)`, 12000);
+    const refreshReqs = requests.slice(beforeRefresh);
+    if (!refreshReqs.some((r) => r.path === '/wapi/zpitem/web/competitive/use') && refreshReqs.some((r) => r.path === '/wapi/zpitem/web/competitive/report.json')) {
+      ok('刷新只发 report.json，没有任何 use 请求');
+    } else bad('刷新意外调用了 use', JSON.stringify(refreshReqs.map((r) => r.path)));
+    await waitUntil(dash, `document.getElementById('compSummary').textContent === '可用 1 次'`, 10000);
+    p = await readUi();
+    if (p.summary === '可用 1 次') ok('刷新后剩余次数不变：' + p.summary);
+    else bad('刷新后次数变了', p.summary);
 
     console.log('\n== 7. 可用次数不够：确认区截断排不上的岗位 ==');
     serverState.instances.newList[0].totalCount = 1;
@@ -799,7 +818,7 @@ async function waitUntil(page, expr, timeout) {
     else bad('清空筛选后条数不对', JSON.stringify(filteredRes.all));
 
     const csv = await dash.eval(`toCsv(sortedJobs())`);
-    if (/竞争力超过百分比/.test(csv) && /"95\.75%"/.test(csv) && /简历匹配度 超过 15%/.test(csv) && /竞争力各维度/.test(csv)) {
+    if (/竞争力超过百分比/.test(csv) && /"95\.75%"/.test(csv) && /简历匹配度 超过 15\.9%/.test(csv) && /竞争力各维度/.test(csv)) {
       ok('CSV 导出包含竞争力列（排名/总人数/超过百分比/各维度/时间）');
     } else bad('CSV 缺少竞争力字段', String(csv).slice(0, 300));
 
@@ -821,7 +840,7 @@ async function waitUntil(page, expr, timeout) {
       })()`);
       if (detailInfo.found && /超过 95\.75% 竞争者/.test(detailInfo.head)) ok('侧栏详情显示竞争力综合结果：' + detailInfo.head);
       else bad('侧栏详情缺少竞争力块', JSON.stringify(detailInfo));
-      if (detailInfo.dims && detailInfo.dims.length === 5 && /简历匹配度/.test(detailInfo.dims[0]) && /超过 15%/.test(detailInfo.dims[0])) {
+      if (detailInfo.dims && detailInfo.dims.length === 5 && /简历匹配度/.test(detailInfo.dims[0]) && /超过 15\.9%/.test(detailInfo.dims[0])) {
         ok('侧栏详情显示 5 个维度条形：' + detailInfo.dims.join(' | '));
       } else bad('侧栏详情维度不对', JSON.stringify(detailInfo.dims));
       {

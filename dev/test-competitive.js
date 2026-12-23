@@ -33,22 +33,22 @@ eq('缺 rank → null', CP.rankInfo(0, 259), null);
 eq('缺 commNum → null', CP.rankInfo(11, 0), null);
 eq('非数字 → null', CP.rankInfo('x', 259), null);
 
-console.log('\n== dimInfo：单维度「超过 / 排名前」 ==');
-// 对标截图：简历匹配度分布 1/2/12/86，我落在最后一档（86%）
+console.log('\n== dimInfo：单维度「超过 X.X%」 ==');
+// 对标 App 实测：简历匹配度分布 1.2/2.3/12.4/84.1，当前档 80%+ → 前面累计 15.9%
 const cvMatch = [
-  { factor: 'CV_30', rate: 1, isCur: false },
-  { factor: 'CV_50', rate: 2, isCur: false },
-  { factor: 'CV_80', rate: 12, isCur: false },
-  { factor: 'CV_80_Plus', rate: 86, isCur: true }
+  { factor: 'CV_30', rate: 1.2, isCur: false },
+  { factor: 'CV_50', rate: 2.3, isCur: false },
+  { factor: 'CV_80', rate: 12.4, isCur: false },
+  { factor: 'CV_80_Plus', rate: 84.1, isCur: true }
 ];
-eq('最后档 86% → 前面累计 15% → 超过 15%', CP.dimInfo(cvMatch), {
-  mode: 'exceed', percent: 15, text: '超过 15%', current: 'CV_80_Plus', rate: 86
+eq('前面累计 15.9 → 超过 15.9%（保留 1 位小数）', CP.dimInfo(cvMatch), {
+  mode: 'exceed', percent: 15.9, text: '超过 15.9%', current: 'CV_80_Plus', rate: 84.1
 });
-// 学历：第一档就没人是「我」，第二档（大专）是我
+// 学历：第一档没人，第二档（大专）是当前档 -> 前面累计 0 → 兜底超过 1%
 const degree = [
   { factor: 'Degree_HighScool_And_Below', rate: 0, isCur: false },
-  { factor: 'Degree_Junior', rate: 10, isCur: true },
-  { factor: 'Degree_Bachelor', rate: 59, isCur: false }
+  { factor: 'Degree_Junior', rate: 10.4, isCur: true },
+  { factor: 'Degree_Bachelor', rate: 89.6, isCur: false }
 ];
 eq('前面累计 0 → 超过 1%', CP.dimInfo(degree).text, '超过 1%');
 eq('percent = 1', CP.dimInfo(degree).percent, 1);
@@ -56,38 +56,38 @@ eq('第一档就是我 → 超过 1%', CP.dimInfo([
   { factor: 'a', rate: 30, isCur: true },
   { factor: 'b', rate: 70, isCur: false }
 ]).text, '超过 1%');
-// 中间档：前面累计 60% → 排名前 40%
-eq('前面累计 60 → 排名前 40%', CP.dimInfo([
-  { factor: 'a', rate: 20, isCur: false },
-  { factor: 'b', rate: 40, isCur: false },
-  { factor: 'c', rate: 10, isCur: true },
-  { factor: 'd', rate: 30, isCur: false }
-]), { mode: 'top', percent: 40, text: '排名前 40%', current: 'c', rate: 10 });
-// 恰好 50 → 排名前 50%
-eq('前面累计 50 → 排名前 50%', CP.dimInfo([
+// 前面累计 63.5 → 仍然「超过 63.5%」，不再翻成「排名前 36.5%」
+eq('前面累计 63.5 → 超过 63.5%（不翻转）', CP.dimInfo([
+  { factor: 'a', rate: 20.5, isCur: false },
+  { factor: 'b', rate: 43.0, isCur: false },
+  { factor: 'c', rate: 27.6, isCur: true },
+  { factor: 'd', rate: 8.9, isCur: false }
+]), { mode: 'exceed', percent: 63.5, text: '超过 63.5%', current: 'c', rate: 27.6 });
+eq('前面累计 50 → 超过 50.0%（不翻转）', CP.dimInfo([
   { factor: 'a', rate: 50, isCur: false },
   { factor: 'b', rate: 50, isCur: true }
-]).text, '排名前 50%');
-// 49.9 → 截断成 超过 49%
-eq('前面累计 49.9 → 超过 49%（截断）', CP.dimInfo([
-  { factor: 'a', rate: 49.9, isCur: false },
-  { factor: 'b', rate: 50.1, isCur: true }
-]).text, '超过 49%');
-// 小数累加 14.3 → 超过 14%（与网页版 parseInt 口径一致）
-eq('前面累计 14.3 → 超过 14%', CP.dimInfo([
-  { factor: 'a', rate: 14.3, isCur: false },
-  { factor: 'b', rate: 85.7, isCur: true }
-]).text, '超过 14%');
-// 99.9 → 排名前 0%（网页版也会显示 0%）
-eq('前面累计 99.9 → 排名前 0%', CP.dimInfo([
-  { factor: 'a', rate: 99.9, isCur: false },
-  { factor: 'b', rate: 0.1, isCur: true }
-]).text, '排名前 0%');
+]).text, '超过 50.0%');
+// 小数累加保留 1 位：14.32 → 14.3%
+eq('前面累计 14.32 → 超过 14.3%', CP.dimInfo([
+  { factor: 'a', rate: 14.32, isCur: false },
+  { factor: 'b', rate: 85.68, isCur: true }
+]).text, '超过 14.3%');
+// 前面累计 99.4 → 超过 99.4%（沟通进度当前最高档）
+eq('前面累计 99.4 → 超过 99.4%', CP.dimInfo([
+  { factor: 'a', rate: 99.4, isCur: false },
+  { factor: 'b', rate: 0.6, isCur: true }
+]).text, '超过 99.4%');
+// 浮点累加误差收敛到 1 位
+eq('0.1+0.2 浮点误差 → 超过 0.3%', CP.dimInfo([
+  { factor: 'a', rate: 0.1, isCur: false },
+  { factor: 'b', rate: 0.2, isCur: false },
+  { factor: 'c', rate: 99.7, isCur: true }
+]).text, '超过 0.3%');
 // isCur 可能是 1 / "1" / "true"
 eq('isCur = 1 也算当前档', CP.dimInfo([
   { factor: 'a', rate: 10, isCur: 0 },
   { factor: 'b', rate: 90, isCur: 1 }
-]).text, '超过 10%');
+]).text, '超过 10.0%');
 eq('isCur = "1" 也算当前档', CP.dimInfo([
   { factor: 'a', rate: 10, isCur: false },
   { factor: 'b', rate: 90, isCur: '1' }
@@ -251,30 +251,30 @@ const reportZp = {
   bossInfo: { name: '张先生', encryptId: 'boss-1' },
   reportDataJson: {
     CVMatch: [
-      { factor: 'CV_30', rate: 1, isCur: false },
-      { factor: 'CV_50', rate: 2, isCur: false },
-      { factor: 'CV_80', rate: 12, isCur: false },
-      { factor: 'CV_80_Plus', rate: 86, isCur: true }
+      { factor: 'CV_30', rate: 1.2, isCur: false },
+      { factor: 'CV_50', rate: 2.3, isCur: false },
+      { factor: 'CV_80', rate: 12.4, isCur: false },
+      { factor: 'CV_80_Plus', rate: 84.1, isCur: true }
     ],
     Degree: [
-      { factor: 'Degree_Junior', rate: 10, isCur: false },
-      { factor: 'Degree_Bachelor', rate: 59, isCur: true },
-      { factor: 'Degree_Master', rate: 30, isCur: false }
+      { factor: 'Degree_Junior', rate: 10.4, isCur: false },
+      { factor: 'Degree_Bachelor', rate: 59.2, isCur: true },
+      { factor: 'Degree_Master', rate: 30.4, isCur: false }
     ],
     Experience: [
-      { factor: 'Exp_Fresh', rate: 1, isCur: false },
-      { factor: 'Exp_1_3', rate: 10, isCur: false },
-      { factor: 'Exp_3_5', rate: 40, isCur: true },
-      { factor: 'Exp_5_10', rate: 49, isCur: false }
+      { factor: 'Exp_Fresh', rate: 1.1, isCur: false },
+      { factor: 'Exp_1_3', rate: 10.2, isCur: false },
+      { factor: 'Exp_3_5', rate: 39.4, isCur: true },
+      { factor: 'Exp_5_10', rate: 49.3, isCur: false }
     ],
     Salary_Dynamic: [
-      { factor: 'Salary_NO', rate: 5, isCur: false },
+      { factor: 'Salary_NO', rate: 5.2, isCur: false },
       { factor: 'Salary_Min', name: '11-23k', rate: 47.9, isCur: true }
     ],
     Communicate: [
-      { factor: 'Comm_Boss_Ignore', rate: 29, isCur: false },
+      { factor: 'Comm_Boss_Ignore', rate: 29.3, isCur: false },
       { factor: 'Comm_Comm', rate: 10, isCur: true },
-      { factor: 'Comm_Interview', rate: 61, isCur: false }
+      { factor: 'Comm_Interview', rate: 60.7, isCur: false }
     ]
   }
 };
@@ -284,13 +284,13 @@ eq('职位信息', { title: parsed.title, company: parsed.company, salary: parse
   title: 'Java开发工程师（风控）', company: '某科技公司', salary: '25-40K'
 });
 eq('维度顺序与数量', parsed.dims.map((d) => d.key), ['CVMatch', 'Degree', 'Experience', 'Salary_Dynamic', 'Communicate']);
-eq('简历匹配度：超过 15%', parsed.dims[0], {
-  key: 'CVMatch', name: '简历匹配度', mode: 'exceed', percent: 15, text: '超过 15%', current: 'CV_80_Plus', rate: 86
+eq('简历匹配度：前面累计 15.9%', parsed.dims[0], {
+  key: 'CVMatch', name: '简历匹配度', mode: 'exceed', percent: 15.9, text: '超过 15.9%', current: 'CV_80_Plus', rate: 84.1
 });
-eq('学历：前面累计 10% → 超过 10%', parsed.dims[1].text, '超过 10%');
-eq('工作经验：前面累计 11% → 超过 11%', parsed.dims[2].text, '超过 11%');
-eq('期望薪酬：前面累计 5% → 超过 5%（档名用 name）', parsed.dims[3].text + ' / ' + parsed.dims[3].current, '超过 5% / 11-23k');
-eq('沟通进度：前面累计 29% → 超过 29%', parsed.dims[4].text, '超过 29%');
+eq('学历：前面累计 10.4% → 超过 10.4%', parsed.dims[1].text, '超过 10.4%');
+eq('工作经验：前面累计 11.3% → 超过 11.3%', parsed.dims[2].text, '超过 11.3%');
+eq('期望薪酬：前面累计 5.2% → 超过 5.2%（档名用 name）', parsed.dims[3].text + ' / ' + parsed.dims[3].current, '超过 5.2% / 11-23k');
+eq('沟通进度：前面累计 29.3% → 超过 29.3%', parsed.dims[4].text, '超过 29.3%');
 eq('落库带时间戳', typeof parsed.at, 'number');
 eq('旧字段名 data 兜底', CP.parseReport({
   rank: 1, commNum: 2,

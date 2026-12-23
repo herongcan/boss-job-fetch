@@ -2980,6 +2980,13 @@
       const jobResp = await wapiGet('/wapi/zpitem/web/competitive/selectJob.json', { page: data.page || 1 }, token);
       return { ok: true, jobResp: jobResp };
     }
+    if (step === 'report') {
+      // 只读已分析过的报告（不调 use、不扣次数），用于刷新旧记录或校准展示口径
+      const params = { encryptJobId: data.encryptJobId || '' };
+      if (data.encryptExpectId) params.encryptExpectId = data.encryptExpectId;
+      const reportResp = await wapiGet('/wapi/zpitem/web/competitive/report.json', params, token);
+      return { ok: true, reportResp: reportResp };
+    }
     if (step === 'run') {
       // 扣次数：每次分析消耗 1 次竞争分析器道具
       const useResp = await wapiPostForm('/wapi/zpitem/web/competitive/use', {

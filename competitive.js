@@ -5,10 +5,11 @@
 //   - content.js 在已登录的 BOSS 页面上下文里发 wapi 请求（带页面 token / zp_token）；
 //   - export.js 负责把结果渲染到面板并落库；
 //   - background.js 负责把抓到的结果写回岗位记录。
-// 百分比口径严格复刻 BOSS 网页版 competitive-detail 页面：
-//   - 综合：rank / commNum → 超过 (1 - rank/commNum) * 100%（保留 2 位，如 11/259 = 95.75%）；
-//   - 单维度：当前档之前各档 rate 累加 / 50 以前记「超过 acc%」，50 以后记「排名前 (100-acc)%」；
-//     排第一档或累计为 0 按页面的「超过 1%」处理。
+// 百分比口径按 BOSS App「竞争力分析报告」实测校准（2026-12-23）：
+//   - 综合：rank / commNum → 超过 (1 - rank/commNum) * 100%（保留 2 位，如 1426/1943 = 26.61%）；
+//   - 单维度：当前档之前各档 rate 累加 acc，一律记「超过 acc%」（保留 1 位小数，
+//     如简历匹配度 3.x + 3.x + 34.x = 40.5%）；App 各维度都是「超过 X% 的竞争者」，
+//     没有网页旧版「排名前 (100-acc)%」的翻转；排第一档或累计为 0 仍按「超过 1%」兜底。
 // 这样页面结构或接口字段变化时，只需要改这一侧并有单测兜住。
 
 (function (root, factory) {
@@ -60,7 +61,11 @@
     return { rank: r, total: t, exceed: Math.round((1 - pos / t) * 10000) / 100 };
   }
 
-  // 单维度：当前档之前各档 rate 累加，复刻网页版的「超过 X% / 排名前 Y%」
+  function round1(value) {
+    return Math.round(num(value) * 10) / 10;
+  }
+
+  // 单维度：当前档之前各档 rate 累加，保留 1 位小数，统一「超过 X.X%」
   function dimInfo(list) {
     const arr = asList(list);
     if (!arr.length) return null;
@@ -76,25 +81,12 @@
     const cur = arr[idx] || {};
     let acc = 0;
     for (let i = 0; i < idx; i++) acc += num(arr[i] && arr[i].rate);
-    let mode = 'exceed';
-    let percent = 1;
-    if (idx > 0 && acc > 0) {
-      if (acc >= 50) {
-        const top = 100 - acc;
-        if (top > 0) {
-          mode = 'top';
-          percent = Math.trunc(top);
-        } else {
-          percent = 1;
-        }
-      } else {
-        percent = Math.trunc(acc);
-      }
-    }
+    const hasAcc = idx > 0 && acc > 0;
+    const percent = hasAcc ? round1(acc) : 1;
     return {
-      mode: mode,
+      mode: 'exceed',
       percent: percent,
-      text: mode === 'top' ? '排名前 ' + percent + '%' : '超过 ' + percent + '%',
+      text: hasAcc ? '超过 ' + percent.toFixed(1) + '%' : '超过 1%',
       current: String(cur.name || cur.factor || ''),
       rate: num(cur.rate)
     };
