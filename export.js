@@ -2492,12 +2492,12 @@ async function refreshCompStatusOnly() {
 const COMP_STOP_CODES = { 600050: 1, 60051: 1, 60082: 1, 7: 1, 1011: 1 };
 
 // 反风控节流：本地降低请求密度，避免连续批量触发 BOSS 验证码/限流
-const COMP_BATCH_MAX = 20;      // 单批最多分析条数（次数再多也分多批）
+// 不设单批条数上限（有多少可用次数就能排多少条），靠间隔 + 长停 + 风控熔断兜底
 const COMP_GAP_MIN = 1500;      // 每条之间随机间隔下限（毫秒）
 const COMP_GAP_SPAN = 2000;     // 随机间隔浮动范围（1.5s–3.5s）
 const COMP_LONG_EVERY = 8;      // 每分析 N 条后长停一次
-const COMP_LONG_MIN = 5000;     // 长停下限（毫秒）
-const COMP_LONG_SPAN = 3000;    // 长停浮动范围（5s–8s）
+const COMP_LONG_MIN = 8000;     // 长停下限（毫秒）
+const COMP_LONG_SPAN = 7000;    // 长停浮动范围（8s–15s）
 const COMP_STATUS_EVERY = 5;    // 每 N 条才刷新一次次数，其余请求能省则省
 const COMP_NET_FAIL_STOP = 2;   // 连续网络/无响应失败达到 N 次自动停止后续
 
@@ -2572,8 +2572,7 @@ function openCompConfirm() {
   if (!st || !st.usable) return;
   const slots = Competitive.itemSlots(st.instances);
   const pickedJobs = compPickedJobs();
-  const batchCap = Math.min(slots.length, COMP_BATCH_MAX);
-  const plan = Competitive.planBatch(pickedJobs, batchCap);
+  const plan = Competitive.planBatch(pickedJobs, slots.length);
   compState.plan = plan;
 
   const box = $('compConfirm');
@@ -2583,16 +2582,15 @@ function openCompConfirm() {
     : '';
 
   const lines = [];
-  const capNote = slots.length > COMP_BATCH_MAX ? `；单批最多分析 ${COMP_BATCH_MAX} 条，超出可下一批再选` : '';
-  lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还${capNote}。`);
-  lines.push(`防风控节流：每条间隔约 1.5–3.5 秒，每分析 ${COMP_LONG_EVERY} 条会暂停 5–8 秒，可随时停止。`);
+  lines.push(`当前可用 <b>${slots.length}</b> 次竞争分析器次数，每条分析消耗 1 次，扣掉不退还。`);
+  lines.push(`防风控节流：每条间隔约 1.5–3.5 秒，每分析 ${COMP_LONG_EVERY} 条会暂停 8–15 秒，可随时停止。`);
   if (plan.queue.length) {
     const names = plan.queue.slice(0, 6).map((it) => escapeHtml(it.title || it.encryptJobId)).join('、');
     lines.push(`将分析已勾选的 <b>${plan.queue.length}</b> 个岗位：${names}${plan.queue.length > 6 ? ' 等' : ''}`);
   }
   if (plan.over.length) {
     const names = plan.over.slice(0, 6).map((id) => escapeHtml(compNameOf(id))).join('、');
-    lines.push(`<span class="warn">可用次数不够或超出单批上限（${COMP_BATCH_MAX} 条），另有 ${plan.over.length} 个勾选岗位本次排不上：</span>${names}${plan.over.length > 6 ? ' 等' : ''}`);
+    lines.push(`<span class="warn">可用次数不够，另有 ${plan.over.length} 个勾选岗位本次排不上：</span>${names}${plan.over.length > 6 ? ' 等' : ''}`);
   }
   if (!plan.queue.length) {
     lines.push('<span class="warn">没有可分析的岗位：请先在表格勾选岗位，或当前没有可用次数。</span>');
@@ -2613,7 +2611,7 @@ async function startCompBatch() {
   const st = compState.status;
   if (!st || !st.usable) return toast('没有可用的竞争分析器次数');
   const slots = Competitive.itemSlots(st.instances);
-  const queue = plan.queue.slice(0, Math.min(slots.length, COMP_BATCH_MAX));
+  const queue = plan.queue.slice(0, slots.length);
   if (!queue.length) return toast('没有可用的竞争分析器次数');
 
   $('compConfirm').hidden = true;

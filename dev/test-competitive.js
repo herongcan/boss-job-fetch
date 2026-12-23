@@ -233,6 +233,10 @@ eq('缺 id 的条目丢弃', CP.planBatch([{ title: '无 ID' }, { encryptJobId: 
   over: []
 });
 eq('空列表 → 空计划', CP.planBatch([], 3), { queue: [], over: [] });
+// 不再有 20 条单批上限：30 个勾选 + 30 次可用 → 30 条全进队列
+const manyPicked = Array.from({ length: 30 }, (_, i) => ({ encryptJobId: 'enc-' + i, title: 'j' + i }));
+eq('30 个勾选 + 30 次可用 → 30 条全进队列（无 20 条上限）', CP.planBatch(manyPicked, 30).queue.length, 30);
+eq('30 个勾选 + 25 次可用 → 截到 25，over 5 条', CP.planBatch(manyPicked, 25).over.length, 5);
 
 console.log('\n== parseReport：报告解析 ==');
 const reportZp = {

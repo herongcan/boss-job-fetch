@@ -621,7 +621,7 @@ async function waitUntil(page, expr, timeout) {
     p = await readUi();
     if (p.confirm.meta === '本次分析 1 条 · 消耗 1 次') ok('可用 1 次 → 只排 1 条：' + p.confirm.meta);
     else bad('次数截断不对', p.confirm.meta);
-    if (/当前可用 1 次/.test(p.confirm.note) && /可用次数不够或超出单批上限（20 条），另有 1 个勾选岗位本次排不上/.test(p.confirm.note)) ok('确认区提示次数不够、另有 1 条排不上（含单批上限 20 说明）');
+    if (/当前可用 1 次/.test(p.confirm.note) && /可用次数不够，另有 1 个勾选岗位本次排不上/.test(p.confirm.note)) ok('确认区提示次数不够、另有 1 条排不上（不再有单批 20 条上限）');
     else bad('缺少次数不够提示', p.confirm.note);
     if (/防风控节流：每条间隔约 1\.5–3\.5 秒/.test(p.confirm.note)) ok('确认区写明反风控节流间隔');
     else bad('确认区缺少防风控说明', p.confirm.note);
