@@ -500,6 +500,63 @@ async function waitUntil(page, expr, timeout) {
     if (/检测失败：没有找到 BOSS 直聘标签页/.test(p.text)) ok('提示：' + p.text.split('\n')[0].slice(0, 60));
     else bad('没给出缺标签页提示', p.text.slice(0, 200));
 
+    console.log('\n== 7. 多个 BOSS 标签页：排在前面的旧标签页无响应时自动换页 ==');
+    // 还原会员与次数状态
+    serverState.vip = { vipStatus: 1, endDate: '2026.12.31', privilegeCount: 10 };
+    serverState.instances = {
+      usingList: [],
+      newList: [{ encryptUserItemId: 'ui-1', itemName: '竞争分析器', totalCount: 2, expireStr: '2026.12.31' }],
+      usedList: []
+    };
+    const bossA = await Cdp.openPage('https://www.zhipin.com/web/geek/job');
+    await sleep(700);
+    const bossB = await Cdp.openPage('https://www.zhipin.com/web/geek/job');
+    await sleep(1600);
+    // 模拟第一个标签页是扩展更新前打开的旧页面（脚本已断开、补注入也失败）：只把 sendCompCall
+    // 对该 tab 的调用改成「连接不存在」，其余仍走真实消息链路
+    const stub = await dash.eval(`(async () => {
+      window.__origSendCompCall = sendCompCall;
+      window.__origInjectBoss = injectBossCompScripts;
+      const tabs = bossTabsInOrder(await chrome.tabs.query({}));
+      window.__staleId = tabs[0].id;
+      window.__compTest = { tried: [], injected: [] };
+      sendCompCall = async (tabId, step, payload) => {
+        window.__compTest.tried.push(tabId);
+        if (tabId === window.__staleId) return { reply: null, error: 'Could not establish connection. Receiving end does not exist.' };
+        return window.__origSendCompCall(tabId, step, payload);
+      };
+      injectBossCompScripts = async (tabId) => {
+        window.__compTest.injected.push(tabId);
+        return false;
+      };
+      return { ids: tabs.map((t) => t.id), stale: window.__staleId };
+    })()`);
+    await dash.eval(`document.getElementById('compRefresh').click()`);
+    await waitUntil(dash, `/VIP 已开通/.test(document.getElementById('compBody').innerText)`, 10000);
+    p = await readPanel();
+    if (/VIP 已开通/.test(p.text) && /竞争分析器：可用\s*2\s*次/.test(p.text)) ok('自动跳过无响应的旧标签页，第二个 BOSS 标签页正常返回会员状态与次数');
+    else bad('没有自动换到可用的 BOSS 标签页', p.text.slice(0, 200));
+    if (p.rows.length === 2) ok('职位列表照常拉取（走的是活着的标签页）');
+    else bad('职位列表没拉取', JSON.stringify(p.rows.map((r) => r.id)));
+    const tried = await dash.eval(`window.__compTest`);
+    if (tried.injected.indexOf(stub.stale) >= 0 && tried.tried.indexOf(stub.stale) >= 0 && tried.tried.some((id) => id !== stub.stale)) {
+      ok('确实先尝试旧标签页并补注入，再换到下一个标签页成功');
+    } else bad('没有先尝试旧标签页/补注入', JSON.stringify({ stub: stub, tried: tried }));
+
+    // 全部 BOSS 标签页都无应答：错误提示要说明尝试了几个标签页
+    await dash.eval(`(() => {
+      sendCompCall = async (tabId) => ({ reply: null, error: 'Could not establish connection. Receiving end does not exist.' });
+      injectBossCompScripts = async () => false;
+    })()`);
+    await dash.eval(`document.getElementById('compRefresh').click()`);
+    await waitUntil(dash, `/已尝试 2 个标签页并补注入脚本/.test(document.getElementById('compBody').innerText)`, 10000);
+    p = await readPanel();
+    if (/检测失败：BOSS 页面没有响应（已尝试 2 个标签页并补注入脚本）/.test(p.text)) ok('全部无应答时提示：' + p.text.split('\n')[0].slice(0, 60));
+    else bad('全部无应答提示不对', p.text.slice(0, 200));
+    await dash.eval(`(() => { sendCompCall = window.__origSendCompCall; injectBossCompScripts = window.__origInjectBoss; })()`);
+    bossA.close();
+    bossB.close();
+
     const errs = await dash.eval(`window.__errs || 0`);
     if (!errs) ok('数据页无运行时异常');
     else bad('数据页有运行时异常', String(errs));

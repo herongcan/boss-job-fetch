@@ -11,8 +11,9 @@
   const ZHIPIN_PREFIX = 'https://www.zhipin.com/';
   // 安全验证 / 跳转中转页：内容脚本可能活着，但同源 fetch 一定被拦，不能拿来跑任务
   const GATE_RE = /\/web\/passport\/zp\/(?:security|verify)\.html|[?&]_security_check=/;
-  // 内容脚本 + 它依赖的公司简介解析模块（content.js 里会用到 CompanyIntro 的兜底）
-  const SCRIPTS = ['company-intro.js', 'content.js'];
+  // 内容脚本 + 它依赖的解析模块（content.js 里会用到 CompanyIntro / ChatWatch / Competitive）
+  const SCRIPTS = ['company-intro.js', 'chat-watch.js', 'competitive.js', 'content.js'];
+  const MAIN_SCRIPTS = ['interceptor.js'];
 
   function isGate(url) {
     return GATE_RE.test(String(url || ''));
@@ -83,6 +84,22 @@
   async function ensureScripts(chrome, tabId) {
     try {
       if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') return false;
+      // 旧隔离世界里可能残留 __bjfContentLoaded，不删掉新注入的 content.js 会直接 return
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tabId },
+          func: () => {
+            try { delete globalThis.__bjfContentLoaded; } catch (error) { /* ignore */ }
+          }
+        });
+      } catch (error) {
+        // 清不掉也继续试
+      }
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tabId }, files: MAIN_SCRIPTS, world: 'MAIN' });
+      } catch (error) {
+        // 主世界 token 桥补不上时其余脚本照常工作
+      }
       await chrome.scripting.executeScript({ target: { tabId: tabId }, files: SCRIPTS });
       return true;
     } catch (error) {
@@ -179,6 +196,7 @@
   return {
     ZHIPIN_PREFIX: ZHIPIN_PREFIX,
     SCRIPTS: SCRIPTS,
+    MAIN_SCRIPTS: MAIN_SCRIPTS,
     isGate: isGate,
     sortTabs: sortTabs,
     scan: scan,

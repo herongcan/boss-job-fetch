@@ -2138,10 +2138,47 @@ async function saveSalaryFix(row) {
 // 没找到 BOSS 标签页 / 页面没注入新脚本时只给提示，不自动开新标签页——避免把没登录的会话当登录态。
 const compState = { loaded: false, loading: false, status: null, jobs: [], error: '', running: '', raw: null };
 
-function findBossTab(tabs) {
+// BOSS 标签页常常不止一个（批量沟通、详情页都会留下标签页），扩展重载后旧标签页里的
+// 内容脚本已经断开，只问第一个会误报「没有响应」。按优先级排好逐个问，验证页放最后。
+function bossTabsInOrder(tabs) {
   const list = (tabs || []).filter((tab) => tab && typeof tab.url === 'string' && tab.url.indexOf('https://www.zhipin.com/') === 0);
   const isGate = (tab) => /\/web\/passport\/zp\/(?:security|verify)\.html|[?&]_security_check=/.test(tab.url);
-  return list.find((tab) => tab.active && !isGate(tab)) || list.find((tab) => !isGate(tab)) || list[0] || null;
+  return list.filter((tab) => !isGate(tab)).concat(list.filter(isGate));
+}
+
+// 给旧标签页补注入内容脚本：清掉可能残留的 __bjfContentLoaded 守卫（旧隔离世界还在时
+// content.js 会直接 return），主世界补 interceptor.js 的 token 桥，再注入 competitive/content。
+async function injectBossCompScripts(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId },
+      func: () => {
+        try { delete globalThis.__bjfContentLoaded; } catch (error) { /* ignore */ }
+      }
+    });
+  } catch (error) {
+    // 清守卫失败不拦着后面的注入
+  }
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['interceptor.js'], world: 'MAIN' });
+  } catch (error) {
+    // 主世界桥接失败仍继续，少了 token 接口可能会拒
+  }
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['competitive.js', 'content.js'] });
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+async function sendCompCall(tabId, step, payload) {
+  try {
+    const reply = await chrome.tabs.sendMessage(tabId, { action: 'competitiveCall', step: step, payload: payload || {} });
+    return { reply: reply || null, error: '' };
+  } catch (error) {
+    return { reply: null, error: String((error && error.message) || error) };
+  }
 }
 
 async function compCall(step, payload) {
@@ -2151,17 +2188,38 @@ async function compCall(step, payload) {
   } catch (error) {
     tabs = [];
   }
-  const tab = findBossTab(tabs);
-  if (!tab) throw new Error('没有找到 BOSS 直聘标签页：请先打开并登录 https://www.zhipin.com 任意页面');
-  let reply = null;
-  try {
-    reply = await chrome.tabs.sendMessage(tab.id, { action: 'competitiveCall', step: step, payload: payload || {} });
-  } catch (error) {
-    reply = null;
+  const list = bossTabsInOrder(tabs);
+  if (!list.length) throw new Error('没有找到 BOSS 直聘标签页：请先打开并登录 https://www.zhipin.com 任意页面');
+  let lastError = '';
+  for (const tab of list) {
+    let result = await sendCompCall(tab.id, step, payload);
+    if (!result.reply) {
+      // 只有连接都没建立（明确未注入）才补注入重试；端口中途关闭可能是请求已发出，
+      // 尤其 run 会扣 1 次次数，不能换页盲目重发
+      const notInjected = !result.error || result.error.indexOf('Receiving end does not exist') >= 0;
+      if (notInjected) {
+        if (await injectBossCompScripts(tab.id)) {
+          result = await sendCompCall(tab.id, step, payload);
+        }
+      } else if (step === 'run') {
+        lastError = result.error;
+        break;
+      }
+    }
+    if (result.reply && result.reply.ok) return result.reply;
+    if (result.reply && !result.reply.ok) {
+      lastError = result.reply.error || result.reply.reason || '请求失败';
+      // 当前页可能是验证页或未登录，换下一个标签页；run 可能已扣次数，不再跨页重试
+      if (step === 'run') break;
+      continue;
+    }
+    if (result.error) lastError = result.error;
   }
-  if (!reply) throw new Error('BOSS 页面没有响应：请刷新 BOSS 页面后重试（扩展更新后旧页面未注入新脚本）');
-  if (!reply.ok) throw new Error(reply.error || reply.reason || '请求失败');
-  return reply;
+  const noReply = !lastError || lastError.indexOf('Receiving end does not exist') >= 0 || lastError.indexOf('port closed') >= 0;
+  if (noReply) {
+    throw new Error(`BOSS 页面没有响应（已尝试 ${list.length} 个标签页并补注入脚本）：请刷新 BOSS 页面后重试`);
+  }
+  throw new Error(lastError);
 }
 
 // 只留诊断需要的字段，避免界面被整包响应撑爆

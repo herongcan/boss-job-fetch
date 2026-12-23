@@ -61,7 +61,7 @@ function mockChrome(config) {
       executeScript: async (arg) => {
         state.injectionAttempt++;
         const id = arg.target.tabId;
-        state.injected.push({ id: id, files: arg.files });
+        if (arg.files) state.injected.push({ id: id, files: arg.files, world: arg.world || '' });
         if (state.failInject[id]) throw new Error('Cannot access contents of the page');
         // 补注入后让这个标签页的后续消息可以成功
         if (handlers[id] === 'dead') handlers[id] = 'ok';
@@ -144,7 +144,8 @@ function mockChrome(config) {
     if (res.reply && res.reply.started) ok('补注入后拿到回执');
     else bad('没拿到回执', JSON.stringify(res));
     eq('命中标签页', res.tab.id, 2);
-    eq('注入文件', state.injected.map((x) => x.files), [['company-intro.js', 'content.js']]);
+    eq('注入文件', state.injected.map((x) => x.files), [['interceptor.js'], ['company-intro.js', 'chat-watch.js', 'competitive.js', 'content.js']]);
+    eq('主世界 token 桥', state.injected[0].world, 'MAIN');
     eq('第一次失败 + 补注入后重试 = 2 次投递', state.sent.length, 2);
   }
 
@@ -159,7 +160,7 @@ function mockChrome(config) {
     const res = await CT.send(chrome, { action: 'validate' }, { maxPolls: 0 });
     if (res.reply && res.tab && res.tab.id === 2) ok('换到第二个标签页成功');
     else bad('没有换页', JSON.stringify(res));
-    eq('对 tab1 尝试了注入', state.injected.map((x) => x.id), [1]);
+    eq('对 tab1 尝试了注入', Array.from(new Set(state.injected.map((x) => x.id))), [1]);
     eq('两个页都投递过', state.sent.map((x) => x.id), [1, 2]);
   }
 

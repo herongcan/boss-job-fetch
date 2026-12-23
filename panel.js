@@ -848,9 +848,25 @@ function introMessage(tabId, jobId, company) {
 async function ensureIntroScripts(tabId) {
   try {
     if (!chrome.scripting || !chrome.scripting.executeScript) return false;
+    // 旧隔离世界里可能还留着 __bjfContentLoaded，不删掉的话新注入的 content.js 会直接 return
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        func: () => {
+          try { delete globalThis.__bjfContentLoaded; } catch (error) { /* ignore */ }
+        }
+      });
+    } catch (error) {
+      // 清不掉也继续试
+    }
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['interceptor.js'], world: 'MAIN' });
+    } catch (error) {
+      // 主世界 token 桥补不上时其余脚本照常工作
+    }
     await chrome.scripting.executeScript({
       target: { tabId: tabId },
-      files: ['company-intro.js', 'content.js']
+      files: ['company-intro.js', 'chat-watch.js', 'competitive.js', 'content.js']
     });
     return true;
   } catch (error) {
@@ -1015,15 +1031,27 @@ function setAutoStatus(text, type) {
 }
 
 async function detectAuto() {
-  const tab = await zhipinTab();
-  if (!tab) return setAutoStatus('未打开 BOSS 页', 'warn');
-  try {
-    const reply = await chrome.tabs.sendMessage(tab.id, { action: 'ping' });
-    if (reply && reply.ok) return setAutoStatus('已开启', 'ok');
-    setAutoStatus('未注入，刷新页面', 'warn');
-  } catch (error) {
-    setAutoStatus('未注入，刷新页面', 'warn');
+  const tabs = await zhipinTabs();
+  if (!tabs.length) return setAutoStatus('未打开 BOSS 页', 'warn');
+  // 有多个 BOSS 标签页时逐个问：其中一个可能是扩展更新前打开的旧页面，换一个活着的就行
+  for (const tab of tabs) {
+    try {
+      const reply = await chrome.tabs.sendMessage(tab.id, { action: 'ping' });
+      if (reply && reply.ok) return setAutoStatus('已开启', 'ok');
+    } catch (error) {
+      // 旧标签页脚本已断开，试下一个
+    }
   }
+  // 全部无应答：给第一个标签页补注入一次再看，省得用户自己去刷新
+  if (await ensureIntroScripts(tabs[0].id)) {
+    try {
+      const reply = await chrome.tabs.sendMessage(tabs[0].id, { action: 'ping' });
+      if (reply && reply.ok) return setAutoStatus('已开启', 'ok');
+    } catch (error) {
+      // 仍无应答
+    }
+  }
+  setAutoStatus('未注入，刷新页面', 'warn');
 }
 
 // 侧边栏是长驻页面，活动标签页会变；找有内容脚本的 BOSS 页
