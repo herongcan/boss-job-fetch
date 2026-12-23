@@ -299,6 +299,14 @@ eq('旧字段名 data 兜底', CP.parseReport({
 eq('缺维度时跳过', CP.parseReport({ rank: 2, commNum: 4, reportDataJson: {} }).dims.length, 0);
 eq('没有排名数据 → null', CP.parseReport({ reportDataJson: {} }), null);
 eq('空 → null', CP.parseReport(null), null);
+// 实测汇合发展：commNum=1943, rank=1, position=1715 → 综合排名应取 position
+const picked = CP.parseReport({ commNum: 1943, rank: 1, position: 1715, reportDataJson: {} });
+eq('position>1 优先：rank=1715', picked && picked.rank, 1715);
+eq('position>1 优先：超过 11.73%', picked && picked.exceed, 11.73);
+eq('position=1 占位回退 rank', CP.pickRank({ commNum: 1038, rank: 432, position: 1 }), 432);
+eq('position 缺失回退 rank', CP.pickRank({ commNum: 1038, rank: 432 }), 432);
+eq('position 越界回退 rank', CP.pickRank({ commNum: 100, rank: 50, position: 101 }), 50);
+eq('空对象 → 0', CP.pickRank(null), 0);
 
 console.log('\n== summaryText / errorText ==');
 eq('摘要文案', CP.summaryText(parsed), '第 11 / 259 人 · 超过 95.75% 竞争者');

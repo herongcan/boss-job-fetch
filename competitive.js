@@ -6,7 +6,9 @@
 //   - export.js 负责把结果渲染到面板并落库；
 //   - background.js 负责把抓到的结果写回岗位记录。
 // 百分比口径按 BOSS App「竞争力分析报告」实测校准（2026-12-23）：
-//   - 综合：rank / commNum → 超过 (1 - rank/commNum) * 100%（保留 2 位，如 1426/1943 = 26.61%）；
+//   - 综合：排名 / commNum → 超过 (1 - 排名/commNum) * 100%（保留 2 位，如 1426/1943 = 26.61%）；
+//     排名优先取 position（实测 report.json 的 rank 在部分岗位只有 1/4 这类子榜值，
+//     综合排名在 position，如 1715/1943）；position 为 1 或缺失时回退 rank。
 //   - 单维度：当前档之前各档 rate 累加 acc，一律记「超过 acc%」（保留 1 位小数，
 //     如简历匹配度 3.x + 3.x + 34.x = 40.5%）；App 各维度都是「超过 X% 的竞争者」，
 //     没有网页旧版「排名前 (100-acc)%」的翻转；排第一档或累计为 0 仍按「超过 1%」兜底。
@@ -50,6 +52,16 @@
     const n = Number(code);
     if (ERRORS[n]) return ERRORS[n];
     return String(message || '') || ('请求失败（code ' + code + '）');
+  }
+
+  // report.json 里综合排名字段的取舍：position > 1 才是有效综合排名（实测 1715/1943），
+  // position 为 1 时是未填充占位，回退 rank（很多岗位 rank 才是真实名次，如 432/1038）。
+  function pickRank(zpData) {
+    if (!zpData || typeof zpData !== 'object') return 0;
+    const total = num(zpData.commNum);
+    const pos = num(zpData.position);
+    if (pos > 1 && (total <= 0 || pos <= total)) return pos;
+    return num(zpData.rank);
   }
 
   // 综合排名：第 rank / 共 total 人 → 超过百分比
@@ -220,7 +232,7 @@
   // /wapi/zpitem/web/competitive/report.json 的 zpData → 页面要展示/落库的精简结果
   function parseReport(zpData) {
     if (!zpData || typeof zpData !== 'object') return null;
-    const base = rankInfo(zpData.rank, zpData.commNum);
+    const base = rankInfo(pickRank(zpData), zpData.commNum);
     if (!base) return null;
     const json = zpData.reportDataJson && typeof zpData.reportDataJson === 'object'
       ? zpData.reportDataJson
@@ -295,6 +307,7 @@
     planBatch: planBatch,
     normalizeJobs: normalizeJobs,
     parseReport: parseReport,
+    pickRank: pickRank,
     summaryText: summaryText
   };
 });
