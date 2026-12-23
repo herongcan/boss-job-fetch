@@ -199,6 +199,31 @@ eq('响应元信息', { ok: jobsView.ok, code: jobsView.code, message: jobsView.
 eq('未通过简历校验（60051）→ 带中文原因', CP.normalizeJobs({ code: 60051, message: '' }).message, '简历未完善，完善简历后才能使用竞争力分析');
 eq('次数用完（600050）→ ok=false', CP.normalizeJobs({ code: 600050, message: '道具次数已用完' }).ok, false);
 
+console.log('\n== itemSlots：次数槽位 ==');
+const slotInstances = CP.pickInstances(statResp);
+eq('槽位展开：totalCount=2 → 2 个 u-1，totalCount=0 的实例按 1 个 u-2', CP.itemSlots(slotInstances), ['u-1', 'u-1', 'u-2']);
+eq('槽位数 = usableCount', CP.itemSlots(slotInstances).length, CP.usableCount(slotInstances));
+eq('空实例 → 无槽位', CP.itemSlots([]), []);
+
+console.log('\n== planBatch：勾选岗位 × 沟通职位名单 ==');
+const batchJobs = CP.normalizeJobs(jobsResp).jobs;
+eq('只分析名单内勾选的，按勾选顺序排', CP.planBatch(['enc-2', 'enc-1'], batchJobs, 5).queue, [
+  { encryptJobId: 'enc-2', title: '后端架构师', stopped: true },
+  { encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false }
+]);
+eq('名单外勾选岗位进 skipped', CP.planBatch(['enc-1', 'enc-404'], batchJobs, 5).skipped, ['enc-404']);
+eq('次数不足时截断进 over', CP.planBatch(['enc-1', 'enc-2'], batchJobs, 1), {
+  queue: [{ encryptJobId: 'enc-1', title: 'Java开发工程师', stopped: false }],
+  over: ['enc-2'],
+  skipped: [],
+  title: 'Java开发工程师'
+});
+eq('次数为 0 → 全进 over', CP.planBatch(['enc-1'], batchJobs, 0).queue, []);
+eq('重复勾选 id 去重', CP.planBatch(['enc-1', 'enc-1'], batchJobs, 5).queue.length, 1);
+eq('不在名单又没次数 → skipped 与 over 分开', CP.planBatch(['enc-404'], batchJobs, 2), {
+  queue: [], over: [], skipped: ['enc-404'], title: ''
+});
+
 console.log('\n== parseReport：报告解析 ==');
 const reportZp = {
   rank: 11,

@@ -158,13 +158,53 @@
     return out;
   }
 
-  // 可用次数：totalCount > 0 时按 totalCount 累计，否则按实例数（每个实例 = 1 次）
-  function usableCount(instances) {
-    let count = 0;
+  // 每个实例展开成「一次可用次数」对应的 encryptUserItemId 槽位：
+  // totalCount > 0 时按 totalCount 次算，否则按 1 次；批量分析第 k 条就用第 k 个槽位。
+  function itemSlots(instances) {
+    const out = [];
     for (const it of asList(instances)) {
-      count += it && it.totalCount > 0 ? it.totalCount : 1;
+      if (!it) continue;
+      const id = String(it.encryptUserItemId || '');
+      if (!id) continue;
+      const times = it.totalCount > 0 ? Math.floor(it.totalCount) : 1;
+      for (let i = 0; i < times; i++) out.push(id);
     }
-    return count;
+    return out;
+  }
+
+  // 可用次数：与槽位数一致
+  function usableCount(instances) {
+    return itemSlots(instances).length;
+  }
+
+  // 批量分析计划：勾选的岗位 id 与「沟通过的职位」名单取交集
+  //   queue  → 在名单内且还有次数可分析的（按勾选顺序，最多 slotsCount 条）
+  //   skipped → 不在 BOSS 沟通过职位名单里的 id（问了也分析不了，需在 BOSS 上沟通过）
+  //   over    → 在名单内但次数不够、本次排不上的 id
+  function planBatch(pickedIds, jobList, slotsCount) {
+    const ids = [];
+    for (const raw of asList(pickedIds)) {
+      const key = String(raw == null ? '' : raw);
+      if (key && ids.indexOf(key) < 0) ids.push(key);
+    }
+    const byId = {};
+    for (const job of asList(jobList)) {
+      if (job && job.encryptJobId) byId[String(job.encryptJobId)] = job;
+    }
+    const eligible = [];
+    const skipped = [];
+    for (const id of ids) {
+      const hit = byId[id];
+      if (hit) eligible.push({ encryptJobId: id, title: hit.title || '', stopped: !!hit.stopped });
+      else skipped.push(id);
+    }
+    const max = num(slotsCount) > 0 ? Math.floor(num(slotsCount)) : 0;
+    return {
+      queue: eligible.slice(0, max),
+      over: eligible.slice(max).map((it) => it.encryptJobId),
+      skipped: skipped,
+      title: eligible.length ? eligible[0].title : ''
+    };
   }
 
   // /wapi/zpitem/web/competitive/selectJob.json → 沟通过的职位列表
@@ -247,7 +287,9 @@
     parseVipInfo: parseVipInfo,
     findCompetitiveItem: findCompetitiveItem,
     pickInstances: pickInstances,
+    itemSlots: itemSlots,
     usableCount: usableCount,
+    planBatch: planBatch,
     normalizeJobs: normalizeJobs,
     parseReport: parseReport,
     summaryText: summaryText
